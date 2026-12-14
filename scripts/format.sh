@@ -18,7 +18,7 @@ swift_paths=()
 
 if [ "${#swift_paths[@]}" -gt 0 ] && xcrun --find swift-format > /dev/null 2>&1; then
   if [ "$mode" = "check" ]; then
-    xcrun swift-format lint --configuration .swift-format --recursive "${swift_paths[@]}"
+    xcrun swift-format lint --strict --configuration .swift-format --recursive "${swift_paths[@]}"
   else
     xcrun swift-format format --in-place --configuration .swift-format --recursive "${swift_paths[@]}"
   fi

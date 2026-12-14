@@ -70,8 +70,7 @@ jobs:
           fi
 
           if xcrun --find swift-format >/dev/null 2>&1; then
-            xcrun swift-format format --configuration .swift-format --recursive "${swift_paths[@]}" >/dev/null
-            xcrun swift-format lint --configuration .swift-format --recursive "${swift_paths[@]}"
+            xcrun swift-format lint --strict --configuration .swift-format --recursive "${swift_paths[@]}"
           fi
           swiftlint lint --no-cache
       - name: Check C++20 and Metal formatting
