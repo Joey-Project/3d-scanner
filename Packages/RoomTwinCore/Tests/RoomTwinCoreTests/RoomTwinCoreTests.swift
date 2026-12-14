@@ -114,6 +114,14 @@ final class RoomTwinCoreTests: XCTestCase {
         let jsonText = try RoomTwinCBORDecoder().dumpPrettyJSON(from: encoded)
         XCTAssertTrue(jsonText.contains("bundle-cbor-test"))
         XCTAssertTrue(jsonText.contains("spirit-level"))
+
+        // Malformed CBOR claiming huge byte-string / array / map lengths must throw cleanly, never trap.
+        let hugeBytes = Data([0x5b] + Array(repeating: UInt8(0xff), count: 8))
+        XCTAssertThrowsError(try CBORWire.decode(hugeBytes))
+        let hugeArray = Data([0x9b] + Array(repeating: UInt8(0xff), count: 8))
+        XCTAssertThrowsError(try CBORWire.decode(hugeArray))
+        let hugeMap = Data([0xbb] + Array(repeating: UInt8(0xff), count: 8))
+        XCTAssertThrowsError(try CBORWire.decode(hugeMap))
     }
 
     func testAlignedBinaryBlockRoundTripAndTamperDetection() throws {

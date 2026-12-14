@@ -260,9 +260,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         lastStatusMessage = "Capturing high-res frame..."
         let sessionBox = UncheckedARSessionBox(session: self.session)
+        let capturedSessionId = self.sessionId
+        let capturedEpochIndex = self.currentEpochIndex
         Task { @MainActor [weak self] in
             let result = await ARSessionAsyncHelper.captureHighResolutionFrame(sessionBox: sessionBox)
             guard let self else { return }
+            // Discard capture if session or Placement Epoch changed while awaiting high-res frame.
+            guard self.sessionId == capturedSessionId, self.currentEpochIndex == capturedEpochIndex else {
+                self.lastStatusMessage = "Discarded stale frame across epoch/session change"
+                return
+            }
             let chosenFrame = result.frame.frame ?? self.session.currentFrame
             if let errMsg = result.errorMessage {
                 self.lastStatusMessage = "High-res fallback (\(errMsg))"
@@ -271,7 +278,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 self.lastStatusMessage = "No frame available"
                 return
             }
-            self.persistFrame(chosenFrame)
+            self.persistFrame(chosenFrame, sessionId: capturedSessionId, epochId: "epoch-\(capturedEpochIndex)")
         }
     }
 
@@ -458,7 +465,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         )
     }
 
-    private func persistFrame(_ frame: ARFrame) {
+    private func persistFrame(_ frame: ARFrame, sessionId captureSessionId: String, epochId captureEpochId: String) {
         prepareNewBundleIfNeeded(capabilityProfile: nil)
         guard let writer else { return }
 
@@ -508,8 +515,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
             let obs = ObservationRecord(
                 id: "kf-\(capturedCount + 1)",
-                sessionId: sessionId,
-                epochId: "epoch-\(currentEpochIndex)",
+                sessionId: captureSessionId,
+                epochId: captureEpochId,
                 track: .arkitGuided,
                 sensorId: "wide_back",
                 monotonicTimestampSeconds: frame.timestamp,

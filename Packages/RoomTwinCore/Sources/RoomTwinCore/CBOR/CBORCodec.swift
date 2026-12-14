@@ -209,14 +209,20 @@ public enum CBORWire {
             }
             return .negativeInt(-1 - Int64(n))
         case 2:
-            let count = Int(try readUInt(additional, from: data, offset: &offset))
-            guard offset + count <= data.count else { throw CBORError.unexpectedEOF }
+            let rawCount = try readUInt(additional, from: data, offset: &offset)
+            let remaining = data.count - offset
+            guard let count = Int(exactly: rawCount), count <= remaining else {
+                throw CBORError.unexpectedEOF
+            }
             let slice = data.subdata(in: (data.startIndex + offset)..<(data.startIndex + offset + count))
             offset += count
             return .byteString(slice)
         case 3:
-            let count = Int(try readUInt(additional, from: data, offset: &offset))
-            guard offset + count <= data.count else { throw CBORError.unexpectedEOF }
+            let rawCount = try readUInt(additional, from: data, offset: &offset)
+            let remaining = data.count - offset
+            guard let count = Int(exactly: rawCount), count <= remaining else {
+                throw CBORError.unexpectedEOF
+            }
             let slice = data.subdata(in: (data.startIndex + offset)..<(data.startIndex + offset + count))
             offset += count
             guard let str = String(data: slice, encoding: .utf8) else {
@@ -224,17 +230,27 @@ public enum CBORWire {
             }
             return .textString(str)
         case 4:
-            let count = Int(try readUInt(additional, from: data, offset: &offset))
+            let rawCount = try readUInt(additional, from: data, offset: &offset)
+            let remaining = data.count - offset
+            // Each CBOR array item consumes at least 1 byte.
+            guard let count = Int(exactly: rawCount), count <= remaining else {
+                throw CBORError.unexpectedEOF
+            }
             var arr: [CBORValue] = []
-            arr.reserveCapacity(count)
+            arr.reserveCapacity(min(count, 1024))
             for _ in 0..<count {
                 arr.append(try read(from: data, offset: &offset))
             }
             return .array(arr)
         case 5:
-            let count = Int(try readUInt(additional, from: data, offset: &offset))
+            let rawCount = try readUInt(additional, from: data, offset: &offset)
+            let remaining = data.count - offset
+            // Each CBOR map entry consumes at least 2 bytes (key + value).
+            guard let count = Int(exactly: rawCount), count <= remaining / 2 else {
+                throw CBORError.unexpectedEOF
+            }
             var pairs: [(String, CBORValue)] = []
-            pairs.reserveCapacity(count)
+            pairs.reserveCapacity(min(count, 1024))
             for _ in 0..<count {
                 let kVal = try read(from: data, offset: &offset)
                 guard case .textString(let key) = kVal else {
