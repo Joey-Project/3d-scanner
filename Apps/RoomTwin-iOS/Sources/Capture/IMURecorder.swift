@@ -4,6 +4,8 @@ import RoomTwinCore
 import simd
 
 /// Non-isolated CoreMotion recorder running safely on a dedicated background OperationQueue.
+/// Kept completely outside `@MainActor` so Swift 6 never injects main-executor assertions into
+/// CoreMotion's background callback.
 public final class IMURecorder: @unchecked Sendable {
     private let motionManager = CMMotionManager()
     private let queue: OperationQueue = {
@@ -16,6 +18,7 @@ public final class IMURecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var ring: [IMUSampleRecord] = []
     private var latestGravity: SIMD3<Double> = SIMD3<Double>(0, -1, 0)
+    private var latestGyroMagnitude: Double = 0.0
     private let maxSamples: Int
 
     public init(maxSamples: Int = 400) {
@@ -40,12 +43,17 @@ public final class IMURecorder: @unchecked Sendable {
                 gravityZ: Float(motion.gravity.z)
             )
             let grav = SIMD3<Double>(motion.gravity.x, motion.gravity.y, motion.gravity.z)
+            let gyroMag = sqrt(
+                motion.rotationRate.x * motion.rotationRate.x + motion.rotationRate.y * motion.rotationRate.y + motion.rotationRate.z
+                    * motion.rotationRate.z
+            )
             self.lock.lock()
             self.ring.append(sample)
             if self.ring.count > self.maxSamples {
                 self.ring.removeFirst(self.ring.count - self.maxSamples)
             }
             self.latestGravity = grav
+            self.latestGyroMagnitude = gyroMag
             self.lock.unlock()
         }
     }
@@ -54,9 +62,9 @@ public final class IMURecorder: @unchecked Sendable {
         motionManager.stopDeviceMotionUpdates()
     }
 
-    public func snapshot() -> (samples: [IMUSampleRecord], gravityDown: SIMD3<Double>) {
+    public func snapshot() -> (samples: [IMUSampleRecord], gravityDown: SIMD3<Double>, gyroMagnitude: Double) {
         lock.lock()
         defer { lock.unlock() }
-        return (ring, latestGravity)
+        return (ring, latestGravity, latestGyroMagnitude)
     }
 }

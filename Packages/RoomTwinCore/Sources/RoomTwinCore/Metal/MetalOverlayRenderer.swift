@@ -7,9 +7,9 @@ public struct OverlayRenderConfig: Sendable {
     public var viewProjectionMatrix: simd_float4x4
     public var targetModelMatrix: simd_float4x4
     public var lineColor: SIMD4<Float>
-    public var focusROINormalized: SIMD4<Float>
+    public var focusROINormalized: SIMD4<Float>  // (minX, minY, maxX, maxY)
     public var gravityRollRadians: Float
-    public var toleranceState: Float
+    public var toleranceState: Float  // 0=searching, 1=aligning, 2=locked
     public var uvCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)
 
     public init(
@@ -91,18 +91,21 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
 
         let library = try Self.loadShaderLibrary(device: dev)
 
+        // Camera YCbCr pipeline
         let camDesc = MTLRenderPipelineDescriptor()
         camDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
         camDesc.fragmentFunction = library.makeFunction(name: "cameraYCbCrFragment")
         camDesc.colorAttachments[0].pixelFormat = pixelFormat
         self.cameraPipeline = try dev.makeRenderPipelineState(descriptor: camDesc)
 
+        // Placeholder background pipeline
         let phDesc = MTLRenderPipelineDescriptor()
         phDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
         phDesc.fragmentFunction = library.makeFunction(name: "cameraPlaceholderFragment")
         phDesc.colorAttachments[0].pixelFormat = pixelFormat
         self.placeholderPipeline = try dev.makeRenderPipelineState(descriptor: phDesc)
 
+        // 3D wireframe & point overlay pipeline (per-vertex colored)
         let wireDesc = MTLRenderPipelineDescriptor()
         wireDesc.vertexFunction = library.makeFunction(name: "wireframeVertex")
         wireDesc.fragmentFunction = library.makeFunction(name: "wireframeFragment")
@@ -112,20 +115,27 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         let vDesc = MTLVertexDescriptor()
         vDesc.attributes[0].format = .float3
-        vDesc.attributes[0].offset = 0
+        vDesc.attributes[0].offset = MemoryLayout<OverlayColoredVertex>.offset(of: \.position) ?? 0
         vDesc.attributes[0].bufferIndex = 0
-        vDesc.layouts[0].stride = MemoryLayout<SIMD3<Float>>.stride
+        vDesc.attributes[1].format = .float4
+        vDesc.attributes[1].offset = MemoryLayout<OverlayColoredVertex>.offset(of: \.color) ?? 16
+        vDesc.attributes[1].bufferIndex = 0
+        vDesc.layouts[0].stride = MemoryLayout<OverlayColoredVertex>.stride
         wireDesc.vertexDescriptor = vDesc
         self.wireframePipeline = try dev.makeRenderPipelineState(descriptor: wireDesc)
 
+        // GPU Focus-ROI sharpness compute kernel
         guard let sharpFn = library.makeFunction(name: "roiSharpnessKernel") else {
             throw MetalRendererError.shaderLibraryMissing
         }
         self.sharpnessPipeline = try dev.makeComputePipelineState(function: sharpFn)
 
+        // Unit wireframe cube edges (12 edges = 24 vertices) as fallback when no live primitive exists yet
         let verts = Self.makeUnitCubeLineVertices()
         self.cubeVertexCount = verts.count
-        guard let vb = dev.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared),
+        guard
+            let vb = dev.makeBuffer(
+                bytes: verts, length: verts.count * MemoryLayout<OverlayColoredVertex>.stride, options: .storageModeShared),
             let sb = dev.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared),
             let cb = dev.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
         else {
@@ -143,8 +153,11 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         self.textureCache = cache
     }
 
+    /// Computes zero-copy Focus-ROI sharpness score directly on the GPU luma plane.
     public func computeROISharpness(pixelBuffer: CVPixelBuffer, roiNormalized: SIMD4<Float>) -> Double? {
-        guard let cache = textureCache, CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else {
+        guard let cache = textureCache,
+            CVPixelBufferGetPlaneCount(pixelBuffer) >= 1
+        else {
             return nil
         }
         let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
@@ -163,7 +176,9 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         sharpnessSumBuffer.contents().storeBytes(of: UInt32(0), as: UInt32.self)
         sharpnessCountBuffer.contents().storeBytes(of: UInt32(0), as: UInt32.self)
 
-        guard let cmd = commandQueue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+        guard let cmd = commandQueue.makeCommandBuffer(),
+            let enc = cmd.makeComputeCommandEncoder()
+        else {
             return nil
         }
         var roi = roiNormalized
@@ -190,7 +205,8 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         into renderPassDescriptor: MTLRenderPassDescriptor,
         commandBuffer: MTLCommandBuffer,
         pixelBuffer: CVPixelBuffer?,
-        config: OverlayRenderConfig
+        config: OverlayRenderConfig,
+        liveGeometry: LiveOverlayGeometry? = nil
     ) {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             return
@@ -207,10 +223,16 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             _pad: 0
         )
         var uvArray: [SIMD2<Float>] = [
-            config.uvCorners.0, config.uvCorners.1, config.uvCorners.2, config.uvCorners.3,
+            config.uvCorners.0,
+            config.uvCorners.1,
+            config.uvCorners.2,
+            config.uvCorners.3,
         ]
 
-        if let pb = pixelBuffer, let (yCV, cCV, yTex, cbcrTex) = makeYCbCrTextures(from: pb) {
+        // 1. Background pass: zero-copy YCbCr camera frame if available
+        if let pb = pixelBuffer,
+            let (yCV, cCV, yTex, cbcrTex) = makeYCbCrTextures(from: pb)
+        {
             encoder.setRenderPipelineState(cameraPipeline)
             encoder.setVertexBytes(&uvArray, length: uvArray.count * MemoryLayout<SIMD2<Float>>.stride, index: 0)
             encoder.setFragmentTexture(yTex, index: 0)
@@ -231,16 +253,40 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
+        // 2. 3D Live Geometry Overlay pass (measured lines, uncertainty shell, hatched unknown faces, live points)
         encoder.setRenderPipelineState(wireframePipeline)
-        encoder.setVertexBuffer(cubeVertexBuffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
-        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: cubeVertexCount)
+        if let liveGeometry, !liveGeometry.lineVertices.isEmpty || !liveGeometry.pointVertices.isEmpty {
+            var worldUniforms = uniforms
+            worldUniforms.modelMatrix = matrix_identity_float4x4
+            encoder.setVertexBytes(&worldUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+
+            if !liveGeometry.lineVertices.isEmpty {
+                let byteLen = liveGeometry.lineVertices.count * MemoryLayout<OverlayColoredVertex>.stride
+                if let lineBuf = device.makeBuffer(bytes: liveGeometry.lineVertices, length: byteLen, options: .storageModeShared) {
+                    encoder.setVertexBuffer(lineBuf, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: liveGeometry.lineVertices.count)
+                }
+            }
+            if !liveGeometry.pointVertices.isEmpty {
+                let byteLen = liveGeometry.pointVertices.count * MemoryLayout<OverlayColoredVertex>.stride
+                if let ptBuf = device.makeBuffer(bytes: liveGeometry.pointVertices, length: byteLen, options: .storageModeShared) {
+                    encoder.setVertexBuffer(ptBuf, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: liveGeometry.pointVertices.count)
+                }
+            }
+        } else {
+            encoder.setVertexBuffer(cubeVertexBuffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: cubeVertexCount)
+        }
 
         encoder.endEncoding()
     }
 
     private func makeYCbCrTextures(from pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, CVMetalTexture, MTLTexture, MTLTexture)? {
-        guard let cache = textureCache, CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 else {
+        guard let cache = textureCache,
+            CVPixelBufferGetPlaneCount(pixelBuffer) >= 2
+        else {
             return nil
         }
         let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
@@ -274,7 +320,7 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         throw MetalRendererError.shaderLibraryMissing
     }
 
-    private static func makeUnitCubeLineVertices() -> [SIMD3<Float>] {
+    private static func makeUnitCubeLineVertices() -> [OverlayColoredVertex] {
         let p: [SIMD3<Float>] = [
             SIMD3(-0.5, -0.5, -0.5), SIMD3(0.5, -0.5, -0.5),
             SIMD3(0.5, 0.5, -0.5), SIMD3(-0.5, 0.5, -0.5),
@@ -286,6 +332,7 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             (4, 5), (5, 6), (6, 7), (7, 4),
             (0, 4), (1, 5), (2, 6), (3, 7),
         ]
-        return edges.flatMap { [p[$0.0], p[$0.1]] }
+        let col = SIMD4<Float>(0.75, 0.85, 0.95, 0.75)
+        return edges.flatMap { [OverlayColoredVertex(position: p[$0.0], color: col), OverlayColoredVertex(position: p[$0.1], color: col)] }
     }
 }

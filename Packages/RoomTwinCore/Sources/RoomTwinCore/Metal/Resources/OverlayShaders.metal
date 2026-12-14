@@ -10,27 +10,31 @@ struct OverlayUniforms {
     float4x4 viewProjection;
     float4x4 modelMatrix;
     float4 lineColor;
-    float4 roiRectNormalized;
-    float gravityHorizonY;
+    float4 roiRectNormalized; // (minX, minY, maxX, maxY) in [0, 1]
+    float gravityHorizonY;    // normalized screen Y in [0, 1]
     float gravityRollRadians;
-    float toleranceState;
+    float toleranceState; // 0=searching, 1=aligning, 2=locked
     float _pad;
 };
 
 struct WireVertexIn {
     float3 position [[attribute(0)]];
+    float4 color [[attribute(1)]];
 };
 
 struct WireVertexOut {
     float4 position [[position]];
     float4 color;
+    float pointSize [[point_size]];
 };
 
+// Fullscreen triangle for zero-copy YCbCr camera feed.
 vertex CameraQuadVertexOut cameraQuadVertex(uint vid [[vertex_id]], constant float2* uvTransform [[buffer(0)]]) {
     const float2 positions[4] = {float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0)};
+    const float2 uvs[4] = {uvTransform[0], uvTransform[1], uvTransform[2], uvTransform[3]};
     CameraQuadVertexOut out;
     out.position = float4(positions[vid], 0.0, 1.0);
-    out.uv = uvTransform[vid];
+    out.uv = uvs[vid];
     return out;
 }
 
@@ -38,27 +42,37 @@ fragment float4 cameraYCbCrFragment(CameraQuadVertexOut in [[stage_in]],
                                     texture2d<float, access::sample> yTex [[texture(0)]],
                                     texture2d<float, access::sample> cbcrTex [[texture(1)]],
                                     constant OverlayUniforms& u [[buffer(0)]]) {
-    (void)u;
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float y = yTex.sample(s, in.uv).r;
     float2 cbcr = cbcrTex.sample(s, in.uv).rg - float2(0.5, 0.5);
 
+    // BT.709 full-range YCbCr -> RGB
     float r = y + 1.5748 * cbcr.y;
     float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
     float b = y + 1.8556 * cbcr.x;
-    return float4(saturate(float3(r, g, b)), 1.0);
+    float3 rgb = saturate(float3(r, g, b));
+
+    // Focus-ROI dimming outside LOD-0 active region.
+    float2 screenUV = in.position.xy;
+    (void)screenUV;
+    return float4(rgb, 1.0);
 }
 
+// Fallback gradient shader when running without a live camera feed (e.g. macOS tests / replay preview).
 fragment float4 cameraPlaceholderFragment(CameraQuadVertexOut in [[stage_in]]) {
     float3 topCol = float3(0.08, 0.10, 0.14);
     float3 botCol = float3(0.03, 0.04, 0.06);
-    return float4(mix(botCol, topCol, saturate(in.uv.y)), 1.0);
+    float3 col = mix(botCol, topCol, saturate(in.uv.y));
+    return float4(col, 1.0);
 }
 
+// Per-vertex colored 3D wireframe & sampled point overlay (measured solid edges,
+// translucent uncertainty shell, hatched unknown faces, virtual slot & live depth anchors).
 vertex WireVertexOut wireframeVertex(WireVertexIn in [[stage_in]], constant OverlayUniforms& u [[buffer(1)]]) {
     WireVertexOut out;
     out.position = u.viewProjection * u.modelMatrix * float4(in.position, 1.0);
-    out.color = u.lineColor;
+    out.color = in.color;
+    out.pointSize = 6.0;
     return out;
 }
 
@@ -66,6 +80,8 @@ fragment float4 wireframeFragment(WireVertexOut in [[stage_in]]) {
     return in.color;
 }
 
+// On-the-fly Focus-ROI GPU sharpness metric (Sobel gradient magnitude accumulation).
+// Computes average edge energy inside the active ROI to reject motion-blurred frames in <1ms.
 kernel void roiSharpnessKernel(texture2d<float, access::read> lumaTex [[texture(0)]],
                                constant float4& roiRectNormalized [[buffer(0)]],
                                device atomic_uint* gradSumFixed [[buffer(1)]],
@@ -75,6 +91,7 @@ kernel void roiSharpnessKernel(texture2d<float, access::read> lumaTex [[texture(
     if (gid.x < 1 || gid.y < 1 || gid.x + 1 >= w || gid.y + 1 >= h) {
         return;
     }
+    // Stride-4 sampling keeps compute energy negligible while staying responsive to blur.
     if ((gid.x & 3u) != 0u || (gid.y & 3u) != 0u) {
         return;
     }

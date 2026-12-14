@@ -44,8 +44,9 @@ public struct MetalCameraView: UIViewRepresentable {
                 else {
                     return
                 }
-                let (pb, config) = captureController.currentRenderSnapshot(viewportSize: view.drawableSize, renderer: renderer)
-                renderer.encodeFrame(into: rpd, commandBuffer: cmd, pixelBuffer: pb, config: config)
+                let (pb, config, liveGeometry) = captureController.currentRenderSnapshot(
+                    viewportSize: view.drawableSize, renderer: renderer)
+                renderer.encodeFrame(into: rpd, commandBuffer: cmd, pixelBuffer: pb, config: config, liveGeometry: liveGeometry)
                 cmd.present(drawable)
                 cmd.commit()
             }
