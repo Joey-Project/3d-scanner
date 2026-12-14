@@ -9,3 +9,24 @@ out/
 target/
 __pycache__/
 *.py[cod]
+
+# Xcode / RoomTwin local build & signing artifacts
+RoomTwin.xcodeproj/
+Config/LocalSigning.xcconfig
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# >>> setup-ci generated ignores >>>
+*.log
+.build/
+.cache/
+.coverage
+.swiftpm/
+DerivedData/
+coverage/
+node_modules/
+# <<< setup-ci generated ignores <<<
