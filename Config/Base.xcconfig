@@ -1,0 +1,10 @@
+// Shared Xcode build settings for RoomTwin.
+// Personal signing overrides live in Config/LocalSigning.xcconfig (gitignored).
+PRODUCT_BUNDLE_IDENTIFIER_BASE = com.joey.roomtwin
+SWIFT_VERSION = 6.0
+CLANG_CXX_LANGUAGE_STANDARD = gnu++20
+CLANG_CXX_LIBRARY = libc++
+IPHONEOS_DEPLOYMENT_TARGET = 26.0
+MACOSX_DEPLOYMENT_TARGET = 26.0
+
+#include? "LocalSigning.xcconfig"

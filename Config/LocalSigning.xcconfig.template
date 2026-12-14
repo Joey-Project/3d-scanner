@@ -1,0 +1,6 @@
+// Copy this file to Config/LocalSigning.xcconfig (gitignored) and fill in your Apple Developer Team ID.
+// Free Personal Team IDs work out of the box — RoomTwin does not require paid-only entitlements.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development
+PRODUCT_BUNDLE_IDENTIFIER_BASE = com.joey.roomtwin

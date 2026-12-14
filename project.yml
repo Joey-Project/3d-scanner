@@ -1,0 +1,54 @@
+name: RoomTwin
+options:
+  bundleIdPrefix: com.joey
+  deploymentTarget:
+    iOS: '26.0'
+  xcodeVersion: '26.0'
+  createIntermediateGroups: true
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+packages:
+  RoomTwinCore:
+    path: Packages/RoomTwinCore
+
+targets:
+  RoomTwin:
+    type: application
+    platform: iOS
+    deploymentTarget: '26.0'
+    sources:
+      - path: Apps/RoomTwin-iOS/Sources
+      - path: Apps/RoomTwin-iOS/Resources
+    dependencies:
+      - package: RoomTwinCore
+        product: RoomTwinCore
+    info:
+      path: Apps/RoomTwin-iOS/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: RoomTwin
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSCameraUsageDescription: 'RoomTwin needs camera and LiDAR access for active 3D spatial measurement and hardware probes.'
+        NSMotionUsageDescription: 'RoomTwin needs IMU motion data for gravity locking, motion-blur rejection, and frame registration.'
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_NAME: RoomTwin
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_BASE)
+        MARKETING_VERSION: 1.0
+        CURRENT_PROJECT_VERSION: 4
+        SWIFT_OBJC_INTEROP_MODE: objcxx
+        SWIFT_VERSION: 6.0
+        TARGETED_DEVICE_FAMILY: '1'
+        SUPPORTS_MACCATALYST: NO
