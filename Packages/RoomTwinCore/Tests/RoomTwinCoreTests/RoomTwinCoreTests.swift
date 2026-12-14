@@ -142,6 +142,11 @@ final class RoomTwinCoreTests: XCTestCase {
         let imuBin = AlignedBinaryBlock.encodeIMUSamples(imu)
         let imuOut = try AlignedBinaryBlock.decodeIMUSamples(imuBin)
         XCTAssertEqual(imuOut, imu)
+
+        // Malformed IMU block claiming 2 samples with only 1 sample of payload must throw (not crash).
+        let oneSamplePayload = Data(repeating: 0, count: 44)
+        let badIMU = AlignedBinaryBlock.encode(dtype: .imuSampleV1, shape: [2], rowStrideBytes: 44, payload: oneSamplePayload)
+        XCTAssertThrowsError(try AlignedBinaryBlock.decodeIMUSamples(badIMU))
     }
 
     func testObservationBundleChunkingVerificationAndResumableArchiveSync() throws {

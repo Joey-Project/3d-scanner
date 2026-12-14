@@ -60,6 +60,15 @@ public enum MetalRendererError: Error, LocalizedError, Sendable {
     }
 }
 
+private final class CVMetalTextureRetainer: @unchecked Sendable {
+    let textures: [CVMetalTexture]
+    let cache: CVMetalTextureCache?
+    init(textures: [CVMetalTexture], cache: CVMetalTextureCache?) {
+        self.textures = textures
+        self.cache = cache
+    }
+}
+
 /// Cross-platform pure Metal renderer & GPU ROI quality gate (iOS + macOS shared).
 public final class MetalOverlayRenderer: @unchecked Sendable {
     public let device: MTLDevice
@@ -208,7 +217,14 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             encoder.setFragmentTexture(cbcrTex, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            _ = (yCV, cCV)
+            // Retain Core Video texture wrappers until the GPU finishes executing this command buffer.
+            let retainer = CVMetalTextureRetainer(textures: [yCV, cCV], cache: textureCache)
+            commandBuffer.addCompletedHandler { _ in
+                if let cache = retainer.cache {
+                    CVMetalTextureCacheFlush(cache, 0)
+                }
+                _ = retainer.textures
+            }
         } else {
             encoder.setRenderPipelineState(placeholderPipeline)
             encoder.setVertexBytes(&uvArray, length: uvArray.count * MemoryLayout<SIMD2<Float>>.stride, index: 0)
@@ -221,9 +237,6 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: cubeVertexCount)
 
         encoder.endEncoding()
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
     }
 
     private func makeYCbCrTextures(from pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, CVMetalTexture, MTLTexture, MTLTexture)? {

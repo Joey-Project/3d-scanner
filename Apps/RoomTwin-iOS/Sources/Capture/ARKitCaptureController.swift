@@ -66,7 +66,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private let imuRecorder = IMURecorder(maxSamples: 400)
     private let ciContext = CIContext()
     private var writer: ObservationBundleWriter?
-    private let sessionId = UUID().uuidString
+    private var sessionId = UUID().uuidString
+    private var hasStartedARSessionOnce = false
 
     private var fpsWindowStart: Double = 0
     private var fpsWindowFrames: Int = 0
@@ -77,6 +78,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var latestUVCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) = (
         SIMD2<Float>(0, 1), SIMD2<Float>(1, 1), SIMD2<Float>(0, 0), SIMD2<Float>(1, 0)
     )
+    private var latestSensorROIRect: SIMD4<Float> = SIMD4<Float>(0.2, 0.2, 0.8, 0.8)
     private var lastViewportSize: CGSize = CGSize(width: 1179, height: 2556)
     private var targetWorldMatrix: simd_float4x4 = {
         var m = matrix_identity_float4x4
@@ -127,7 +129,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return profile
     }
 
-    public func startSession(with capabilityProfile: DeviceCapabilityProfile? = nil) {
+    public func startSession(with capabilityProfile: DeviceCapabilityProfile? = nil, resetCoordinateFrame: Bool = false) {
         guard !isRunning else { return }
         guard ARWorldTrackingConfiguration.isSupported else {
             cameraAuthState = .unavailable
@@ -148,7 +150,26 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
         }
-        session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        if !hasStartedARSessionOnce {
+            session.run(config, options: [.resetTracking, .removeExistingAnchors])
+            hasStartedARSessionOnce = true
+        } else if resetCoordinateFrame {
+            // Explicitly start a new coordinate-frame session & unverified epoch when resetting tracking.
+            sessionId = UUID().uuidString
+            currentEpochIndex += 1
+            writer?.addAnchorEpoch(
+                AnchorEpochRecord(
+                    epochId: "epoch-\(currentEpochIndex)",
+                    targetId: "scene-anchor",
+                    sessionId: sessionId,
+                    status: .unverified
+                )
+            )
+            session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        } else {
+            // Resume without resetting tracking so prior world poses remain coherent in the same session.
+            session.run(config)
+        }
         imuRecorder.start(hz: 100.0)
         isRunning = true
         lastStatusMessage = "ARKit guided track running (4-DoF gravity locked)"
@@ -303,13 +324,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         let pb = currentPixelBuffer
         if let pb, let renderer, frameCounter % 6 == 0 {
-            if let rawScore = renderer.computeROISharpness(pixelBuffer: pb, roiNormalized: SIMD4<Float>(0.2, 0.2, 0.8, 0.8)) {
+            if let rawScore = renderer.computeROISharpness(pixelBuffer: pb, roiNormalized: latestSensorROIRect) {
                 self.roiSharpness = min(100.0, rawScore * 1000.0)
             }
         }
 
-        let (_, gravityDown) = imuRecorder.snapshot()
-        let levelQ = geometryEngine.computeLevelingQuaternion(measuredGravityDown: gravityDown)
+        // ARKit's `.gravity` world is already gravity-aligned along canonical (0, -1, 0),
+        // so feed canonical world down into the C++ leveling helper to apply only explicit calibration offsets.
+        let levelQ = geometryEngine.computeLevelingQuaternion(measuredGravityDown: SIMD3<Double>(0, -1, 0))
         let levelRot = simd_float4x4(
             simd_quatf(
                 ix: Float(levelQ.imag.x),
@@ -331,7 +353,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             viewProjectionMatrix: vp,
             targetModelMatrix: modelMatrix,
             lineColor: color,
-            focusROINormalized: SIMD4<Float>(0.2, 0.2, 0.8, 0.8),
+            focusROINormalized: latestSensorROIRect,
             gravityRollRadians: Float(manualRollDegrees * .pi / 180.0),
             toleranceState: roiSharpness >= 20.0 ? 2.0 : 1.0,
             uvCorners: latestUVCorners
@@ -358,12 +380,26 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             SIMD2<Float>(Float(tr.x), Float(tr.y))
         )
 
+        // Transform the displayed portrait 60% Focus-ROI rectangle into sensor pixel-buffer coordinates.
+        let roiCorners = [
+            CGPoint(x: 0.2, y: 0.2).applying(disp),
+            CGPoint(x: 0.8, y: 0.2).applying(disp),
+            CGPoint(x: 0.2, y: 0.8).applying(disp),
+            CGPoint(x: 0.8, y: 0.8).applying(disp),
+        ]
+        let minX = Float(max(0.0, min(1.0, roiCorners.map(\.x).min() ?? 0.2)))
+        let minY = Float(max(0.0, min(1.0, roiCorners.map(\.y).min() ?? 0.2)))
+        let maxX = Float(max(0.0, min(1.0, roiCorners.map(\.x).max() ?? 0.8)))
+        let maxY = Float(max(0.0, min(1.0, roiCorners.map(\.y).max() ?? 0.8)))
+        let sensorROI = SIMD4<Float>(minX, minY, maxX, maxY)
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.currentPixelBuffer = pbBox.buffer
             self.latestCameraTransform = camTransform
             self.latestProjectionMatrix = proj
             self.latestUVCorners = uvs
+            self.latestSensorROIRect = sensorROI
             self.frameCounter += 1
             if self.fpsWindowStart <= 0 || frameTs < self.fpsWindowStart {
                 self.fpsWindowStart = frameTs

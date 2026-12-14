@@ -269,8 +269,13 @@ public enum ExternalArchiveSync {
         toExternalParentURL externalParentURL: URL
     ) throws -> ArchiveSyncReport {
         let fm = FileManager.default
-        let reader = ObservationBundleReader(rootURL: sourceBundleURL)
-        let manifest = try reader.loadManifest()
+        // Read manifest bytes once upfront so the archived manifest always matches the exact chunk set copied.
+        let srcManifestURL = sourceBundleURL.appendingPathComponent(ObservationBundleWriter.manifestFileName)
+        guard fm.fileExists(atPath: srcManifestURL.path) else {
+            throw ObservationBundleError.manifestMissing(srcManifestURL)
+        }
+        let manifestSnapshotData = try Data(contentsOf: srcManifestURL)
+        let manifest = try RoomTwinCBORDecoder().decode(BundleManifest.self, from: manifestSnapshotData)
         let destBundleURL = externalParentURL.appendingPathComponent("RoomTwin-\(manifest.bundleId).rtbundle", isDirectory: true)
         try fm.createDirectory(at: destBundleURL, withIntermediateDirectories: true)
 
@@ -299,11 +304,9 @@ public enum ExternalArchiveSync {
             }
         }
 
-        // Commit manifest only after every chunk is written.
-        let srcManifestURL = sourceBundleURL.appendingPathComponent(ObservationBundleWriter.manifestFileName)
+        // Commit the exact manifest snapshot whose chunks were copied above.
         let dstManifestURL = destBundleURL.appendingPathComponent(ObservationBundleWriter.manifestFileName)
-        let manifestData = try Data(contentsOf: srcManifestURL)
-        try writeExternalSafe(data: manifestData, to: dstManifestURL, tempName: "tmp_manifest.part", fileManager: fm)
+        try writeExternalSafe(data: manifestSnapshotData, to: dstManifestURL, tempName: "tmp_manifest.part", fileManager: fm)
 
         // Read-back verification on destination medium.
         let dstReader = ObservationBundleReader(rootURL: destBundleURL)

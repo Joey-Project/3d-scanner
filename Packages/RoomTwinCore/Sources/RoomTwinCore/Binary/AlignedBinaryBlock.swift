@@ -164,8 +164,12 @@ public enum AlignedBinaryBlock {
         }
         let height = Int(header.shape[0])
         let width = Int(header.shape[1])
-        let count = payload.count / MemoryLayout<Float>.stride
-        var out = Array(repeating: Float.zero, count: count)
+        let (pixelCount, overflow1) = width.multipliedReportingOverflow(by: height)
+        let (expectedBytes, overflow2) = pixelCount.multipliedReportingOverflow(by: MemoryLayout<Float>.stride)
+        guard !overflow1, !overflow2, payload.count == expectedBytes else {
+            throw BinaryBlockError.payloadLengthMismatch(expected: UInt64(max(0, expectedBytes)), actual: payload.count)
+        }
+        var out = Array(repeating: Float.zero, count: pixelCount)
         _ = out.withUnsafeMutableBytes { payload.copyBytes(to: $0) }
         return (width, height, out)
     }
@@ -196,13 +200,17 @@ public enum AlignedBinaryBlock {
 
     public static func decodeIMUSamples(_ data: Data) throws -> [IMUSampleRecord] {
         let (header, payload) = try decode(data)
-        guard header.dtype == .imuSampleV1 else {
+        let recordBytes = 44
+        guard header.dtype == .imuSampleV1, header.rank >= 1, header.rowStrideBytes == UInt32(recordBytes) else {
             throw BinaryBlockError.unsupportedDType(header.dtype.rawValue)
         }
         let count = Int(header.shape[0])
+        let (expectedBytes, overflow) = count.multipliedReportingOverflow(by: recordBytes)
+        guard !overflow, payload.count == expectedBytes else {
+            throw BinaryBlockError.payloadLengthMismatch(expected: UInt64(max(0, expectedBytes)), actual: payload.count)
+        }
         var result: [IMUSampleRecord] = []
         result.reserveCapacity(count)
-        let recordBytes = 44
         for i in 0..<count {
             let base = i * recordBytes
             let tsBits: UInt64 = readLE(from: payload, offset: base)
