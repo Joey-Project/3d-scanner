@@ -122,6 +122,11 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertThrowsError(try CBORWire.decode(hugeArray))
         let hugeMap = Data([0xbb] + Array(repeating: UInt8(0xff), count: 8))
         XCTAssertThrowsError(try CBORWire.decode(hugeMap))
+
+        // Out-of-range narrow integer (e.g. schemaVersion > UInt32.max) must throw outOfRange, not trap.
+        struct NarrowBox: Decodable { let schemaVersion: UInt32 }
+        let overflowCBOR = CBORWire.encode(.map([("schemaVersion", .unsignedInt(4_294_967_296))]))
+        XCTAssertThrowsError(try RoomTwinCBORDecoder().decode(NarrowBox.self, from: overflowCBOR))
     }
 
     func testAlignedBinaryBlockRoundTripAndTamperDetection() throws {

@@ -74,6 +74,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var frameCounter: Int = 0
     private var currentPixelBuffer: CVPixelBuffer?
     private var latestCameraTransform: simd_float4x4 = matrix_identity_float4x4
+    private var latestPortraitViewMatrix: simd_float4x4 = matrix_identity_float4x4
     private var latestProjectionMatrix: simd_float4x4 = matrix_identity_float4x4
     private var latestUVCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) = (
         SIMD2<Float>(0, 1), SIMD2<Float>(1, 1), SIMD2<Float>(0, 0), SIMD2<Float>(1, 0)
@@ -347,8 +348,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 r: Float(levelQ.real)
             )
         )
-        let viewMatrix = simd_inverse(latestCameraTransform)
-        let vp = latestProjectionMatrix * viewMatrix
+        // Use ARKit's portrait-oriented viewMatrix so 3D wireframe matches the portrait projection & camera image.
+        let vp = latestProjectionMatrix * latestPortraitViewMatrix
         let modelMatrix = targetWorldMatrix * levelRot
 
         let color: SIMD4<Float> =
@@ -372,6 +373,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let frameTs = frame.timestamp
         let pbBox = UncheckedPixelBufferBox(buffer: frame.capturedImage)
         let camTransform = frame.camera.transform
+        let portraitView = frame.camera.viewMatrix(for: .portrait)
         let defaultSize = CGSize(width: 1179, height: 2556)
         let proj = frame.camera.projectionMatrix(for: .portrait, viewportSize: defaultSize, zNear: 0.05, zFar: 30.0)
 
@@ -404,6 +406,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.currentPixelBuffer = pbBox.buffer
             self.latestCameraTransform = camTransform
+            self.latestPortraitViewMatrix = portraitView
             self.latestProjectionMatrix = proj
             self.latestUVCorners = uvs
             self.latestSensorROIRect = sensorROI

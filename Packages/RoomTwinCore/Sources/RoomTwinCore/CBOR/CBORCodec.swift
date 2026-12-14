@@ -598,6 +598,22 @@ private func _extractUInt64(_ value: CBORValue) throws -> UInt64 {
     }
 }
 
+private func _extractSigned<T: FixedWidthInteger & SignedInteger>(_ value: CBORValue, as type: T.Type) throws -> T {
+    let raw = try _extractInt64(value)
+    guard let narrowed = T(exactly: raw) else {
+        throw CBORError.outOfRange("\(raw) out of range for \(type)")
+    }
+    return narrowed
+}
+
+private func _extractUnsigned<T: FixedWidthInteger & UnsignedInteger>(_ value: CBORValue, as type: T.Type) throws -> T {
+    let raw = try _extractUInt64(value)
+    guard let narrowed = T(exactly: raw) else {
+        throw CBORError.outOfRange("\(raw) out of range for \(type)")
+    }
+    return narrowed
+}
+
 private func _extractDouble(_ value: CBORValue) throws -> Double {
     switch value {
     case .double(let d): return d
@@ -646,15 +662,15 @@ private struct _CBORKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingContain
 
     func decode(_ type: Double.Type, forKey key: Key) throws -> Double { try _extractDouble(try require(key)) }
     func decode(_ type: Float.Type, forKey key: Key) throws -> Float { Float(try _extractDouble(try require(key))) }
-    func decode(_ type: Int.Type, forKey key: Key) throws -> Int { Int(try _extractInt64(try require(key))) }
-    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { Int8(try _extractInt64(try require(key))) }
-    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { Int16(try _extractInt64(try require(key))) }
-    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { Int32(try _extractInt64(try require(key))) }
+    func decode(_ type: Int.Type, forKey key: Key) throws -> Int { try _extractSigned(try require(key), as: Int.self) }
+    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { try _extractSigned(try require(key), as: Int8.self) }
+    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { try _extractSigned(try require(key), as: Int16.self) }
+    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { try _extractSigned(try require(key), as: Int32.self) }
     func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 { try _extractInt64(try require(key)) }
-    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { UInt(try _extractUInt64(try require(key))) }
-    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { UInt8(try _extractUInt64(try require(key))) }
-    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { UInt16(try _extractUInt64(try require(key))) }
-    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { UInt32(try _extractUInt64(try require(key))) }
+    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { try _extractUnsigned(try require(key), as: UInt.self) }
+    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { try _extractUnsigned(try require(key), as: UInt8.self) }
+    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { try _extractUnsigned(try require(key), as: UInt16.self) }
+    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { try _extractUnsigned(try require(key), as: UInt32.self) }
     func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { try _extractUInt64(try require(key)) }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
@@ -720,15 +736,15 @@ private struct _CBORUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     mutating func decode(_ type: Double.Type) throws -> Double { try _extractDouble(try next()) }
     mutating func decode(_ type: Float.Type) throws -> Float { Float(try _extractDouble(try next())) }
-    mutating func decode(_ type: Int.Type) throws -> Int { Int(try _extractInt64(try next())) }
-    mutating func decode(_ type: Int8.Type) throws -> Int8 { Int8(try _extractInt64(try next())) }
-    mutating func decode(_ type: Int16.Type) throws -> Int16 { Int16(try _extractInt64(try next())) }
-    mutating func decode(_ type: Int32.Type) throws -> Int32 { Int32(try _extractInt64(try next())) }
+    mutating func decode(_ type: Int.Type) throws -> Int { try _extractSigned(try next(), as: Int.self) }
+    mutating func decode(_ type: Int8.Type) throws -> Int8 { try _extractSigned(try next(), as: Int8.self) }
+    mutating func decode(_ type: Int16.Type) throws -> Int16 { try _extractSigned(try next(), as: Int16.self) }
+    mutating func decode(_ type: Int32.Type) throws -> Int32 { try _extractSigned(try next(), as: Int32.self) }
     mutating func decode(_ type: Int64.Type) throws -> Int64 { try _extractInt64(try next()) }
-    mutating func decode(_ type: UInt.Type) throws -> UInt { UInt(try _extractUInt64(try next())) }
-    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { UInt8(try _extractUInt64(try next())) }
-    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { UInt16(try _extractUInt64(try next())) }
-    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { UInt32(try _extractUInt64(try next())) }
+    mutating func decode(_ type: UInt.Type) throws -> UInt { try _extractUnsigned(try next(), as: UInt.self) }
+    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try _extractUnsigned(try next(), as: UInt8.self) }
+    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try _extractUnsigned(try next(), as: UInt16.self) }
+    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try _extractUnsigned(try next(), as: UInt32.self) }
     mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try _extractUInt64(try next()) }
 
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
@@ -777,15 +793,15 @@ private struct _CBORSingleValueDecodingContainer: SingleValueDecodingContainer {
 
     func decode(_ type: Double.Type) throws -> Double { try _extractDouble(value) }
     func decode(_ type: Float.Type) throws -> Float { Float(try _extractDouble(value)) }
-    func decode(_ type: Int.Type) throws -> Int { Int(try _extractInt64(value)) }
-    func decode(_ type: Int8.Type) throws -> Int8 { Int8(try _extractInt64(value)) }
-    func decode(_ type: Int16.Type) throws -> Int16 { Int16(try _extractInt64(value)) }
-    func decode(_ type: Int32.Type) throws -> Int32 { Int32(try _extractInt64(value)) }
+    func decode(_ type: Int.Type) throws -> Int { try _extractSigned(value, as: Int.self) }
+    func decode(_ type: Int8.Type) throws -> Int8 { try _extractSigned(value, as: Int8.self) }
+    func decode(_ type: Int16.Type) throws -> Int16 { try _extractSigned(value, as: Int16.self) }
+    func decode(_ type: Int32.Type) throws -> Int32 { try _extractSigned(value, as: Int32.self) }
     func decode(_ type: Int64.Type) throws -> Int64 { try _extractInt64(value) }
-    func decode(_ type: UInt.Type) throws -> UInt { UInt(try _extractUInt64(value)) }
-    func decode(_ type: UInt8.Type) throws -> UInt8 { UInt8(try _extractUInt64(value)) }
-    func decode(_ type: UInt16.Type) throws -> UInt16 { UInt16(try _extractUInt64(value)) }
-    func decode(_ type: UInt32.Type) throws -> UInt32 { UInt32(try _extractUInt64(value)) }
+    func decode(_ type: UInt.Type) throws -> UInt { try _extractUnsigned(value, as: UInt.self) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { try _extractUnsigned(value, as: UInt8.self) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { try _extractUnsigned(value, as: UInt16.self) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { try _extractUnsigned(value, as: UInt32.self) }
     func decode(_ type: UInt64.Type) throws -> UInt64 { try _extractUInt64(value) }
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
