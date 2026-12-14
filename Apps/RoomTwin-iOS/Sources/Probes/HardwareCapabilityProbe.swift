@@ -312,8 +312,10 @@ public final class PrecisionOpticalProbe: NSObject, AVCapturePhotoCaptureDelegat
                 if activeSession.session.isRunning {
                     activeSession.session.stopRunning()
                 }
+                cont?.resume(with: result)
             }
+        } else {
+            cont?.resume(with: result)
         }
-        cont?.resume(with: result)
     }
 }

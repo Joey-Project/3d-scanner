@@ -123,6 +123,7 @@ public struct ContentView: View {
                     capture.startSession(with: capabilityProfile)
                 }
             }
+            .disabled(isCapturingRAW)
             .buttonStyle(.borderedProminent)
             .tint(capture.isRunning ? .orange : .green)
         }
@@ -160,6 +161,7 @@ public struct ContentView: View {
                 Button("Capture HEIF") {
                     capture.captureKeyframe()
                 }
+                .disabled(isCapturingRAW)
                 .buttonStyle(.borderedProminent)
 
                 Button("Place Cube") {
@@ -207,6 +209,7 @@ public struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button("HW Probe") {
+                    guard !isCapturingRAW else { return }
                     let wasRunning = capture.isRunning
                     if wasRunning { capture.stopSession() }
                     let p = HardwareCapabilityProbe.runProbe(probeRAWFormats: true)
@@ -215,10 +218,12 @@ public struct ContentView: View {
                         $0.position == "back" && $0.deviceType == "AVCaptureDeviceTypeBuiltInWideAngleCamera"
                     }
                     let rawFlag = backWide.map { "RAW:\($0.supportsBayerRAW)/ProRAW:\($0.supportsAppleProRAW)" } ?? "RAW:n/a"
-                    probeLog =
-                        "\(p.modelIdentifier) | \(p.gpuName) RT:\(p.supportsRayTracing) | MultiCam:\(p.supportsMultiCam)(\(p.multiCamSetCount)) | \(rawFlag) | \(p.displayMaxFPS)Hz"
+                    let rtFlag = p.supportsRayTracing
+                    let mcFlag = "\(p.supportsMultiCam)(\(p.multiCamSetCount))"
+                    probeLog = "\(p.modelIdentifier) | \(p.gpuName) RT:\(rtFlag) | MultiCam:\(mcFlag) | \(rawFlag) | \(p.displayMaxFPS)Hz"
                     if wasRunning { capture.startSession(with: p) }
                 }
+                .disabled(isCapturingRAW)
                 .buttonStyle(.borderedProminent)
 
                 Button(isCapturingRAW ? "RAW..." : "Bayer DNG") {
@@ -252,6 +257,7 @@ public struct ContentView: View {
                         }
                     }
                 }
+                .disabled(isCapturingRAW)
                 .buttonStyle(.bordered)
 
                 Button("OLED") {
