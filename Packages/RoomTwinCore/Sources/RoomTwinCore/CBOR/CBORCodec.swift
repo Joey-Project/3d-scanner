@@ -310,6 +310,14 @@ public struct RoomTwinCBORDecoder: Sendable {
 
 // MARK: - Codable Encoder internals
 
+private final class _CBORKeyedStorage {
+    var entries: [(String, _CBOREncoderBox)] = []
+}
+
+private final class _CBORUnkeyedStorage {
+    var boxes: [_CBOREncoderBox] = []
+}
+
 private final class _CBOREncoderBox: Encoder {
     var codingPath: [CodingKey]
     var userInfo: [CodingUserInfoKey: Any] = [:]
@@ -317,8 +325,8 @@ private final class _CBOREncoderBox: Encoder {
     enum Storage {
         case empty
         case single(CBORValue)
-        case keyed([(String, _CBOREncoderBox)])
-        case unkeyed([_CBOREncoderBox])
+        case keyed(_CBORKeyedStorage)
+        case unkeyed(_CBORUnkeyedStorage)
     }
 
     var storage: Storage = .empty
@@ -333,23 +341,23 @@ private final class _CBOREncoderBox: Encoder {
             return .null
         case .single(let v):
             return v
-        case .keyed(let entries):
-            return .map(entries.map { ($0.0, $0.1.materialize()) })
-        case .unkeyed(let boxes):
-            return .array(boxes.map { $0.materialize() })
+        case .keyed(let mapBox):
+            return .map(mapBox.entries.map { ($0.0, $0.1.materialize()) })
+        case .unkeyed(let arrBox):
+            return .array(arrBox.boxes.map { $0.materialize() })
         }
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
         if case .empty = storage {
-            storage = .keyed([])
+            storage = .keyed(_CBORKeyedStorage())
         }
         return KeyedEncodingContainer(_CBORKeyedEncodingContainer<Key>(box: self, codingPath: codingPath))
     }
 
     func unkeyedContainer() -> UnkeyedEncodingContainer {
         if case .empty = storage {
-            storage = .unkeyed([])
+            storage = .unkeyed(_CBORUnkeyedStorage())
         }
         return _CBORUnkeyedEncodingContainer(box: self, codingPath: codingPath)
     }
@@ -360,31 +368,29 @@ private final class _CBOREncoderBox: Encoder {
 
     func childForKey(_ key: String, codingKey: CodingKey) -> _CBOREncoderBox {
         let child = _CBOREncoderBox(codingPath: codingPath + [codingKey])
-        if case .keyed(var entries) = storage {
-            entries.removeAll { $0.0 == key }
-            entries.append((key, child))
-            storage = .keyed(entries)
+        if case .keyed(let mapBox) = storage {
+            mapBox.entries.removeAll { $0.0 == key }
+            mapBox.entries.append((key, child))
         } else {
-            storage = .keyed([(key, child)])
+            let mapBox = _CBORKeyedStorage()
+            mapBox.entries.append((key, child))
+            storage = .keyed(mapBox)
         }
         return child
     }
 
     func appendChild() -> _CBOREncoderBox {
-        let idx: Int
-        if case .unkeyed(let boxes) = storage {
-            idx = boxes.count
+        if case .unkeyed(let arrBox) = storage {
+            let child = _CBOREncoderBox(codingPath: codingPath + [_IndexKey(intValue: arrBox.boxes.count)])
+            arrBox.boxes.append(child)
+            return child
         } else {
-            idx = 0
+            let arrBox = _CBORUnkeyedStorage()
+            let child = _CBOREncoderBox(codingPath: codingPath + [_IndexKey(intValue: 0)])
+            arrBox.boxes.append(child)
+            storage = .unkeyed(arrBox)
+            return child
         }
-        let child = _CBOREncoderBox(codingPath: codingPath + [_IndexKey(intValue: idx)])
-        if case .unkeyed(var boxes) = storage {
-            boxes.append(child)
-            storage = .unkeyed(boxes)
-        } else {
-            storage = .unkeyed([child])
-        }
-        return child
     }
 }
 
@@ -463,7 +469,7 @@ private struct _CBORUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     var codingPath: [CodingKey]
 
     var count: Int {
-        if case .unkeyed(let items) = box.storage { return items.count }
+        if case .unkeyed(let arrBox) = box.storage { return arrBox.boxes.count }
         return 0
     }
 

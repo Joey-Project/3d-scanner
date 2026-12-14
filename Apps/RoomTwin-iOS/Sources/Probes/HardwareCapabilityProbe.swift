@@ -261,19 +261,24 @@ public final class PrecisionOpticalProbe: NSObject, AVCapturePhotoCaptureDelegat
         else {
             throw ProbeError.cameraUnavailable
         }
+        defer {
+            if (try? camera.lockForConfiguration()) != nil {
+                camera.torchMode = .off
+                camera.unlockForConfiguration()
+            }
+        }
         var log: [String] = []
         for level in [Float(0.25), Float(0.6), Float(1.0)] {
-            try camera.lockForConfiguration()
-            try camera.setTorchModeOn(level: level)
-            camera.unlockForConfiguration()
+            try {
+                try camera.lockForConfiguration()
+                defer { camera.unlockForConfiguration() }
+                try camera.setTorchModeOn(level: level)
+            }()
             // Wait for hardware torch ramp to settle before sampling actual torchLevel.
             try await Task.sleep(for: .milliseconds(300))
             let actual = camera.torchLevel
             log.append(String(format: "req=%.2f actual=%.2f", level, actual))
         }
-        try camera.lockForConfiguration()
-        camera.torchMode = .off
-        camera.unlockForConfiguration()
         return log
     }
 

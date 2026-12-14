@@ -242,6 +242,13 @@ public struct ObservationBundleReader: Sendable {
 
     public func verifyAll() throws -> BundleVerificationReport {
         let manifest = try loadManifest()
+        let validBlobIds = Set(manifest.blobs.map(\.id))
+        for obs in manifest.observations {
+            let referencedIds = [obs.imageBlobId, obs.rawBlobId, obs.depthBlobId, obs.confidenceBlobId, obs.imuBlobId].compactMap { $0 }
+            for refId in referencedIds where !validBlobIds.contains(refId) {
+                throw ObservationBundleError.blobNotFound(refId)
+            }
+        }
         var chunkCount = 0
         var totalBytes = 0
         for blob in manifest.blobs {

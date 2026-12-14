@@ -215,6 +215,23 @@ final class RoomTwinCoreTests: XCTestCase {
         corrupted[0] ^= 0xAA
         try corrupted.write(to: firstChunkURL)
         XCTAssertThrowsError(try reader.verifyAll())
+
+        // Manifest observation referencing a missing blob ID must fail verifyAll().
+        let missingRefURL = tmp.appendingPathComponent("missing-ref", isDirectory: true)
+        let badWriter = try ObservationBundleWriter(rootURL: missingRefURL, bundleId: "missing-ref")
+        badWriter.appendObservation(
+            ObservationRecord(
+                id: "obs-bad",
+                sessionId: "sess-1",
+                epochId: "ep-1",
+                track: .arkitGuided,
+                sensorId: "wide_back",
+                monotonicTimestampSeconds: 1.0,
+                imageBlobId: "nonexistent_blob_id"
+            )
+        )
+        _ = try badWriter.commit()
+        XCTAssertThrowsError(try ObservationBundleReader(rootURL: missingRefURL).verifyAll())
     }
 
     func testMetalROISharpnessComputeKernel() throws {
