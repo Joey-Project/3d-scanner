@@ -43,11 +43,10 @@ public enum HardwareCapabilityProbe {
                     maxVideoW = Int(dims.width)
                     maxVideoH = Int(dims.height)
                 }
-                for photoDim in fmt.supportedMaxPhotoDimensions {
-                    if Int(photoDim.width) * Int(photoDim.height) > maxPhotoW * maxPhotoH {
-                        maxPhotoW = Int(photoDim.width)
-                        maxPhotoH = Int(photoDim.height)
-                    }
+                for photoDim in fmt.supportedMaxPhotoDimensions
+                where Int(photoDim.width) * Int(photoDim.height) > maxPhotoW * maxPhotoH {
+                    maxPhotoW = Int(photoDim.width)
+                    maxPhotoH = Int(photoDim.height)
                 }
                 for range in fmt.videoSupportedFrameRateRanges {
                     maxFPS = max(maxFPS, range.maxFrameRate)

@@ -135,8 +135,10 @@ public final class ExternalStorageManager: ObservableObject {
         coordinator.coordinate(writingItemAt: dirURL, options: [], error: &coordError) { targetDir in
             do {
                 let report = try ExternalArchiveSync.syncBundle(from: localBundleURL, toExternalParentURL: targetDir)
-                summary =
-                    "Verified OK (\(report.destinationURL.lastPathComponent)): copied \(report.chunksCopied), skipped \(report.chunksSkippedAlreadyVerified) chunks"
+                let bundleName = report.destinationURL.lastPathComponent
+                let copied = report.chunksCopied
+                let skipped = report.chunksSkippedAlreadyVerified
+                summary = "Verified OK (\(bundleName)): copied \(copied), skipped \(skipped) chunks"
             } catch {
                 summary = "Sync interrupted (local intact): \(error.localizedDescription)"
             }

@@ -56,9 +56,9 @@ struct RoomTwinCLI {
                         let raw = try reader.readBlob(id: rawId, manifest: manifest, verify: true)
                         details.append("raw=\(raw.count)B")
                     }
-                    print(
-                        "[\(index)] \(obs.id) track=\(obs.track.rawValue) lod=\(obs.focusLOD.rawValue) t=\(String(format: "%.3f", obs.monotonicTimestampSeconds))s \(details.joined(separator: ", "))"
-                    )
+                    let tsText = String(format: "%.3f", obs.monotonicTimestampSeconds)
+                    let summary = details.joined(separator: ", ")
+                    print("[\(index)] \(obs.id) track=\(obs.track.rawValue) lod=\(obs.focusLOD.rawValue) t=\(tsText)s \(summary)")
                 }
 
             case "self-test":
@@ -105,8 +105,10 @@ struct RoomTwinCLI {
 
         let report = try ObservationBundleReader(rootURL: bundleURL).verifyAll()
         let syncReport = try ExternalArchiveSync.syncBundle(from: bundleURL, toExternalParentURL: extURL)
+        let syncedName = syncReport.destinationURL.lastPathComponent
         print(
-            "SELF-TEST PASSED: verified \(report.blobCount) blobs (\(report.totalVerifiedBytes)B), synced \(syncReport.chunksCopied) chunks to \(syncReport.destinationURL.lastPathComponent)"
+            "SELF-TEST PASSED: verified \(report.blobCount) blobs (\(report.totalVerifiedBytes)B), "
+                + "synced \(syncReport.chunksCopied) chunks to \(syncedName)"
         )
     }
 

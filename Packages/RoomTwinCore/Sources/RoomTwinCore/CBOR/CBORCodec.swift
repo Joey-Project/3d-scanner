@@ -643,8 +643,8 @@ private struct _CBORKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingContain
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
         let v = try require(key)
-        if type == Data.self, case .byteString(let d) = v {
-            return d as! T
+        if type == Data.self, case .byteString(let d) = v, let typed = d as? T {
+            return typed
         }
         return try T(from: _CBORDecoderBox(value: v, codingPath: codingPath + [key]))
     }
@@ -718,8 +718,8 @@ private struct _CBORUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let idx = currentIndex
         let v = try next()
-        if type == Data.self, case .byteString(let d) = v {
-            return d as! T
+        if type == Data.self, case .byteString(let d) = v, let typed = d as? T {
+            return typed
         }
         return try T(from: _CBORDecoderBox(value: v, codingPath: codingPath + [_IndexKey(intValue: idx)]))
     }
@@ -773,8 +773,8 @@ private struct _CBORSingleValueDecodingContainer: SingleValueDecodingContainer {
     func decode(_ type: UInt64.Type) throws -> UInt64 { try _extractUInt64(value) }
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        if type == Data.self, case .byteString(let d) = value {
-            return d as! T
+        if type == Data.self, case .byteString(let d) = value, let typed = d as? T {
+            return typed
         }
         return try T(from: _CBORDecoderBox(value: value, codingPath: codingPath))
     }
