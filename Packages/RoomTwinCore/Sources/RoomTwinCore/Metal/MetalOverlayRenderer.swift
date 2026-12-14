@@ -1,0 +1,291 @@
+import CoreVideo
+import Foundation
+import Metal
+import simd
+
+public struct OverlayRenderConfig: Sendable {
+    public var viewProjectionMatrix: simd_float4x4
+    public var targetModelMatrix: simd_float4x4
+    public var lineColor: SIMD4<Float>
+    public var focusROINormalized: SIMD4<Float>
+    public var gravityRollRadians: Float
+    public var toleranceState: Float
+    public var uvCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)
+
+    public init(
+        viewProjectionMatrix: simd_float4x4 = matrix_identity_float4x4,
+        targetModelMatrix: simd_float4x4 = matrix_identity_float4x4,
+        lineColor: SIMD4<Float> = SIMD4<Float>(0.15, 0.92, 0.55, 1.0),
+        focusROINormalized: SIMD4<Float> = SIMD4<Float>(0.2, 0.2, 0.8, 0.8),
+        gravityRollRadians: Float = 0,
+        toleranceState: Float = 0,
+        uvCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) = (
+            SIMD2<Float>(0, 1), SIMD2<Float>(1, 1), SIMD2<Float>(0, 0), SIMD2<Float>(1, 0)
+        )
+    ) {
+        self.viewProjectionMatrix = viewProjectionMatrix
+        self.targetModelMatrix = targetModelMatrix
+        self.lineColor = lineColor
+        self.focusROINormalized = focusROINormalized
+        self.gravityRollRadians = gravityRollRadians
+        self.toleranceState = toleranceState
+        self.uvCorners = uvCorners
+    }
+}
+
+private struct OverlayUniformsGPU {
+    var viewProjection: simd_float4x4
+    var modelMatrix: simd_float4x4
+    var lineColor: SIMD4<Float>
+    var roiRectNormalized: SIMD4<Float>
+    var gravityHorizonY: Float
+    var gravityRollRadians: Float
+    var toleranceState: Float
+    var _pad: Float
+}
+
+public enum MetalRendererError: Error, LocalizedError, Sendable {
+    case metalUnavailable
+    case commandQueueFailed
+    case shaderLibraryMissing
+    case textureCacheCreationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .metalUnavailable: return "Metal device unavailable"
+        case .commandQueueFailed: return "Failed to create Metal command queue"
+        case .shaderLibraryMissing: return "Failed to load RoomTwinCore Metal shader library"
+        case .textureCacheCreationFailed: return "Failed to create CVMetalTextureCache"
+        }
+    }
+}
+
+private final class CVMetalTextureRetainer: @unchecked Sendable {
+    let textures: [CVMetalTexture]
+    let cache: CVMetalTextureCache?
+    init(textures: [CVMetalTexture], cache: CVMetalTextureCache?) {
+        self.textures = textures
+        self.cache = cache
+    }
+}
+
+/// Cross-platform pure Metal renderer & GPU ROI quality gate (iOS + macOS shared).
+public final class MetalOverlayRenderer: @unchecked Sendable {
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    private let cameraPipeline: MTLRenderPipelineState
+    private let placeholderPipeline: MTLRenderPipelineState
+    private let wireframePipeline: MTLRenderPipelineState
+    private let sharpnessPipeline: MTLComputePipelineState
+    private let cubeVertexBuffer: MTLBuffer
+    private let cubeVertexCount: Int
+    private let sharpnessSumBuffer: MTLBuffer
+    private let sharpnessCountBuffer: MTLBuffer
+    private var textureCache: CVMetalTextureCache?
+
+    public init(device: MTLDevice? = MTLCreateSystemDefaultDevice(), pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+        guard let dev = device else { throw MetalRendererError.metalUnavailable }
+        self.device = dev
+        guard let queue = dev.makeCommandQueue() else { throw MetalRendererError.commandQueueFailed }
+        self.commandQueue = queue
+
+        let library = try Self.loadShaderLibrary(device: dev)
+
+        let camDesc = MTLRenderPipelineDescriptor()
+        camDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
+        camDesc.fragmentFunction = library.makeFunction(name: "cameraYCbCrFragment")
+        camDesc.colorAttachments[0].pixelFormat = pixelFormat
+        self.cameraPipeline = try dev.makeRenderPipelineState(descriptor: camDesc)
+
+        let phDesc = MTLRenderPipelineDescriptor()
+        phDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
+        phDesc.fragmentFunction = library.makeFunction(name: "cameraPlaceholderFragment")
+        phDesc.colorAttachments[0].pixelFormat = pixelFormat
+        self.placeholderPipeline = try dev.makeRenderPipelineState(descriptor: phDesc)
+
+        let wireDesc = MTLRenderPipelineDescriptor()
+        wireDesc.vertexFunction = library.makeFunction(name: "wireframeVertex")
+        wireDesc.fragmentFunction = library.makeFunction(name: "wireframeFragment")
+        wireDesc.colorAttachments[0].pixelFormat = pixelFormat
+        wireDesc.colorAttachments[0].isBlendingEnabled = true
+        wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        let vDesc = MTLVertexDescriptor()
+        vDesc.attributes[0].format = .float3
+        vDesc.attributes[0].offset = 0
+        vDesc.attributes[0].bufferIndex = 0
+        vDesc.layouts[0].stride = MemoryLayout<SIMD3<Float>>.stride
+        wireDesc.vertexDescriptor = vDesc
+        self.wireframePipeline = try dev.makeRenderPipelineState(descriptor: wireDesc)
+
+        guard let sharpFn = library.makeFunction(name: "roiSharpnessKernel") else {
+            throw MetalRendererError.shaderLibraryMissing
+        }
+        self.sharpnessPipeline = try dev.makeComputePipelineState(function: sharpFn)
+
+        let verts = Self.makeUnitCubeLineVertices()
+        self.cubeVertexCount = verts.count
+        guard let vb = dev.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared),
+            let sb = dev.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared),
+            let cb = dev.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
+        else {
+            throw MetalRendererError.commandQueueFailed
+        }
+        self.cubeVertexBuffer = vb
+        self.sharpnessSumBuffer = sb
+        self.sharpnessCountBuffer = cb
+
+        var cache: CVMetalTextureCache?
+        let status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
+        if status != kCVReturnSuccess || cache == nil {
+            throw MetalRendererError.textureCacheCreationFailed
+        }
+        self.textureCache = cache
+    }
+
+    public func computeROISharpness(pixelBuffer: CVPixelBuffer, roiNormalized: SIMD4<Float>) -> Double? {
+        guard let cache = textureCache, CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else {
+            return nil
+        }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        var cvTex: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, width, height, 0, &cvTex
+        )
+        guard status == kCVReturnSuccess, let cvTex, let lumaTex = CVMetalTextureGetTexture(cvTex) else {
+            return nil
+        }
+        return computeROISharpness(lumaTexture: lumaTex, roiNormalized: roiNormalized)
+    }
+
+    public func computeROISharpness(lumaTexture: MTLTexture, roiNormalized: SIMD4<Float>) -> Double? {
+        sharpnessSumBuffer.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        sharpnessCountBuffer.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+
+        guard let cmd = commandQueue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+        var roi = roiNormalized
+        enc.setComputePipelineState(sharpnessPipeline)
+        enc.setTexture(lumaTexture, index: 0)
+        enc.setBytes(&roi, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        enc.setBuffer(sharpnessSumBuffer, offset: 0, index: 1)
+        enc.setBuffer(sharpnessCountBuffer, offset: 0, index: 2)
+
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let gridSize = MTLSize(width: lumaTexture.width, height: lumaTexture.height, depth: 1)
+        enc.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        let sumFixed = sharpnessSumBuffer.contents().load(as: UInt32.self)
+        let count = sharpnessCountBuffer.contents().load(as: UInt32.self)
+        guard count > 0 else { return 0 }
+        return Double(sumFixed) / (1024.0 * Double(count))
+    }
+
+    public func encodeFrame(
+        into renderPassDescriptor: MTLRenderPassDescriptor,
+        commandBuffer: MTLCommandBuffer,
+        pixelBuffer: CVPixelBuffer?,
+        config: OverlayRenderConfig
+    ) {
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            return
+        }
+
+        var uniforms = OverlayUniformsGPU(
+            viewProjection: config.viewProjectionMatrix,
+            modelMatrix: config.targetModelMatrix,
+            lineColor: config.lineColor,
+            roiRectNormalized: config.focusROINormalized,
+            gravityHorizonY: 0.5,
+            gravityRollRadians: config.gravityRollRadians,
+            toleranceState: config.toleranceState,
+            _pad: 0
+        )
+        var uvArray: [SIMD2<Float>] = [
+            config.uvCorners.0, config.uvCorners.1, config.uvCorners.2, config.uvCorners.3,
+        ]
+
+        if let pb = pixelBuffer, let (yCV, cCV, yTex, cbcrTex) = makeYCbCrTextures(from: pb) {
+            encoder.setRenderPipelineState(cameraPipeline)
+            encoder.setVertexBytes(&uvArray, length: uvArray.count * MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.setFragmentTexture(yTex, index: 0)
+            encoder.setFragmentTexture(cbcrTex, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            // Retain Core Video texture wrappers until the GPU finishes executing this command buffer.
+            let retainer = CVMetalTextureRetainer(textures: [yCV, cCV], cache: textureCache)
+            commandBuffer.addCompletedHandler { _ in
+                if let cache = retainer.cache {
+                    CVMetalTextureCacheFlush(cache, 0)
+                }
+                _ = retainer.textures
+            }
+        } else {
+            encoder.setRenderPipelineState(placeholderPipeline)
+            encoder.setVertexBytes(&uvArray, length: uvArray.count * MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+
+        encoder.setRenderPipelineState(wireframePipeline)
+        encoder.setVertexBuffer(cubeVertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: cubeVertexCount)
+
+        encoder.endEncoding()
+    }
+
+    private func makeYCbCrTextures(from pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, CVMetalTexture, MTLTexture, MTLTexture)? {
+        guard let cache = textureCache, CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 else {
+            return nil
+        }
+        let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let yH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let cW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let cH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+
+        var yCV: CVMetalTexture?
+        var cCV: CVMetalTexture?
+        let s0 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, yW, yH, 0, &yCV)
+        let s1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, cW, cH, 1, &cCV)
+        guard s0 == kCVReturnSuccess, s1 == kCVReturnSuccess,
+            let yCV, let cCV,
+            let yTex = CVMetalTextureGetTexture(yCV),
+            let cTex = CVMetalTextureGetTexture(cCV)
+        else {
+            return nil
+        }
+        return (yCV, cCV, yTex, cTex)
+    }
+
+    private static func loadShaderLibrary(device: MTLDevice) throws -> MTLLibrary {
+        if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.module) {
+            return defaultLib
+        }
+        if let url = Bundle.module.url(forResource: "OverlayShaders", withExtension: "metal"),
+            let source = try? String(contentsOf: url, encoding: .utf8)
+        {
+            return try device.makeLibrary(source: source, options: nil)
+        }
+        throw MetalRendererError.shaderLibraryMissing
+    }
+
+    private static func makeUnitCubeLineVertices() -> [SIMD3<Float>] {
+        let p: [SIMD3<Float>] = [
+            SIMD3(-0.5, -0.5, -0.5), SIMD3(0.5, -0.5, -0.5),
+            SIMD3(0.5, 0.5, -0.5), SIMD3(-0.5, 0.5, -0.5),
+            SIMD3(-0.5, -0.5, 0.5), SIMD3(0.5, -0.5, 0.5),
+            SIMD3(0.5, 0.5, 0.5), SIMD3(-0.5, 0.5, 0.5),
+        ]
+        let edges: [(Int, Int)] = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+        return edges.flatMap { [p[$0.0], p[$0.1]] }
+    }
+}
