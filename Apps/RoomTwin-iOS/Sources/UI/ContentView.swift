@@ -146,7 +146,16 @@ public struct ContentView: View {
                         .background(Color.green.opacity(0.88), in: Capsule())
                         .foregroundStyle(.black)
                 }
+                if let change = capture.pendingChangeEvent {
+                    changeDetectionBanner(change)
+                }
+                if capture.isTier2CornerPickMode {
+                    tier2RelocalizationBar
+                }
                 Spacer()
+                if capture.hasValidSelection {
+                    plannerRecommendationPill
+                }
                 bottomGuidedWizardDeck
             }
             .padding(.horizontal, 10)
@@ -199,6 +208,101 @@ public struct ContentView: View {
             let profile = await capture.requestCameraPermissionAndStart()
             capabilityProfile = profile
         }
+    }
+
+    // MARK: - S2 Active Experiment Planner Pill, Change Isolation Banner & Tier 2 Alignment Bar
+
+    private var plannerRecommendationPill: some View {
+        let rec = capture.currentPlannerRecommendation()
+        return Button {
+            switch rec.kind {
+            case .confirmWallFlushOrBackFace:
+                if let f = rec.targetFace { selectedFace = f }
+                refineSubTool = .faces
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .applyRulerOrCardScale:
+                refineSubTool = .ruler
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .enterManualDimension:
+                if let ax = rec.targetAxis { rulerAxis = ax }
+                refineSubTool = .tune
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .readyToComplete:
+                capture.completeCurrentObject()
+            case .captureAdditionalViewpoint, .inspectDoorSwingClearance:
+                break
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: rec.kind == .readyToComplete ? "checkmark.seal.fill" : "lightbulb.fill")
+                    .foregroundStyle(rec.kind == .readyToComplete ? .green : .yellow)
+                Text(rec.title)
+                    .font(.caption2.bold())
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                Spacer(minLength: 4)
+                if rec.kind != .captureAdditionalViewpoint {
+                    Text("去处理 ›")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.cyan)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.68), in: Capsule())
+        }
+    }
+
+    private func changeDetectionBanner(_ event: ChangeDetectionEvent) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(
+                String(
+                    format: "检测到「%@」位姿变化（位移 %.0fmm / 偏转 %.0f°）",
+                    event.instanceName,
+                    event.translationResidualMeters * 1000.0,
+                    event.yawResidualDegrees
+                )
+            )
+            .font(.caption.bold())
+            .foregroundStyle(.white)
+            Text("确认属性以保护静态刚性重定位锚点池：")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.8))
+            HStack(spacing: 6) {
+                ForEach(ChangeResolutionChoice.allCases, id: \.self) { choice in
+                    Button(choice.displayName) {
+                        capture.resolvePendingChange(choice)
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderedProminent)
+                    .tint(choice == event.suggestedChoice ? .orange : .gray)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var tier2RelocalizationBar: some View {
+        HStack(spacing: 8) {
+            Text("Tier 2 对齐：已选 \(capture.tier2PickedARCorners.count)/2 个刚性角点")
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+            Spacer()
+            Button("标记此角点") {
+                capture.pickTier2CornerAtReticle()
+            }
+            .font(.caption.bold())
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            Button("取消") {
+                capture.isTier2CornerPickMode = false
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: - Center Measure-Style Reticle
@@ -770,7 +874,13 @@ public struct ContentView: View {
                         case .library:
                             drawerLibrarySection
                         case .room:
-                            RoomLayoutWorkbenchView(libraryAssets: capture.libraryAssets)
+                            RoomLayoutWorkbenchView(
+                                capture: capture,
+                                onStartTier2PickInAR: {
+                                    showToolsDrawer = false
+                                    capture.beginTier2CornerRelocalization()
+                                }
+                            )
                         case .fit:
                             drawerFitSection
                         case .probes:

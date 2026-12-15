@@ -14,9 +14,11 @@ public struct CompletedObjectReviewSheet: View {
     @State private var objectName: String = ""
     @State private var rigidity: ObjectRigidity = .static
     @State private var isReferenceItem: Bool = false
+    @State private var addToMeasuredRoom: Bool = true
     @State private var yawAngle: Float = 0.55
     @State private var pitchAngle: Float = 0.35
     @State private var savedConfirmation: Bool = false
+    @State private var exportedOBJURL: URL?
 
     public var body: some View {
         NavigationStack {
@@ -151,6 +153,8 @@ public struct CompletedObjectReviewSheet: View {
                             }
                             .pickerStyle(.segmented)
                         }
+                        Toggle("同时按真实 AR 坐标加入当前房间（同屏 LOD 1 可见）", isOn: $addToMeasuredRoom)
+                            .font(.caption)
                         Toggle("同时登记为个人尺寸参考物", isOn: $isReferenceItem)
                             .font(.caption)
 
@@ -180,6 +184,15 @@ public struct CompletedObjectReviewSheet: View {
                             .tint(.green)
                         }
                         .font(.subheadline.bold())
+
+                        if let url = exportedOBJURL {
+                            ShareLink(item: url) {
+                                Label("分享 3D 模型 (.obj，可 AirDrop 到 Mac 预览)", systemImage: "square.and.arrow.up")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.bold())
+                        }
                     }
                     .padding(12)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
@@ -205,6 +218,7 @@ public struct CompletedObjectReviewSheet: View {
                     }
                 }
                 capture.slotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
+                exportedOBJURL = capture.exportSnapshotToOBJFile(snapshot: snapshot, name: objectName, rigidity: rigidity)
             }
         }
     }
@@ -215,6 +229,10 @@ public struct CompletedObjectReviewSheet: View {
             rigidity: rigidity,
             isReference: isReferenceItem
         )
+        if addToMeasuredRoom {
+            capture.addSnapshotToMeasuredRoom(snapshot: snapshot, name: objectName, rigidity: rigidity)
+        }
+        exportedOBJURL = capture.exportSnapshotToOBJFile(snapshot: snapshot, name: objectName, rigidity: rigidity)
         savedConfirmation = true
     }
 

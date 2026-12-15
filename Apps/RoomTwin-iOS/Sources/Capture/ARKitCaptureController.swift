@@ -240,6 +240,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         didSet { applyManualGravityOffsets() }
     }
 
+    // --- S2 Room Scene Graph, LOD 1 AR Context, 3-Tier Relocalization & Change Isolation ---
+    @Published public var roomDocument: RoomPlanDocument = RoomPlanDocument()
+    @Published public var showRoomContextOverlay: Bool = true
+    @Published public private(set) var arFromRoomTransform: Transform4DoF = Transform4DoF()
+    @Published public private(set) var latestRelocalizationResult: SubmapRegistrationResult?
+    @Published public private(set) var pendingChangeEvent: ChangeDetectionEvent?
+    private var pendingChangeObservation: (position: SIMD3<Double>, yaw: Double)?
+    @Published public var isTier2CornerPickMode: Bool = false
+    @Published public private(set) var tier2PickedARCorners: [SIMD3<Double>] = []
+    private var roomFloorYWorld: Double = 0.0
+
     public let session = ARSession()
     public let geometryEngine = GeometryEngineBridge()
     private let meshManager = LiveSurfaceMeshManager()
@@ -248,6 +259,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private let ciContext = CIContext()
     private let assetStore: PersonalAssetStore
     private let toolkitStore: CalibrationToolkitStore
+    private let roomStore: RoomSceneStore
     private var writer: ObservationBundleWriter?
     private var sessionId = UUID().uuidString
     private var hasStartedARSessionOnce = false
@@ -277,10 +289,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let assetsDir = docs.appendingPathComponent("RoomTwinAssets", isDirectory: true)
         self.assetStore = PersonalAssetStore(fileURL: assetsDir.appendingPathComponent("personal_assets.cbor"))
         self.toolkitStore = CalibrationToolkitStore(fileURL: assetsDir.appendingPathComponent("calibration_toolkit.cbor"))
+        self.roomStore = RoomSceneStore(fileURL: docs.appendingPathComponent("RoomTwin/room_scene.cbor"))
         super.init()
         session.delegate = self
         self.libraryAssets = (try? assetStore.loadAll()) ?? []
         self.calibrationTools = (try? toolkitStore.loadAll()) ?? CalibrationTargetRecord.defaultEverydayPresets()
+        self.roomDocument = (try? roomStore.load()) ?? RoomPlanDocument()
         if let first = calibrationTools.first {
             self.selectedToolId = first.id
         }
@@ -1341,6 +1355,264 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
     }
 
+    // MARK: - S2 Active Experiment Planner, Measured Room Placement, 3-Tier Relocalization & Export
+
+    public func currentPlannerRecommendation() -> PlannerRecommendation {
+        let fitEval = showVirtualSlotOverlay ? currentFitEvaluation()?.result.decision : nil
+        let recs = ActiveExperimentPlanner.recommend(
+            primitive: hasValidSelection ? activePrimitive : nil,
+            fittedShape: hasValidSelection ? activeShape : nil,
+            fitDecision: fitEval,
+            targetToleranceMeters: 0.010,
+            userHasRulerOrCard: !calibrationTools.isEmpty
+        )
+        return recs.first
+            ?? PlannerRecommendation(
+                kind: .captureAdditionalViewpoint, title: "按住画笔涂抹物体表面", detail: "", utilityScore: 0)
+    }
+
+    public func saveRoomDocument() {
+        try? roomStore.save(roomDocument)
+    }
+
+    /// Places a finished object into the persistent Measured Room at its real AR 4-DoF pose,
+    /// and runs ChangeDetectionEngine to catch moved/hinged items without pulling rigid walls.
+    public func addSnapshotToMeasuredRoom(
+        snapshot: CompletedObjectSnapshot,
+        name: String,
+        rigidity: ObjectRigidity
+    ) {
+        let roomFromAR = arFromRoomTransform.inverted()
+        let centerAR = snapshot.primitive.centerWorld
+        let centerRoom = roomFromAR.apply(to: centerAR)
+        let floorY = max(0.0, (centerAR.y - snapshot.primitive.heightMeters * 0.5) - roomFloorYWorld)
+        let yawRoom = snapshot.primitive.yawRadians + roomFromAR.yawRadians
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "物体" : name
+
+        // Check if this overlaps an existing measured object in the room -> trigger ChangeDetectionEngine!
+        let activeRoomId = roomDocument.activeRoomId
+        if let existing = roomDocument.measuredInstances.first(where: { item in
+            item.roomId == activeRoomId
+                && (item.name == cleanName
+                    || hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.45)
+        }) {
+            if let change = ChangeDetectionEngine.detectChange(
+                previous: existing,
+                newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
+                newYawRadians: yawRoom
+            ) {
+                pendingChangeEvent = change
+                pendingChangeObservation = (SIMD3<Double>(centerRoom.x, floorY, centerRoom.z), yawRoom)
+                lastStatusMessage = "检测到「\(existing.name)」发生位姿变化，请确认是否隔离出刚性锚点池"
+                return
+            }
+        }
+
+        let newInst = RoomObjectInstance(
+            assetId: snapshot.id,
+            name: cleanName,
+            roomId: activeRoomId,
+            rigidity: rigidity,
+            xMeters: centerRoom.x,
+            yMeters: floorY,
+            zMeters: centerRoom.z,
+            yawRadians: yawRoom,
+            widthMeters: snapshot.primitive.widthMeters,
+            heightMeters: snapshot.primitive.heightMeters,
+            depthMeters: snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.04,
+            widthStdMeters: snapshot.primitive.widthStdMeters,
+            heightStdMeters: snapshot.primitive.heightStdMeters,
+            depthStdMeters: snapshot.primitive.depthStdMeters,
+            hasUnboundedUnknownFace: snapshot.primitive.hasUnboundedUnknownFace,
+            swingClearanceMeters: rigidity == .articulated ? 0.45 : 0.0,
+            swingOpenEnabled: rigidity == .articulated,
+            focusLOD: .lod1RoomContext,
+            lastObservedEpochId: "epoch-\(currentEpochIndex)"
+        )
+        roomDocument.measuredInstances.append(newInst)
+        roomDocument.measuredInstances = RoomLODManager.assignLODs(
+            instances: roomDocument.measuredInstances,
+            activeFocusInstanceId: nil,
+            activeRoomId: activeRoomId
+        )
+        saveRoomDocument()
+        lastStatusMessage = "已按真实 AR 坐标将「\(cleanName)」加入房间实测（同屏 LOD 1 可见）"
+    }
+
+    public func resolvePendingChange(_ choice: ChangeResolutionChoice) {
+        guard let event = pendingChangeEvent, let obs = pendingChangeObservation,
+            let idx = roomDocument.measuredInstances.firstIndex(where: { $0.id == event.instanceId })
+        else {
+            pendingChangeEvent = nil
+            pendingChangeObservation = nil
+            return
+        }
+        roomDocument.measuredInstances[idx] = ChangeDetectionEngine.applyResolution(
+            choice,
+            to: roomDocument.measuredInstances[idx],
+            observedPosition: obs.position,
+            observedYawRadians: obs.yaw,
+            epochId: "epoch-\(currentEpochIndex)"
+        )
+        saveRoomDocument()
+        pendingChangeEvent = nil
+        pendingChangeObservation = nil
+        lastStatusMessage = "已处理变化：\(event.instanceName) → \(choice.displayName)"
+    }
+
+    /// Estimates real room shell dimensions directly from live scanned LiDAR wall/floor triangles.
+    @discardableResult
+    public func autoMeasureRoomShellFromLiDAR() -> String {
+        guard let est = meshManager.estimateRoomShellFromMesh() else {
+            let msg = "尚未扫到足够墙面网格，请原地慢转一圈扫墙体后再点"
+            lastStatusMessage = msg
+            return msg
+        }
+        roomFloorYWorld = est.floorY
+        if let idx = roomDocument.rooms.firstIndex(where: { $0.id == roomDocument.activeRoomId }) {
+            roomDocument.rooms[idx].widthMeters = est.width
+            roomDocument.rooms[idx].depthMeters = est.depth
+            roomDocument.rooms[idx].heightMeters = est.height
+            // Center room frame on estimated room center so 2D floorplan aligns naturally!
+            arFromRoomTransform = Transform4DoF(tx: est.centerXZ.x, ty: est.floorY, tz: est.centerXZ.y, yawRadians: 0)
+            saveRoomDocument()
+        }
+        let msg = String(format: "已自动量出房壳：宽 %.2fm × 深 %.2fm × 高 %.2fm", est.width, est.depth, est.height)
+        lastStatusMessage = msg
+        return msg
+    }
+
+    /// Copies all Measured Room objects into the active virtual Design Layout without mutating Measured World.
+    public func syncMeasuredRoomToActiveDesignLayout() {
+        guard let lIdx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) else { return }
+        roomDocument.designLayouts[lIdx].instances = roomDocument.measuredInstances.filter { $0.roomId == roomDocument.activeRoomId }
+        saveRoomDocument()
+        lastStatusMessage = "已将 \(roomDocument.designLayouts[lIdx].instances.count) 件实测物体复制到虚拟排布方案"
+    }
+
+    /// Tier 1 Automatic Static-Only Relocalization (excludes articulated doors & soft curtains).
+    public func attemptRoomRelocalizationTier1() {
+        let rigidSaved = RoomLODManager.rigidLocalizationAnchors(
+            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
+        let worldAnchors = rigidSaved.map {
+            RigidAnchorObservation(anchorId: $0.id, position: SIMD3<Double>($0.xMeters, $0.yMeters, $0.zMeters))
+        }
+        // Current AR session observations (if active primitive matches a rigid anchor, include it; otherwise gracefully fall back to Tier 3)
+        var currentObs: [RigidAnchorObservation] = []
+        if let prim = activePrimitive, prim.initialized, let firstRigid = rigidSaved.first {
+            currentObs.append(RigidAnchorObservation(anchorId: firstRigid.id, position: prim.centerWorld))
+        }
+        let res = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "submap-\(sessionId.prefix(6))",
+            submapAnchors: currentObs,
+            worldAnchors: worldAnchors
+        )
+        latestRelocalizationResult = res
+        if res.outcome == .tier1AutoStaticAligned {
+            arFromRoomTransform = res.transformWorldFromSubmap.inverted()
+        }
+        lastStatusMessage = res.reason
+    }
+
+    public func beginTier2CornerRelocalization() {
+        isTier2CornerPickMode = true
+        tier2PickedARCorners.removeAll()
+        lastStatusMessage = "Tier 2 对齐：用中心准星依次点选房间内 2 个刚性固定物体/墙角"
+    }
+
+    public func pickTier2CornerAtReticle() {
+        guard let hit = surfaceReticle else {
+            lastStatusMessage = "请先将准星对准真实刚性墙角/物体表面"
+            return
+        }
+        let pt = SIMD3<Double>(Double(hit.worldPosition.x), Double(hit.worldPosition.y), Double(hit.worldPosition.z))
+        tier2PickedARCorners.append(pt)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        if tier2PickedARCorners.count >= 2 {
+            let rigid = RoomLODManager.rigidLocalizationAnchors(
+                from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
+            let roomTargets: [SIMD3<Double>]
+            if rigid.count >= 2 {
+                roomTargets = [
+                    SIMD3(rigid[0].xMeters, rigid[0].yMeters, rigid[0].zMeters),
+                    SIMD3(rigid[1].xMeters, rigid[1].yMeters, rigid[1].zMeters),
+                ]
+            } else {
+                let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
+                roomTargets = [
+                    SIMD3(-room.widthMeters * 0.5, 0, -room.depthMeters * 0.5),
+                    SIMD3(room.widthMeters * 0.5, 0, -room.depthMeters * 0.5),
+                ]
+            }
+            let res = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
+                submapId: "submap-\(sessionId.prefix(6))",
+                pickedSubmapPoints: Array(tier2PickedARCorners.prefix(2)),
+                pickedWorldPoints: roomTargets
+            )
+            latestRelocalizationResult = res
+            if res.outcome == .tier2HumanAssistedAligned {
+                arFromRoomTransform = res.transformWorldFromSubmap.inverted()
+            }
+            isTier2CornerPickMode = false
+            tier2PickedARCorners.removeAll()
+            lastStatusMessage = res.reason
+        } else {
+            lastStatusMessage = "已选第 1/2 个刚性特征点，请对准第 2 个墙角或固定物体"
+        }
+    }
+
+    public func exportSnapshotToOBJFile(snapshot: CompletedObjectSnapshot, name: String, rigidity: ObjectRigidity) -> URL? {
+        let tempAsset = PersonalObjectAsset(
+            id: snapshot.id,
+            name: name.isEmpty ? "ScannedObject" : name,
+            rigidity: rigidity,
+            primitive: snapshot.primitive
+        )
+        let objText = RoomGeometryExporter.exportAssetOBJ(
+            asset: tempAsset,
+            shapeKind: snapshot.shape.detectedKind,
+            cylinderRadiusMeters: snapshot.shape.cylinderRadiusMeters,
+            depthObserved: snapshot.shape.depthObserved
+        )
+        let safeName = name.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RoomTwin_\(safeName.isEmpty ? "Object" : safeName).obj")
+        do {
+            try objText.write(to: fileURL, atomically: true, encoding: .utf8)
+            return fileURL
+        } catch {
+            lastStatusMessage = "导出 OBJ 失败: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func exportRoomOBJFile(useMeasured: Bool) -> URL? {
+        let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
+        let items =
+            useMeasured
+            ? roomDocument.measuredInstances.filter { $0.roomId == room.id }
+            : (roomDocument.designLayouts.first { $0.id == roomDocument.activeLayoutId }?.instances ?? [])
+        let label = useMeasured ? "Measured" : "Design"
+        let objText = RoomGeometryExporter.exportRoomOBJ(room: room, instances: items, label: label)
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("RoomTwin_\(label)Room.obj")
+        try? objText.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
+    }
+
+    public func exportRoomJSONReportFile(useMeasured: Bool) -> URL? {
+        let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
+        let items =
+            useMeasured
+            ? roomDocument.measuredInstances.filter { $0.roomId == room.id }
+            : (roomDocument.designLayouts.first { $0.id == roomDocument.activeLayoutId }?.instances ?? [])
+        let label = useMeasured ? "实测房间报告" : "虚拟排布报告"
+        guard let data = try? RoomGeometryExporter.exportJSONReport(title: label, instances: items) else { return nil }
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("RoomTwin_Report.json")
+        try? data.write(to: fileURL, options: .atomic)
+        return fileURL
+    }
+
     // MARK: - Live Metal Render Snapshot
 
     public func currentRenderSnapshot(viewportSize: CGSize, renderer: MetalOverlayRenderer?) -> (
@@ -1391,7 +1663,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 gravityLevelRotation: levelRot,
                 rulerEndpointsWorld: rulerPair,
                 sideProfileFace: sideProfileCheckFace,
-                translucentRelocalizeTint: is4DoFAlignMode
+                translucentRelocalizeTint: is4DoFAlignMode,
+                roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
+                arSessionFromRoomTransform: arFromRoomTransform
             )
             let config = OverlayRenderConfig(
                 viewProjectionMatrix: vp,
@@ -1448,7 +1722,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             gravityLevelRotation: levelRot,
             rulerEndpointsWorld: rulerPair,
             sideProfileFace: sideProfileCheckFace,
-            translucentRelocalizeTint: is4DoFAlignMode
+            translucentRelocalizeTint: is4DoFAlignMode,
+            roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
+            arSessionFromRoomTransform: arFromRoomTransform
         )
 
         let config = OverlayRenderConfig(

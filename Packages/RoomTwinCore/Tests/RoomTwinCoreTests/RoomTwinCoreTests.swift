@@ -790,4 +790,53 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(unknownTurn.status, .blockedByUnknown)
     }
+
+    func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {
+        // 1. ActiveExperimentPlanner prioritizes unblocking unknown faces first, then ruler/baseline refinement
+        let engine = GeometryEngineBridge()
+        engine.initializeActivePrimitive(centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        let snapUnknown = engine.setFaceHypothesis(face: .backNegZ, hypothesis: .unboundedUnknown)
+        let recsBlocked = ActiveExperimentPlanner.recommend(
+            primitive: snapUnknown, fittedShape: nil, fitDecision: .blockedByUnknown)
+        XCTAssertEqual(recsBlocked.first?.kind, .confirmWallFlushOrBackFace)
+
+        let snapFlush = engine.setFaceHypothesis(face: .backNegZ, hypothesis: .flatDefault)
+        let recsLowBaseline = ActiveExperimentPlanner.recommend(
+            primitive: snapFlush, fittedShape: nil, fitDecision: .marginalNeedsRemeasure)
+        XCTAssertEqual(recsLowBaseline.first?.kind, .applyRulerOrCardScale)
+
+        // 2. RoomGeometryExporter produces valid Wavefront OBJ (vertices + faces) and JSON report
+        let asset = PersonalObjectAsset(
+            name: "玄关鞋柜", rigidity: .articulated, primitive: snapFlush)
+        let assetOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .box, depthObserved: true)
+        XCTAssertTrue(assetOBJ.contains("v "))
+        XCTAssertTrue(assetOBJ.contains("f "))
+
+        let room = RoomShellRecord(widthMeters: 3.5, depthMeters: 4.2, heightMeters: 2.6)
+        let inst = RoomObjectInstance.from(asset: asset, roomId: room.id, x: 0.2, z: -1.5)
+        let roomOBJ = RoomGeometryExporter.exportRoomOBJ(room: room, instances: [inst])
+        XCTAssertTrue(roomOBJ.contains("RoomFloor_"))
+        XCTAssertTrue(roomOBJ.contains("Item_1_"))
+
+        let jsonReport = try RoomGeometryExporter.exportJSONReport(title: "TestReport", instances: [inst])
+        let decoded = try JSONDecoder().decode(ExportedReportSummary.self, from: jsonReport)
+        XCTAssertEqual(decoded.objectCount, 1)
+        XCTAssertEqual(decoded.items.first?.name, "玄关鞋柜")
+
+        // 3. LOD 1 room context overlay emits dashed skeleton segments for same-room objects and culls LOD 2
+        let farInst = RoomObjectInstance(
+            id: "far", assetId: "a", name: "远房床", roomId: "other",
+            widthMeters: 2.0, heightMeters: 0.5, depthMeters: 2.0, focusLOD: .lod2Background)
+        let geom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: nil,
+            roomContextInstances: [inst, farInst],
+            arSessionFromRoomTransform: Transform4DoF(tx: 0.5, ty: 0, tz: -0.2, yawRadians: 0.25)
+        )
+        XCTAssertGreaterThan(geom.lineVertices.count, 40)
+        // Verify Transform4DoF inverse round-trip
+        let tf = Transform4DoF(tx: 1.3, ty: -0.4, tz: 2.1, yawRadians: 0.72)
+        let pt = SIMD3<Double>(0.8, 0.5, -1.7)
+        let back = tf.inverted().apply(to: tf.apply(to: pt))
+        XCTAssertEqual(simd_distance(pt, back), 0.0, accuracy: 1e-9)
+    }
 }

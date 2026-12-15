@@ -1,30 +1,35 @@
 import RoomTwinCore
 import SwiftUI
 
-/// S2 Interactive Room Layout, Inner/Outer Uncertainty Collision & Corridor L-Turn Moving-Path Workbench.
-struct RoomLayoutWorkbenchView: View {
-    let libraryAssets: [PersonalObjectAsset]
+enum RoomWorkbenchMode: String, CaseIterable {
+    case measured = "实测世界 (AR)"
+    case design = "虚拟排布方案"
+}
 
-    @State private var roomDoc: RoomPlanDocument = RoomPlanDocument()
+/// S2 Interactive Room Layout, Real-World AR Shell Measurement, 3-Tier Relocalization,
+/// Inner/Outer Uncertainty Collision & Corridor L-Turn Moving-Path Workbench.
+struct RoomLayoutWorkbenchView: View {
+    @ObservedObject var capture: ARKitCaptureController
+    var onStartTier2PickInAR: () -> Void
+
+    @State private var mode: RoomWorkbenchMode = .design
     @State private var selectedInstanceId: String?
     @State private var showOuterShells: Bool = true
     @State private var corridor1MM: Double = 1100
     @State private var corridor2MM: Double = 1000
     @State private var changeNotice: String?
 
-    private let store: RoomSceneStore = {
-        let docs =
-            FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return RoomSceneStore(fileURL: docs.appendingPathComponent("RoomTwin/room_scene.cbor"))
-    }()
-
     private var activeRoom: RoomShellRecord {
-        roomDoc.rooms.first { $0.id == roomDoc.activeRoomId } ?? RoomShellRecord()
+        capture.roomDocument.rooms.first { $0.id == capture.roomDocument.activeRoomId } ?? RoomShellRecord()
     }
 
     private var activeInstances: [RoomObjectInstance] {
-        roomDoc.designLayouts.first { $0.id == roomDoc.activeLayoutId }?.instances ?? []
+        switch mode {
+        case .measured:
+            return capture.roomDocument.measuredInstances.filter { $0.roomId == activeRoom.id }
+        case .design:
+            return capture.roomDocument.designLayouts.first { $0.id == capture.roomDocument.activeLayoutId }?.instances ?? []
+        }
     }
 
     private var collisionMap: [String: InstanceCollisionReport] {
@@ -37,15 +42,61 @@ struct RoomLayoutWorkbenchView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Room shell dimensions + measured/design separation badge
+            Picker("工作模式", selection: $mode) {
+                ForEach(RoomWorkbenchMode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("虚拟房间排布（独立于实测世界）")
-                        .font(.subheadline.bold())
+                HStack(spacing: 6) {
+                    Button {
+                        changeNotice = capture.autoMeasureRoomShellFromLiDAR()
+                    } label: {
+                        Label("AR 自动测房壳", systemImage: "viewfinder.rectangular")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.caption2.bold())
+
+                    Button("实测→虚拟排布") {
+                        capture.syncMeasuredRoomToActiveDesignLayout()
+                        mode = .design
+                        changeNotice = "已将实测世界物体复制到虚拟排布方案（原实测坐标保持不动）"
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2)
+
+                    Spacer()
+                    Toggle("AR同屏LOD1", isOn: $capture.showRoomContextOverlay)
+                        .toggleStyle(.button)
+                        .font(.caption2)
+                }
+
+                HStack(spacing: 6) {
+                    Button("Tier1 自动重定位") {
+                        capture.attemptRoomRelocalizationTier1()
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2)
+
+                    Button("Tier2 选2角点对齐") {
+                        onStartTier2PickInAR()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .font(.caption2)
+
                     Spacer()
                     Toggle("±2σ 误差壳", isOn: $showOuterShells)
                         .toggleStyle(.button)
                         .font(.caption2)
+                }
+
+                if let reloc = capture.latestRelocalizationResult {
+                    Text(reloc.reason)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(reloc.outcome == .tier3IndependentSubmap ? .orange : .green)
                 }
 
                 HStack(spacing: 10) {
@@ -56,8 +107,8 @@ struct RoomLayoutWorkbenchView: View {
                             get: { activeRoom.widthMeters },
                             set: { newVal in updateActiveRoom { $0.widthMeters = newVal } }
                         ),
-                        in: 1.8...8.0,
-                        step: 0.1
+                        in: 1.4...9.0,
+                        step: 0.05
                     )
                 }
                 HStack(spacing: 10) {
@@ -68,56 +119,78 @@ struct RoomLayoutWorkbenchView: View {
                             get: { activeRoom.depthMeters },
                             set: { newVal in updateActiveRoom { $0.depthMeters = newVal } }
                         ),
-                        in: 2.0...9.0,
-                        step: 0.1
+                        in: 1.4...10.0,
+                        step: 0.05
                     )
                 }
             }
 
             // Interactive 2D Top-Down Room Floorplan with Inner/Outer Bounds & Door Swing Sweep
             floorplanCanvas
-                .frame(height: 240)
+                .frame(height: 230)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
 
-            // Add scanned library assets into the room
-            if libraryAssets.isEmpty {
-                Text("物体库中还没有已扫描物体，可先扫码入库或添加演示家具测试排布。")
+            if mode == .design {
+                if capture.libraryAssets.isEmpty {
+                    Button("+ 添加演示鞋柜（1.2m × 0.38m，含开门扫掠）") {
+                        let demo = RoomObjectInstance(
+                            assetId: "demo-shoe-cabinet",
+                            name: "鞋柜",
+                            roomId: activeRoom.id,
+                            rigidity: .articulated,
+                            xMeters: 0,
+                            zMeters: -activeRoom.depthMeters * 0.5 + 0.30,
+                            widthMeters: 1.20,
+                            heightMeters: 1.05,
+                            depthMeters: 0.38,
+                            widthStdMeters: 0.012,
+                            heightStdMeters: 0.012,
+                            depthStdMeters: 0.012,
+                            swingClearanceMeters: 0.42,
+                            swingOpenEnabled: true
+                        )
+                        addInstance(demo)
+                    }
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("+ 添加演示鞋柜（1.2m × 0.38m，含开门扫掠）") {
-                    let demo = RoomObjectInstance(
-                        assetId: "demo-shoe-cabinet",
-                        name: "鞋柜",
-                        roomId: activeRoom.id,
-                        rigidity: .articulated,
-                        xMeters: 0,
-                        zMeters: -activeRoom.depthMeters * 0.5 + 0.30,
-                        widthMeters: 1.20,
-                        heightMeters: 1.05,
-                        depthMeters: 0.38,
-                        widthStdMeters: 0.012,
-                        heightStdMeters: 0.012,
-                        depthStdMeters: 0.012,
-                        swingClearanceMeters: 0.42,
-                        swingOpenEnabled: true
-                    )
-                    addInstance(demo)
-                }
-                .font(.caption)
-                .buttonStyle(.borderedProminent)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(libraryAssets) { asset in
-                            Button("+ \(asset.name)") {
-                                let inst = RoomObjectInstance.from(asset: asset, roomId: activeRoom.id)
-                                addInstance(inst)
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(capture.libraryAssets) { asset in
+                                Button("+ \(asset.name)") {
+                                    let inst = RoomObjectInstance.from(asset: asset, roomId: activeRoom.id)
+                                    addInstance(inst)
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
                             }
-                            .font(.caption2)
-                            .buttonStyle(.bordered)
                         }
                     }
+                }
+            } else if activeInstances.isEmpty {
+                Text("实测房间尚无物体：扫描完成一件物体后，勾选「加入当前房间」即可自动按真实 AR 坐标落位。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Export Full Room 3D (.obj) + Metrology JSON Report
+            HStack(spacing: 8) {
+                if let objURL = capture.exportRoomOBJFile(useMeasured: mode == .measured) {
+                    ShareLink(item: objURL) {
+                        Label("导出全屋 3D (.obj)", systemImage: "cube.transparent")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2.bold())
+                }
+                if let jsonURL = capture.exportRoomJSONReportFile(useMeasured: mode == .measured) {
+                    ShareLink(item: jsonURL) {
+                        Label("导出尺寸报告 (.json)", systemImage: "doc.text")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2.bold())
                 }
             }
 
@@ -133,8 +206,7 @@ struct RoomLayoutWorkbenchView: View {
             }
         }
         .onAppear {
-            if let loaded = try? store.load() {
-                roomDoc = loaded
+            if selectedInstanceId == nil {
                 selectedInstanceId = activeInstances.first?.id
             }
         }
@@ -335,43 +407,68 @@ struct RoomLayoutWorkbenchView: View {
     }
 
     private func updateActiveRoom(_ mutate: (inout RoomShellRecord) -> Void) {
-        if let idx = roomDoc.rooms.firstIndex(where: { $0.id == roomDoc.activeRoomId }) {
-            mutate(&roomDoc.rooms[idx])
-            try? store.save(roomDoc)
+        if let idx = capture.roomDocument.rooms.firstIndex(where: { $0.id == capture.roomDocument.activeRoomId }) {
+            mutate(&capture.roomDocument.rooms[idx])
+            capture.saveRoomDocument()
         }
     }
 
     private func addInstance(_ inst: RoomObjectInstance) {
-        if let idx = roomDoc.designLayouts.firstIndex(where: { $0.id == roomDoc.activeLayoutId }) {
-            roomDoc.designLayouts[idx].instances.append(inst)
+        if let idx = capture.roomDocument.designLayouts.firstIndex(where: { $0.id == capture.roomDocument.activeLayoutId }) {
+            capture.roomDocument.designLayouts[idx].instances.append(inst)
             selectedInstanceId = inst.id
             refreshLODs()
-            try? store.save(roomDoc)
+            capture.saveRoomDocument()
         }
     }
 
     private func updateInstance(id: String, _ mutate: (inout RoomObjectInstance) -> Void) {
-        guard let lIdx = roomDoc.designLayouts.firstIndex(where: { $0.id == roomDoc.activeLayoutId }),
-            let iIdx = roomDoc.designLayouts[lIdx].instances.firstIndex(where: { $0.id == id })
-        else { return }
-        mutate(&roomDoc.designLayouts[lIdx].instances[iIdx])
+        switch mode {
+        case .measured:
+            guard let iIdx = capture.roomDocument.measuredInstances.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&capture.roomDocument.measuredInstances[iIdx])
+        case .design:
+            guard let lIdx = capture.roomDocument.designLayouts.firstIndex(where: { $0.id == capture.roomDocument.activeLayoutId }),
+                let iIdx = capture.roomDocument.designLayouts[lIdx].instances.firstIndex(where: { $0.id == id })
+            else { return }
+            mutate(&capture.roomDocument.designLayouts[lIdx].instances[iIdx])
+        }
         refreshLODs()
-        try? store.save(roomDoc)
+        capture.saveRoomDocument()
     }
 
     private func removeInstance(id: String) {
-        guard let lIdx = roomDoc.designLayouts.firstIndex(where: { $0.id == roomDoc.activeLayoutId }) else { return }
-        roomDoc.designLayouts[lIdx].instances.removeAll { $0.id == id }
-        selectedInstanceId = roomDoc.designLayouts[lIdx].instances.first?.id
-        try? store.save(roomDoc)
+        switch mode {
+        case .measured:
+            capture.roomDocument.measuredInstances.removeAll { $0.id == id }
+            selectedInstanceId = capture.roomDocument.measuredInstances.first?.id
+        case .design:
+            guard let lIdx = capture.roomDocument.designLayouts.firstIndex(where: { $0.id == capture.roomDocument.activeLayoutId }) else {
+                return
+            }
+            capture.roomDocument.designLayouts[lIdx].instances.removeAll { $0.id == id }
+            selectedInstanceId = capture.roomDocument.designLayouts[lIdx].instances.first?.id
+        }
+        capture.saveRoomDocument()
     }
 
     private func refreshLODs() {
-        guard let lIdx = roomDoc.designLayouts.firstIndex(where: { $0.id == roomDoc.activeLayoutId }) else { return }
-        roomDoc.designLayouts[lIdx].instances = RoomLODManager.assignLODs(
-            instances: roomDoc.designLayouts[lIdx].instances,
-            activeFocusInstanceId: selectedInstanceId,
-            activeRoomId: roomDoc.activeRoomId
-        )
+        switch mode {
+        case .measured:
+            capture.roomDocument.measuredInstances = RoomLODManager.assignLODs(
+                instances: capture.roomDocument.measuredInstances,
+                activeFocusInstanceId: selectedInstanceId,
+                activeRoomId: capture.roomDocument.activeRoomId
+            )
+        case .design:
+            guard let lIdx = capture.roomDocument.designLayouts.firstIndex(where: { $0.id == capture.roomDocument.activeLayoutId }) else {
+                return
+            }
+            capture.roomDocument.designLayouts[lIdx].instances = RoomLODManager.assignLODs(
+                instances: capture.roomDocument.designLayouts[lIdx].instances,
+                activeFocusInstanceId: selectedInstanceId,
+                activeRoomId: capture.roomDocument.activeRoomId
+            )
+        }
     }
 }

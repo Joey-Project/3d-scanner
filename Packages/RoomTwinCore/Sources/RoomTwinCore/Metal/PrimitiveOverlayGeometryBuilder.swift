@@ -92,7 +92,9 @@ public enum PrimitiveOverlayGeometryBuilder {
         gravityLevelRotation: simd_float4x4 = matrix_identity_float4x4,
         rulerEndpointsWorld: (SIMD3<Float>, SIMD3<Float>)? = nil,
         sideProfileFace: PrimitiveFace? = nil,
-        translucentRelocalizeTint: Bool = false
+        translucentRelocalizeTint: Bool = false,
+        roomContextInstances: [RoomObjectInstance] = [],
+        arSessionFromRoomTransform: Transform4DoF = Transform4DoF()
     ) -> LiveOverlayGeometry {
         var lines: [OverlayColoredVertex] = []
         var unoccludedLines: [OverlayColoredVertex] = []
@@ -101,6 +103,15 @@ public enum PrimitiveOverlayGeometryBuilder {
         // 0. Real scanned surface edges (grows live directly onto doors, walls, cylinders, tables!)
         if !liveSurfaceEdgeVertices.isEmpty {
             lines.append(contentsOf: liveSurfaceEdgeVertices)
+        }
+
+        // 0a. S2 LOD 1 Same-Room Context Skeletons (already measured objects in the current room)
+        if !roomContextInstances.isEmpty {
+            appendRoomContextLOD1(
+                instances: roomContextInstances,
+                arFromRoom: arSessionFromRoomTransform,
+                into: &lines
+            )
         }
 
         // 0b. Apple Measure-style 3D surface reticle ring + center cross + surface normal tick (always visible on top)
@@ -412,6 +423,55 @@ public enum PrimitiveOverlayGeometryBuilder {
             pointVertices: points,
             occluderTriangleVertices: occluderTriangleVertices
         )
+    }
+
+    // MARK: - S2 LOD 1 Room Context Skeletons
+
+    private static func appendRoomContextLOD1(
+        instances: [RoomObjectInstance],
+        arFromRoom: Transform4DoF,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        for item in instances where item.focusLOD != .lod2Background {
+            let hx = item.widthMeters * 0.5
+            let hy = item.heightMeters * 0.5
+            let hz = max(0.015, item.depthMeters * 0.5)
+            let localCorners: [SIMD3<Double>] = [
+                SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz), SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+                SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz), SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+            ]
+            let c = cos(item.yawRadians)
+            let s = sin(item.yawRadians)
+            let itemCenter = SIMD3<Double>(item.xMeters, item.yMeters + hy, item.zMeters)
+            let arCorners: [SIMD3<Float>] = localCorners.map { p in
+                let roomP = SIMD3<Double>(
+                    c * p.x + s * p.z + itemCenter.x,
+                    p.y + itemCenter.y,
+                    -s * p.x + c * p.z + itemCenter.z
+                )
+                let arP = arFromRoom.apply(to: roomP)
+                return SIMD3<Float>(Float(arP.x), Float(arP.y), Float(arP.z))
+            }
+
+            let col: SIMD4<Float>
+            switch item.rigidity {
+            case .static:
+                col = SIMD4<Float>(0.32, 0.80, 0.96, 0.62)
+            case .articulated:
+                col = SIMD4<Float>(1.0, 0.72, 0.25, 0.68)
+            case .soft:
+                col = SIMD4<Float>(0.85, 0.55, 1.0, 0.58)
+            }
+
+            let edges: [(Int, Int)] = [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ]
+            for (a, b) in edges {
+                appendDashedSegment(arCorners[a], arCorners[b], color: col, dashCount: 6, into: &out)
+            }
+        }
     }
 
     // MARK: - Planar / Cylinder / Freeform Parametric Wireframe Builders

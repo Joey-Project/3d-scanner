@@ -48,6 +48,16 @@ public struct Transform4DoF: Codable, Sendable, Equatable {
             -s * point.x + c * point.z + tz
         )
     }
+
+    public func inverted() -> Transform4DoF {
+        let invYaw = -yawRadians
+        let c = cos(invYaw)
+        let s = sin(invYaw)
+        let invTx = -(c * tx + s * tz)
+        let invTy = -ty
+        let invTz = -(-s * tx + c * tz)
+        return Transform4DoF(tx: invTx, ty: invTy, tz: invTz, yawRadians: invYaw)
+    }
 }
 
 public struct SubmapRegistrationResult: Sendable, Equatable {

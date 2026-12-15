@@ -348,6 +348,57 @@ public final class LiveSurfaceMeshManager {
         return out
     }
 
+    /// Estimates real room shell dimensions (width, depth, height, floorY, centerXZ) from live LiDAR `ARMeshAnchor` triangles.
+    public func estimateRoomShellFromMesh() -> (width: Double, depth: Double, height: Double, floorY: Double, centerXZ: SIMD2<Double>)? {
+        var wallXs: [Double] = []
+        var wallZs: [Double] = []
+        var floorYs: [Double] = []
+        var allYs: [Double] = []
+
+        for chunk in chunks.values {
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let c = chunk.faceCentroids[tIdx]
+                let n = chunk.faceNormals[tIdx]
+                allYs.append(Double(c.y))
+                if abs(n.y) > 0.85 {
+                    floorYs.append(Double(c.y))
+                } else if abs(n.y) < 0.35 {
+                    wallXs.append(Double(c.x))
+                    wallZs.append(Double(c.z))
+                }
+            }
+        }
+
+        guard wallXs.count >= 12, wallZs.count >= 12, !allYs.isEmpty else {
+            return nil
+        }
+
+        wallXs.sort()
+        wallZs.sort()
+        allYs.sort()
+        floorYs.sort()
+
+        func pct(_ arr: [Double], _ p: Double) -> Double {
+            guard !arr.isEmpty else { return 0 }
+            let idx = min(arr.count - 1, max(0, Int(Double(arr.count - 1) * p)))
+            return arr[idx]
+        }
+
+        let minX = pct(wallXs, 0.02)
+        let maxX = pct(wallXs, 0.98)
+        let minZ = pct(wallZs, 0.02)
+        let maxZ = pct(wallZs, 0.98)
+        let floorY = floorYs.isEmpty ? pct(allYs, 0.05) : pct(floorYs, 0.15)
+        let ceilY = pct(allYs, 0.98)
+
+        let width = max(1.2, min(12.0, maxX - minX))
+        let depth = max(1.2, min(12.0, maxZ - minZ))
+        let height = max(2.0, min(4.2, ceilY - floorY))
+        return (
+            width: width, depth: depth, height: height, floorY: floorY, centerXZ: SIMD2<Double>((minX + maxX) * 0.5, (minZ + maxZ) * 0.5)
+        )
+    }
+
     public func upsert(meshAnchors: [ARMeshAnchor]) {
         for anchor in meshAnchors {
             if let chunk = Self.extractChunk(from: anchor) {
