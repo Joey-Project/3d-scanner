@@ -9,9 +9,10 @@ enum RefineSubTool: String, CaseIterable {
 
 enum DrawerSection: String, CaseIterable {
     case library = "物体库"
-    case fit = "虚拟试放"
-    case probes = "硬件探针"
-    case storage = "外置SSD"
+    case room = "房间排布"
+    case fit = "试放"
+    case probes = "探针"
+    case storage = "SSD"
 }
 
 public struct ContentView: View {
@@ -768,6 +769,8 @@ public struct ContentView: View {
                         switch drawerSection {
                         case .library:
                             drawerLibrarySection
+                        case .room:
+                            RoomLayoutWorkbenchView(libraryAssets: capture.libraryAssets)
                         case .fit:
                             drawerFitSection
                         case .probes:

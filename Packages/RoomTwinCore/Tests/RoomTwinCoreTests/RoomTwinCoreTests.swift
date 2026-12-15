@@ -665,4 +665,129 @@ final class RoomTwinCoreTests: XCTestCase {
         // Log-luma contrast keeps shadowed sharpness within 20% of bright sharpness despite 2x luminance drop.
         XCTAssertLessThan(abs(brightScore - shadowScore) / max(1e-4, brightScore), 0.20)
     }
+
+    func testS2RoomLODChangeDetectionAndThreeTierSubmapFallback() throws {
+        // 1. Focus-ROI LOD 0/1/2 assignment & non-rigid anchor isolation
+        let sofa = RoomObjectInstance(
+            id: "sofa", assetId: "a1", name: "沙发", roomId: "living", rigidity: .static, widthMeters: 2.0, heightMeters: 0.85,
+            depthMeters: 0.90)
+        let door = RoomObjectInstance(
+            id: "door", assetId: "a2", name: "入户门", roomId: "living", rigidity: .articulated, widthMeters: 0.90, heightMeters: 2.05,
+            depthMeters: 0.06,
+            swingClearanceMeters: 0.85, swingOpenEnabled: true)
+        let curtain = RoomObjectInstance(
+            id: "curtain", assetId: "a3", name: "窗帘", roomId: "living", rigidity: .soft, widthMeters: 1.8, heightMeters: 2.4,
+            depthMeters: 0.15)
+        let bed = RoomObjectInstance(
+            id: "bed", assetId: "a4", name: "床", roomId: "bedroom", rigidity: .static, widthMeters: 1.8, heightMeters: 0.55,
+            depthMeters: 2.0)
+
+        let lodAssigned = RoomLODManager.assignLODs(
+            instances: [sofa, door, curtain, bed], activeFocusInstanceId: "sofa", activeRoomId: "living")
+        XCTAssertEqual(lodAssigned.first { $0.id == "sofa" }?.focusLOD, .lod0ActiveFocus)
+        XCTAssertEqual(lodAssigned.first { $0.id == "door" }?.focusLOD, .lod1RoomContext)
+        XCTAssertEqual(lodAssigned.first { $0.id == "bed" }?.focusLOD, .lod2Background)
+
+        let rigidAnchors = RoomLODManager.rigidLocalizationAnchors(from: lodAssigned, inRoomId: "living")
+        XCTAssertEqual(rigidAnchors.map(\.id), ["sofa"])  // door (.articulated) & curtain (.soft) strictly excluded!
+
+        // 2. ChangeDetectionEngine flags hinged door rotation as `.markArticulated`
+        let change = try XCTUnwrap(
+            ChangeDetectionEngine.detectChange(previous: door, newPositionWorld: SIMD3(0.05, 0, 0.04), newYawRadians: 0.65)
+        )
+        XCTAssertEqual(change.suggestedChoice, .markArticulated)
+
+        // 3. 3-Tier Submap Registration Fallback Ladder
+        let gt = Transform4DoF(tx: 1.2, ty: 0.0, tz: -0.5, yawRadians: 0.52)
+        let worldPts: [SIMD3<Double>] = [SIMD3(0, 0, 0), SIMD3(2, 0, 0), SIMD3(2, 0, 2), SIMD3(0, 0, 2)]
+        let invYaw = -gt.yawRadians
+        let invRot: (SIMD3<Double>) -> SIMD3<Double> = { p in
+            let d = p - SIMD3(gt.tx, gt.ty, gt.tz)
+            return SIMD3(cos(invYaw) * d.x + sin(invYaw) * d.z, d.y, -sin(invYaw) * d.x + cos(invYaw) * d.z)
+        }
+        let worldAnchors = worldPts.enumerated().map { idx, p in
+            RigidAnchorObservation(anchorId: "w\(idx)", position: p)
+        }
+        // Include 3 static stationary anchors + 1 moved anchor (epochStatus = .moved) + 1 articulated door
+        var submapAnchors = worldPts.prefix(3).enumerated().map { idx, p in
+            RigidAnchorObservation(anchorId: "w\(idx)", position: invRot(p))
+        }
+        submapAnchors.append(RigidAnchorObservation(anchorId: "w3", position: SIMD3(9.0, 0, 9.0), epochStatus: .moved))
+
+        let tier1 = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "sub-2", submapAnchors: submapAnchors, worldAnchors: worldAnchors)
+        XCTAssertEqual(tier1.outcome, .tier1AutoStaticAligned)
+        XCTAssertEqual(tier1.transformWorldFromSubmap.tx, gt.tx, accuracy: 1e-4)
+        XCTAssertEqual(tier1.transformWorldFromSubmap.yawRadians, gt.yawRadians, accuracy: 1e-4)
+
+        // When all anchors were moved, Tier 1 MUST refuse to force merge and safely fall back to Tier 3 Independent Submap!
+        let movedOnly = submapAnchors.map {
+            RigidAnchorObservation(anchorId: $0.anchorId, position: $0.position, epochStatus: .moved)
+        }
+        let tier3 = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "sub-3", submapAnchors: movedOnly, worldAnchors: worldAnchors)
+        XCTAssertEqual(tier3.outcome, .tier3IndependentSubmap)
+
+        // Tier 2 manual 2-point correspondence recovers exact 4-DoF transform
+        let tier2 = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
+            submapId: "sub-3",
+            pickedSubmapPoints: [invRot(worldPts[0]), invRot(worldPts[2])],
+            pickedWorldPoints: [worldPts[0], worldPts[2]]
+        )
+        XCTAssertEqual(tier2.outcome, .tier2HumanAssistedAligned)
+        XCTAssertLessThan(tier2.inlierRMSE, 1e-4)
+    }
+
+    func testS2ProbabilisticLayoutCollisionDoorSwingAndCorridorLTurn() {
+        let room = RoomShellRecord(widthMeters: 3.0, depthMeters: 4.0, heightMeters: 2.6, wallStdMeters: 0.01)
+
+        // Shoe cabinet near wall + coffee table placed right inside cabinet's open door swing sweep (+Z)
+        let cabinet = RoomObjectInstance(
+            id: "cab", assetId: "a1", name: "鞋柜",
+            xMeters: 0.0, zMeters: -1.60,
+            widthMeters: 1.0, heightMeters: 1.0, depthMeters: 0.40,
+            widthStdMeters: 0.01, heightStdMeters: 0.01, depthStdMeters: 0.01,
+            swingClearanceMeters: 0.45, swingOpenEnabled: true
+        )
+        let benchInSwing = RoomObjectInstance(
+            id: "bench", assetId: "a2", name: "换鞋凳",
+            xMeters: 0.0, zMeters: -1.05,  // Solid bodies have 15cm gap, but inside cabinet's 45cm door swing!
+            widthMeters: 0.80, heightMeters: 0.45, depthMeters: 0.35,
+            widthStdMeters: 0.01, heightStdMeters: 0.01, depthStdMeters: 0.01
+        )
+        let reports = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [cabinet, benchInSwing])
+        // Inner bounds don't collide, but Outer bound + door swing sweep overlaps -> marginalNeedsRemeasure!
+        XCTAssertEqual(reports["cab"]?.status, .marginalNeedsRemeasure)
+
+        // Moving bench 60cm further back clears swing sweep -> pass!
+        var benchClear = benchInSwing
+        benchClear.zMeters = -0.35
+        let clearReports = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [cabinet, benchClear])
+        XCTAssertEqual(clearReports["cab"]?.status, .pass)
+        XCTAssertEqual(clearReports["bench"]?.status, .pass)
+
+        // Corridor L-Turn Moving Path Check:
+        // Two 1.0m corridors -> exact L_max for width 0.50m is ~1.83m.
+        // 1.50m x 0.50m cabinet passes easily; 2.20m x 0.50m sofa definitely fails!
+        let passTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 1.50, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.01
+        )
+        XCTAssertEqual(passTurn.status, .pass)
+
+        let failTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 2.20, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.01
+        )
+        XCTAssertEqual(failTurn.status, .fail)
+
+        let unknownTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 1.50, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, hasUnboundedUnknownFace: true
+        )
+        XCTAssertEqual(unknownTurn.status, .blockedByUnknown)
+    }
 }

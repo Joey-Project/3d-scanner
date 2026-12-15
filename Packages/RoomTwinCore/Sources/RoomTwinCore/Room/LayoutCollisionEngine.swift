@@ -1,0 +1,259 @@
+import Foundation
+import simd
+
+public struct InstanceCollisionReport: Sendable, Equatable {
+    public var instanceId: String
+    public var status: FitDecisionStatus
+    public var collidingWithNames: [String]
+    public var wallViolation: Bool
+    public var notes: String
+}
+
+public struct CorridorTurnAssessment: Sendable, Equatable {
+    public var status: FitDecisionStatus
+    public var minClearanceMeters: Double
+    public var clearanceStdMeters: Double
+    public var passProbability: Double
+    public var summaryText: String
+}
+
+/// Probabilistic 2D/3D layout collision & moving-path checker:
+/// - Evaluates Inner Bound (guaranteed solid core) vs Outer Bound (+2*sigma uncertainty shell + door/drawer swing sweep).
+/// - Outputs 4-state decisions (`pass`, `fail`, `marginalNeedsRemeasure`, `blockedByUnknown`).
+/// - Evaluates L-shaped hallway/doorway turn clearance for moving large cabinets/sofas.
+public enum LayoutCollisionEngine {
+    private struct OBB2D {
+        var center: SIMD2<Double>
+        var axisX: SIMD2<Double>
+        var axisZ: SIMD2<Double>
+        var halfW: Double
+        var halfD: Double
+    }
+
+    public static func evaluateRoomLayout(
+        room: RoomShellRecord,
+        instances: [RoomObjectInstance]
+    ) -> [String: InstanceCollisionReport] {
+        var reports: [String: InstanceCollisionReport] = [:]
+        let halfRoomW = room.widthMeters * 0.5
+        let halfRoomD = room.depthMeters * 0.5
+
+        for item in instances {
+            let innerA = makeOBB(for: item, outerMultiplier: 0.0, includeSwing: false)
+            let outerA = makeOBB(for: item, outerMultiplier: 2.0, includeSwing: item.swingOpenEnabled)
+
+            var definiteHits: [String] = []
+            var marginalHits: [String] = []
+            var blockedByUnknown = item.hasUnboundedUnknownFace
+            var wallDefinite = false
+            var wallMarginal = false
+
+            // 1. Room wall bounds (Inner vs Outer)
+            if exceedsRoom(innerA, halfW: halfRoomW, halfD: halfRoomD) {
+                wallDefinite = true
+            } else if exceedsRoom(
+                outerA, halfW: max(0.05, halfRoomW - 2.0 * room.wallStdMeters), halfD: max(0.05, halfRoomD - 2.0 * room.wallStdMeters))
+            {
+                wallMarginal = true
+            }
+
+            // 2. Pairwise furniture OBB checks (with height overlap check so wall shelves don't collide with floor mats)
+            for other in instances where other.id != item.id {
+                let yOverlap =
+                    (item.yMeters < other.yMeters + other.heightMeters) && (other.yMeters < item.yMeters + item.heightMeters)
+                guard yOverlap else { continue }
+
+                let innerB = makeOBB(for: other, outerMultiplier: 0.0, includeSwing: false)
+                let outerB = makeOBB(for: other, outerMultiplier: 2.0, includeSwing: other.swingOpenEnabled)
+
+                if obbIntersects(innerA, innerB) {
+                    definiteHits.append(other.name)
+                } else if obbIntersects(outerA, outerB) {
+                    marginalHits.append(other.name)
+                    if other.hasUnboundedUnknownFace {
+                        blockedByUnknown = true
+                    }
+                }
+            }
+
+            let status: FitDecisionStatus
+            let note: String
+            if wallDefinite || !definiteHits.isEmpty {
+                status = .fail
+                let targets = (wallDefinite ? ["墙体"] : []) + definiteHits
+                note = "确定冲突：与 \(targets.joined(separator: "、")) 重叠"
+            } else if blockedByUnknown && (wallMarginal || !marginalHits.isEmpty) {
+                status = .blockedByUnknown
+                note = "未知面阻断：临界区域涉及未观测面，需先补拍或确认假设"
+            } else if wallMarginal || !marginalHits.isEmpty {
+                status = .marginalNeedsRemeasure
+                let targets = (wallMarginal ? ["墙体误差壳"] : []) + marginalHits
+                note = "临界不确定：±2σ 误差壳或开门扫掠区接近 \(targets.joined(separator: "、"))"
+            } else {
+                status = .pass
+                note = "确定可行（含 ±2σ 误差壳与开启空间）"
+            }
+
+            reports[item.id] = InstanceCollisionReport(
+                instanceId: item.id,
+                status: status,
+                collidingWithNames: definiteHits.isEmpty ? marginalHits : definiteHits,
+                wallViolation: wallDefinite || wallMarginal,
+                notes: note
+            )
+        }
+        return reports
+    }
+
+    /// Evaluates whether a rectangular furniture piece (`length x width`) can turn around an L-shaped corridor
+    /// of hallway widths `corridor1Meters` and `corridor2Meters` with uncertainty propagation.
+    /// Necessary & sufficient rigid-body turning condition for an L-corner:
+    ///   max_theta in (0, pi/2): L * sin(theta) * cos(theta) / ... -> exact swept inner-corner diagonal check:
+    ///   For every angle theta in (0, pi/2), the corridor supports length <= C1 / sin(theta) + C2 / cos(theta) - W * (cot(theta) + tan(theta))?
+    ///   Exact classical sofa/ladder L-turn formula:
+    ///   `L_max(C1, C2, W) = min_{theta in (0, pi/2)} [ (C1 - W*cos(theta)) / sin(theta) + (C2 - W*sin(theta)) / cos(theta) ]`
+    public static func evaluateCorridorLTurn(
+        objectLengthMeters: Double,
+        objectLengthStdMeters: Double,
+        objectWidthMeters: Double,
+        objectWidthStdMeters: Double,
+        corridor1Meters: Double,
+        corridor2Meters: Double,
+        corridorStdMeters: Double = 0.01,
+        hasUnboundedUnknownFace: Bool = false
+    ) -> CorridorTurnAssessment {
+        let objLength = max(objectLengthMeters, objectWidthMeters)
+        let objWidth = min(objectLengthMeters, objectWidthMeters)
+        let sL = max(0.0005, objectLengthStdMeters)
+        let sW = max(0.0005, objectWidthStdMeters)
+        let sC = max(0.0005, corridorStdMeters)
+
+        if hasUnboundedUnknownFace {
+            return CorridorTurnAssessment(
+                status: .blockedByUnknown,
+                minClearanceMeters: 0,
+                clearanceStdMeters: 0,
+                passProbability: 0,
+                summaryText: "搬运判定阻断：物体含未知凸起/未观测背面，无法保证过转角"
+            )
+        }
+
+        // Direct straight-width feasibility check first
+        let minCorridor = min(corridor1Meters, corridor2Meters)
+        if objWidth >= minCorridor {
+            let gap = minCorridor - objWidth
+            return CorridorTurnAssessment(
+                status: .fail,
+                minClearanceMeters: gap,
+                clearanceStdMeters: hypot(sW, sC),
+                passProbability: 0.0,
+                summaryText: String(format: "确定卡住：物体宽 %.0fmm ≥ 走廊最窄 %.0fmm", objWidth * 1000, minCorridor * 1000)
+            )
+        }
+
+        func maxPassableLength(c1: Double, c2: Double, w: Double) -> Double {
+            var bestMin = Double.greatestFiniteMagnitude
+            // Sample 180 angles across (0.02 .. pi/2 - 0.02)
+            for k in 1..<180 {
+                let th = (Double(k) / 180.0) * (Double.pi * 0.5)
+                let st = sin(th), ct = cos(th)
+                let avail = (c1 - w * ct) / st + (c2 - w * st) / ct
+                if avail < bestMin { bestMin = avail }
+            }
+            return bestMin
+        }
+
+        let maxL = maxPassableLength(c1: corridor1Meters, c2: corridor2Meters, w: objWidth)
+        let clearance = maxL - objLength
+
+        // Finite-difference uncertainty propagation for clearance = maxL(c1, c2, objWidth) - objLength
+        let eps = 0.002
+        let dC1 = (maxPassableLength(c1: corridor1Meters + eps, c2: corridor2Meters, w: objWidth) - maxL) / eps
+        let dC2 = (maxPassableLength(c1: corridor1Meters, c2: corridor2Meters + eps, w: objWidth) - maxL) / eps
+        let dW = (maxPassableLength(c1: corridor1Meters, c2: corridor2Meters, w: objWidth + eps) - maxL) / eps
+        let variance = sL * sL + (dW * sW) * (dW * sW) + (dC1 * sC) * (dC1 * sC) + (dC2 * sC) * (dC2 * sC)
+        let stdDev = sqrt(max(1e-9, variance))
+        let prob = 0.5 * erfc(-(clearance / stdDev) / sqrt(2.0))
+
+        let status: FitDecisionStatus
+        if prob >= 0.99 {
+            status = .pass
+        } else if prob <= 0.01 {
+            status = .fail
+        } else {
+            status = .marginalNeedsRemeasure
+        }
+
+        let summary = String(
+            format: "过转角 %@ · 长度余量 %+.0f±%.0fmm · P=%.1f%%",
+            status.rawValue.uppercased(),
+            clearance * 1000,
+            stdDev * 1000,
+            prob * 100
+        )
+        return CorridorTurnAssessment(
+            status: status,
+            minClearanceMeters: clearance,
+            clearanceStdMeters: stdDev,
+            passProbability: prob,
+            summaryText: summary
+        )
+    }
+
+    // MARK: - 2D OBB SAT Helpers
+
+    private static func makeOBB(for item: RoomObjectInstance, outerMultiplier: Double, includeSwing: Bool) -> OBB2D {
+        let c = cos(item.yawRadians)
+        let s = sin(item.yawRadians)
+        let axisX = SIMD2<Double>(c, -s)
+        let axisZ = SIMD2<Double>(s, c)
+        let padW = outerMultiplier * item.widthStdMeters
+        let padD = outerMultiplier * item.depthStdMeters
+        let swing = includeSwing ? max(0.0, item.swingClearanceMeters) : 0.0
+
+        // Extend front (+Z) by swing clearance when door/drawer open envelope is enabled.
+        let centerShift = axisZ * (swing * 0.5)
+        return OBB2D(
+            center: SIMD2<Double>(item.xMeters, item.zMeters) + centerShift,
+            axisX: axisX,
+            axisZ: axisZ,
+            halfW: item.widthMeters * 0.5 + padW,
+            halfD: item.depthMeters * 0.5 + padD + swing * 0.5
+        )
+    }
+
+    private static func obbCorners(_ b: OBB2D) -> [SIMD2<Double>] {
+        let dx = b.axisX * b.halfW
+        let dz = b.axisZ * b.halfD
+        return [b.center - dx - dz, b.center + dx - dz, b.center + dx + dz, b.center - dx + dz]
+    }
+
+    private static func exceedsRoom(_ b: OBB2D, halfW: Double, halfD: Double) -> Bool {
+        for p in obbCorners(b) {
+            if abs(p.x) > halfW || abs(p.y) > halfD { return true }
+        }
+        return false
+    }
+
+    private static func obbIntersects(_ a: OBB2D, _ b: OBB2D) -> Bool {
+        let axes = [a.axisX, a.axisZ, b.axisX, b.axisZ]
+        let ca = obbCorners(a)
+        let cb = obbCorners(b)
+        for axis in axes {
+            var minA = Double.greatestFiniteMagnitude, maxA = -Double.greatestFiniteMagnitude
+            for p in ca {
+                let proj = simd_dot(p, axis)
+                minA = min(minA, proj)
+                maxA = max(maxA, proj)
+            }
+            var minB = Double.greatestFiniteMagnitude, maxB = -Double.greatestFiniteMagnitude
+            for p in cb {
+                let proj = simd_dot(p, axis)
+                minB = min(minB, proj)
+                maxB = max(maxB, proj)
+            }
+            if maxA < minB || maxB < minA { return false }
+        }
+        return true
+    }
+}
