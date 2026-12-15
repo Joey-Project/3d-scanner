@@ -92,8 +92,9 @@ fragment float4 wireframeFragment(WireVertexOut in [[stage_in]]) {
     return in.color;
 }
 
-// On-the-fly Focus-ROI GPU sharpness metric (Sobel gradient magnitude accumulation).
-// Computes average edge energy inside the active ROI to reject motion-blurred frames in <1ms.
+// On-the-fly Focus-ROI GPU sharpness metric (shadow-invariant log-luma Sobel contrast).
+// Taking log(luma + eps) converts multiplicative shadow darkening into an additive offset
+// that cancels out in the Sobel derivative, making sharpness gating robust to user shadows!
 kernel void roiSharpnessKernel(texture2d<float, access::read> lumaTex [[texture(0)]],
                                constant float4& roiRectNormalized [[buffer(0)]],
                                device atomic_uint* gradSumFixed [[buffer(1)]],
@@ -114,20 +115,24 @@ kernel void roiSharpnessKernel(texture2d<float, access::read> lumaTex [[texture(
         return;
     }
 
-    float tl = lumaTex.read(gid + uint2(-1, -1)).r;
-    float t = lumaTex.read(gid + uint2(0, -1)).r;
-    float tr = lumaTex.read(gid + uint2(1, -1)).r;
-    float l = lumaTex.read(gid + uint2(-1, 0)).r;
-    float r = lumaTex.read(gid + uint2(1, 0)).r;
-    float bl = lumaTex.read(gid + uint2(-1, 1)).r;
-    float b = lumaTex.read(gid + uint2(0, 1)).r;
-    float br = lumaTex.read(gid + uint2(1, 1)).r;
+    // Multiplicative illumination / cast shadow cancels in log-luma gradients.
+    constexpr float kEps = 0.04;
+    float tl = log(lumaTex.read(gid + uint2(-1, -1)).r + kEps);
+    float t = log(lumaTex.read(gid + uint2(0, -1)).r + kEps);
+    float tr = log(lumaTex.read(gid + uint2(1, -1)).r + kEps);
+    float l = log(lumaTex.read(gid + uint2(-1, 0)).r + kEps);
+    float r = log(lumaTex.read(gid + uint2(1, 0)).r + kEps);
+    float bl = log(lumaTex.read(gid + uint2(-1, 1)).r + kEps);
+    float b = log(lumaTex.read(gid + uint2(0, 1)).r + kEps);
+    float br = log(lumaTex.read(gid + uint2(1, 1)).r + kEps);
 
     float gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br;
     float gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
     float mag = sqrt(gx * gx + gy * gy);
 
-    uint fixedVal = uint(saturate(mag * 0.25) * 1024.0);
+    // Soft-clamp isolated sharp shadow boundaries while preserving fine surface texture energy.
+    float robustMag = mag / (1.0 + 0.35 * mag);
+    uint fixedVal = uint(saturate(robustMag * 0.22) * 1024.0);
     atomic_fetch_add_explicit(gradSumFixed, fixedVal, memory_order_relaxed);
     atomic_fetch_add_explicit(pixelCount, 1u, memory_order_relaxed);
 }

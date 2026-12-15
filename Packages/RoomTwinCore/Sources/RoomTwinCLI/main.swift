@@ -1,5 +1,6 @@
 import Foundation
 import RoomTwinCore
+import simd
 
 @main
 struct RoomTwinCLI {
@@ -61,6 +62,10 @@ struct RoomTwinCLI {
                     print("[\(index)] \(obs.id) track=\(obs.track.rawValue) lod=\(obs.focusLOD.rawValue) t=\(tsText)s \(summary)")
                 }
 
+            case "refine":
+                guard args.count >= 2 else { throw CLIError.missingArgument("bundle_path") }
+                try runOfflineFactorGraphRefine(bundleURL: URL(fileURLWithPath: args[1]))
+
             case "self-test":
                 try runSelfTest()
 
@@ -112,6 +117,72 @@ struct RoomTwinCLI {
         )
     }
 
+    private static func runOfflineFactorGraphRefine(bundleURL: URL) throws {
+        let reader = ObservationBundleReader(rootURL: bundleURL)
+        let manifest = try reader.loadManifest()
+        let engine = GeometryEngineBridge()
+        var validDepthFrames = 0
+
+        for obs in manifest.observations {
+            guard let depthId = obs.depthBlobId,
+                let intrinsics = obs.intrinsics,
+                let pose = obs.initialPoseWorldFromCamera,
+                intrinsics.fx > 1, intrinsics.fy > 1
+            else {
+                continue
+            }
+            let raw = try reader.readBlob(id: depthId, manifest: manifest, verify: true)
+            let depth = try AlignedBinaryBlock.decodeFloat32Depth(raw)
+            let sx = Double(intrinsics.width) / Double(max(1, depth.width))
+            let sy = Double(intrinsics.height) / Double(max(1, depth.height))
+
+            let q = simd_quatd(ix: pose.qx, iy: pose.qy, iz: pose.qz, r: pose.qw)
+            let camPos = SIMD3<Double>(pose.tx, pose.ty, pose.tz)
+
+            let x0 = depth.width / 4, x1 = (depth.width * 3) / 4
+            let y0 = depth.height / 4, y1 = (depth.height * 3) / 4
+            var pts: [SIMD3<Double>] = []
+            for y in stride(from: y0, to: y1, by: max(1, (y1 - y0) / 14)) {
+                for x in stride(from: x0, to: x1, by: max(1, (x1 - x0) / 14)) {
+                    let z = Double(depth.values[y * depth.width + x])
+                    guard z.isFinite, z >= 0.2, z <= 3.5 else { continue }
+                    let u = Double(x) * sx
+                    let v = Double(y) * sy
+                    let local = SIMD3<Double>(
+                        (u - intrinsics.cx) * z / intrinsics.fx,
+                        -(v - intrinsics.cy) * z / intrinsics.fy,
+                        -z
+                    )
+                    pts.append(camPos + q.act(local))
+                }
+            }
+            if pts.count >= 16 {
+                _ = engine.ingestDepthPoints(pts, cameraWorldPos: camPos, depthNoiseMeters: 0.015)
+                validDepthFrames += 1
+            }
+        }
+
+        let report = engine.refineFactorGraphFP64()
+        print("OFFLINE FP64 REFINEMENT COMPLETE (\(validDepthFrames) depth frames)")
+        print(
+            String(
+                format: "  converged=%@ iters=%d scale=%.4f±%.4f",
+                report.converged ? "true" : "false",
+                report.iterations,
+                report.estimatedScale,
+                report.scaleStdDev
+            )
+        )
+        print(
+            String(
+                format: "  W=%.1f±%.1fmm  H=%.1f±%.1fmm  D=%.1f±%.1fmm",
+                report.widthMeters * 1000, report.widthStdMeters * 1000,
+                report.heightMeters * 1000, report.heightStdMeters * 1000,
+                report.depthMeters * 1000, report.depthStdMeters * 1000
+            )
+        )
+    }
+
     private static func printUsage() {
         print(
             """
@@ -120,6 +191,7 @@ struct RoomTwinCLI {
               RoomTwinCLI verify <bundle_path>
               RoomTwinCLI inspect <bundle_path>
               RoomTwinCLI replay <bundle_path>
+              RoomTwinCLI refine <bundle_path>
               RoomTwinCLI self-test
             """)
     }

@@ -1287,6 +1287,313 @@ FittedShapeSnapshot RoomTwinEngineFacade::activeShapeSnapshot() const {
     return impl_->activeShape;
 }
 
+namespace {
+
+// Solves A * x = b and computes A^-1 for a small N x N symmetric positive-definite matrix in FP64
+// using Gauss-Jordan elimination with partial pivoting.
+template <int N> bool invertSymMatrixFP64(const double inA[N][N], double outInv[N][N]) {
+    double aug[N][2 * N];
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            aug[i][j] = inA[i][j];
+            aug[i][N + j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < N; ++col) {
+        int pivot = col;
+        double maxAbs = std::abs(aug[col][col]);
+        for (int r = col + 1; r < N; ++r) {
+            if (std::abs(aug[r][col]) > maxAbs) {
+                maxAbs = std::abs(aug[r][col]);
+                pivot = r;
+            }
+        }
+        if (maxAbs < 1e-14) {
+            return false;
+        }
+        if (pivot != col) {
+            for (int c = 0; c < 2 * N; ++c) {
+                std::swap(aug[col][c], aug[pivot][c]);
+            }
+        }
+        const double diag = aug[col][col];
+        for (int c = 0; c < 2 * N; ++c) {
+            aug[col][c] /= diag;
+        }
+        for (int r = 0; r < N; ++r) {
+            if (r == col) {
+                continue;
+            }
+            const double factor = aug[r][col];
+            for (int c = 0; c < 2 * N; ++c) {
+                aug[r][c] -= factor * aug[col][c];
+            }
+        }
+    }
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            outInv[i][j] = aug[i][N + j];
+        }
+    }
+    return true;
+}
+
+double huberWeight(double absResidual, double delta) {
+    if (absResidual <= delta || delta <= 1e-9) {
+        return 1.0;
+    }
+    return delta / absResidual;
+}
+
+double huberCost(double absResidual, double delta) {
+    if (absResidual <= delta || delta <= 1e-9) {
+        return 0.5 * absResidual * absResidual;
+    }
+    return delta * (absResidual - 0.5 * delta);
+}
+
+} // namespace
+
+FactorGraphSolveReport
+RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, int32_t faceObsCount,
+                                            const FactorGraphLengthObs* lengthObs, int32_t lengthObsCount,
+                                            const FactorGraphScaleObs* scaleObs, int32_t scaleObsCount) {
+    FactorGraphSolveReport report{};
+    if (!impl_->primitiveInitialized) {
+        return report;
+    }
+
+    // State x = [f0(+X), f1(-X), f2(+Y), f3(-Y), f4(+Z), f5(-Z), scale] in FP64.
+    double x[7] = {
+        impl_->faces[0].coordinate,
+        impl_->faces[1].coordinate,
+        impl_->faces[2].coordinate,
+        impl_->faces[3].coordinate,
+        impl_->faces[4].coordinate,
+        impl_->faces[5].coordinate,
+        1.0,
+    };
+
+    // Deduplicate scale factors sharing the same physical provenance root (Scale Provenance Graph).
+    std::vector<FactorGraphScaleObs> uniqueScales;
+    std::set<int32_t> seenRoots;
+    for (int32_t i = 0; i < scaleObsCount; ++i) {
+        const auto& s = scaleObs[i];
+        if (s.provenanceRootHash == 0 || seenRoots.insert(s.provenanceRootHash).second) {
+            uniqueScales.push_back(s);
+        }
+    }
+
+    auto assemble = [&](const double state[7], double H[7][7], double g[7], double& totalCost, int32_t& outliers) {
+        for (int i = 0; i < 7; ++i) {
+            g[i] = 0.0;
+            for (int j = 0; j < 7; ++j) {
+                H[i][j] = 0.0;
+            }
+        }
+        totalCost = 0.0;
+        outliers = 0;
+
+        auto addFactor = [&](const double J[7], double r, double invVar, double huberDelta) {
+            const double absR = std::abs(r);
+            const double hw = huberWeight(absR, huberDelta);
+            if (hw < 0.999) {
+                outliers += 1;
+            }
+            const double w = invVar * hw;
+            totalCost += invVar * huberCost(absR, huberDelta);
+            for (int i = 0; i < 7; ++i) {
+                if (J[i] == 0.0) {
+                    continue;
+                }
+                g[i] += w * J[i] * r;
+                for (int j = i; j < 7; ++j) {
+                    if (J[j] != 0.0) {
+                        H[i][j] += w * J[i] * J[j];
+                    }
+                }
+            }
+        };
+
+        // 1. Weak gauge/prior on existing face estimates so unobserved faces remain well-conditioned.
+        for (int f = 0; f < 6; ++f) {
+            double J[7] = {};
+            J[f] = 1.0;
+            const double priorInfo = std::max(1.0 / (0.045 * 0.045), impl_->faces[f].information * 0.5);
+            addFactor(J, state[f] - impl_->faces[f].coordinate, priorInfo, 1e6);
+        }
+        // LiDAR baseline scale prior: ~1.5% relative std around 1.0.
+        {
+            double J[7] = {};
+            J[6] = 1.0;
+            addFactor(J, state[6] - 1.0, 1.0 / (0.015 * 0.015), 1e6);
+        }
+
+        // 2. Multi-view face observation factors (Huber robust loss down-weights shadow & edge-bleed outliers!).
+        for (int32_t k = 0; k < faceObsCount; ++k) {
+            const int f = std::clamp(faceObs[k].faceIndex, 0, 5);
+            const double sigma = std::max(0.001, faceObs[k].stdDevMeters);
+            const double delta = std::max(0.004, faceObs[k].huberDeltaMeters);
+            double J[7] = {};
+            J[f] = 1.0;
+            addFactor(J, state[f] - faceObs[k].measuredCoordMeters, 1.0 / (sigma * sigma), delta);
+        }
+
+        // 3. Authoritative manual ruler / tape / laser length factors: r = s * (f_pos - f_neg) - L_meas.
+        for (int32_t k = 0; k < lengthObsCount; ++k) {
+            const int axis = std::clamp(lengthObs[k].axis, 0, 2);
+            const int posIdx = axis * 2;
+            const int negIdx = axis * 2 + 1;
+            const double sigma = std::max(0.0003, lengthObs[k].stdDevMeters);
+            const double span = state[posIdx] - state[negIdx];
+            const double r = state[6] * span - lengthObs[k].measuredLengthMeters;
+            double J[7] = {};
+            J[posIdx] = state[6];
+            J[negIdx] = -state[6];
+            J[6] = span;
+            addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
+        }
+
+        // 4. Calibrated ruler / visual quad global scale factors (provenance-deduplicated).
+        for (const auto& s : uniqueScales) {
+            const double sigma = std::max(0.0005, s.relativeStdDev);
+            double J[7] = {};
+            J[6] = 1.0;
+            addFactor(J, state[6] - s.measuredScale, 1.0 / (sigma * sigma), 0.08);
+        }
+
+        // Symmetrize H
+        for (int i = 0; i < 7; ++i) {
+            for (int j = 0; j < i; ++j) {
+                H[i][j] = H[j][i];
+            }
+        }
+    };
+
+    double H[7][7], g[7];
+    double cost = 0.0;
+    int32_t outliers = 0;
+    assemble(x, H, g, cost, outliers);
+    report.initialCost = cost;
+
+    double lambda = 1e-4;
+    int32_t iters = 0;
+    for (int iter = 0; iter < 24; ++iter) {
+        iters = iter + 1;
+        double damped[7][7];
+        for (int i = 0; i < 7; ++i) {
+            for (int j = 0; j < 7; ++j) {
+                damped[i][j] = H[i][j] + ((i == j) ? lambda * std::max(1.0, H[i][i]) : 0.0);
+            }
+        }
+        double invDamped[7][7];
+        if (!invertSymMatrixFP64<7>(damped, invDamped)) {
+            lambda *= 10.0;
+            continue;
+        }
+        double dx[7] = {};
+        double stepNorm = 0.0;
+        for (int i = 0; i < 7; ++i) {
+            for (int j = 0; j < 7; ++j) {
+                dx[i] -= invDamped[i][j] * g[j];
+            }
+            stepNorm += dx[i] * dx[i];
+        }
+
+        double cand[7];
+        for (int i = 0; i < 7; ++i) {
+            cand[i] = x[i] + dx[i];
+        }
+        cand[6] = std::clamp(cand[6], 0.65, 1.45);
+
+        double candH[7][7], candG[7];
+        double candCost = 0.0;
+        int32_t candOutliers = 0;
+        assemble(cand, candH, candG, candCost, candOutliers);
+        if (candCost <= cost + 1e-12) {
+            for (int i = 0; i < 7; ++i) {
+                x[i] = cand[i];
+                g[i] = candG[i];
+                for (int j = 0; j < 7; ++j) {
+                    H[i][j] = candH[i][j];
+                }
+            }
+            cost = candCost;
+            outliers = candOutliers;
+            lambda = std::max(1e-7, lambda * 0.35);
+            if (std::sqrt(stepNorm) < 1e-7) {
+                report.converged = true;
+                break;
+            }
+        } else {
+            lambda = std::min(1e4, lambda * 4.0);
+        }
+    }
+
+    // Extract analytical marginal covariance Sigma_x = (J^T W J)^-1 at the converged solution.
+    double cov[7][7] = {};
+    if (!invertSymMatrixFP64<7>(H, cov)) {
+        for (int i = 0; i < 7; ++i) {
+            cov[i][i] = 1.0 / std::max(1e-6, H[i][i]);
+        }
+    }
+
+    // Propagate covariance to physical scaled dimensions g_a(x) = s * (f_{2a} - f_{2a+1}) via J_g * Sigma_x * J_g^T!
+    double Jdim[3][7] = {};
+    for (int a = 0; a < 3; ++a) {
+        Jdim[a][a * 2] = x[6];
+        Jdim[a][a * 2 + 1] = -x[6];
+        Jdim[a][6] = x[a * 2] - x[a * 2 + 1];
+    }
+    double dimCov[3][3] = {};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            double sum = 0.0;
+            for (int i = 0; i < 7; ++i) {
+                if (Jdim[r][i] == 0.0) {
+                    continue;
+                }
+                for (int j = 0; j < 7; ++j) {
+                    if (Jdim[c][j] != 0.0) {
+                        sum += Jdim[r][i] * cov[i][j] * Jdim[c][j];
+                    }
+                }
+            }
+            dimCov[r][c] = sum;
+        }
+    }
+
+    // Write refined scaled coordinates & marginal face precisions back into the active primitive.
+    for (int a = 0; a < 3; ++a) {
+        const double mid = 0.5 * (x[a * 2] + x[a * 2 + 1]);
+        const double scaledHalf = std::max(0.01, 0.5 * x[6] * (x[a * 2] - x[a * 2 + 1]));
+        impl_->faces[a * 2].coordinate = mid + scaledHalf;
+        impl_->faces[a * 2 + 1].coordinate = mid - scaledHalf;
+        const double varPos = std::max(1e-8, cov[a * 2][a * 2]);
+        const double varNeg = std::max(1e-8, cov[a * 2 + 1][a * 2 + 1]);
+        impl_->faces[a * 2].information = 1.0 / varPos;
+        impl_->faces[a * 2 + 1].information = 1.0 / varNeg;
+        impl_->faces[a * 2].minStdFloor = std::min(impl_->faces[a * 2].minStdFloor, std::sqrt(varPos));
+        impl_->faces[a * 2 + 1].minStdFloor = std::min(impl_->faces[a * 2 + 1].minStdFloor, std::sqrt(varNeg));
+    }
+    impl_->appliedScaleFactor *= x[6];
+
+    report.iterations = iters;
+    report.finalCost = cost;
+    report.estimatedScale = x[6];
+    report.scaleStdDev = std::sqrt(std::max(0.0, cov[6][6]));
+    report.widthMeters = std::max(0.02, x[6] * (x[0] - x[1]));
+    report.heightMeters = std::max(0.02, x[6] * (x[2] - x[3]));
+    report.depthMeters = std::max(0.02, x[6] * (x[4] - x[5]));
+    report.widthStdMeters = std::sqrt(std::max(0.0, dimCov[0][0]));
+    report.heightStdMeters = std::sqrt(std::max(0.0, dimCov[1][1]));
+    report.depthStdMeters = std::sqrt(std::max(0.0, dimCov[2][2]));
+    report.covWidthHeightMetersSq = dimCov[0][1];
+    report.covWidthDepthMetersSq = dimCov[0][2];
+    report.outlierCount = outliers;
+    return report;
+}
+
 PrimitiveBoxSnapshot RoomTwinEngineFacade::activePrimitiveSnapshot() const {
     return impl_->buildSnapshot();
 }

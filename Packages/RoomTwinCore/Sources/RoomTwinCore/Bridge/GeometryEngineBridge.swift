@@ -196,6 +196,62 @@ public struct FittedShapeState: Codable, Sendable, Equatable {
     }
 }
 
+public struct FactorGraphFaceInput: Sendable, Equatable {
+    public var face: PrimitiveFace
+    public var measuredCoordMeters: Double
+    public var stdDevMeters: Double
+    public var huberDeltaMeters: Double
+
+    public init(face: PrimitiveFace, measuredCoordMeters: Double, stdDevMeters: Double = 0.015, huberDeltaMeters: Double = 0.025) {
+        self.face = face
+        self.measuredCoordMeters = measuredCoordMeters
+        self.stdDevMeters = stdDevMeters
+        self.huberDeltaMeters = huberDeltaMeters
+    }
+}
+
+public struct FactorGraphLengthInput: Sendable, Equatable {
+    public var axis: Int
+    public var measuredLengthMeters: Double
+    public var stdDevMeters: Double
+
+    public init(axis: Int, measuredLengthMeters: Double, stdDevMeters: Double = 0.0015) {
+        self.axis = axis
+        self.measuredLengthMeters = measuredLengthMeters
+        self.stdDevMeters = stdDevMeters
+    }
+}
+
+public struct FactorGraphScaleInput: Sendable, Equatable {
+    public var measuredScale: Double
+    public var relativeStdDev: Double
+    public var provenanceRootHash: Int32
+
+    public init(measuredScale: Double, relativeStdDev: Double = 0.005, provenanceRootHash: Int32 = 0) {
+        self.measuredScale = measuredScale
+        self.relativeStdDev = relativeStdDev
+        self.provenanceRootHash = provenanceRootHash
+    }
+}
+
+public struct FactorGraphSolveReportResult: Sendable, Equatable {
+    public var converged: Bool
+    public var iterations: Int
+    public var initialCost: Double
+    public var finalCost: Double
+    public var estimatedScale: Double
+    public var scaleStdDev: Double
+    public var widthMeters: Double
+    public var heightMeters: Double
+    public var depthMeters: Double
+    public var widthStdMeters: Double
+    public var heightStdMeters: Double
+    public var depthStdMeters: Double
+    public var covWidthHeightMetersSq: Double
+    public var covWidthDepthMetersSq: Double
+    public var outlierCount: Int
+}
+
 public struct FlatnessAssessmentResult: Sendable, Equatable {
     public var sampleCount: Int
     public var maxProtrusionMeters: Double
@@ -467,6 +523,66 @@ public final class GeometryEngineBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return Self.convertShapeSnapshot(facade.activeShapeSnapshot())
+    }
+
+    @discardableResult
+    public func refineFactorGraphFP64(
+        faceObservations: [FactorGraphFaceInput] = [],
+        lengthObservations: [FactorGraphLengthInput] = [],
+        scaleObservations: [FactorGraphScaleInput] = []
+    ) -> FactorGraphSolveReportResult {
+        lock.lock()
+        defer { lock.unlock() }
+        let cxxFaces = faceObservations.map {
+            roomtwin.geometry.FactorGraphFaceObs(
+                faceIndex: Int32($0.face.rawValue),
+                measuredCoordMeters: $0.measuredCoordMeters,
+                stdDevMeters: $0.stdDevMeters,
+                huberDeltaMeters: $0.huberDeltaMeters
+            )
+        }
+        let cxxLengths = lengthObservations.map {
+            roomtwin.geometry.FactorGraphLengthObs(
+                axis: Int32($0.axis),
+                measuredLengthMeters: $0.measuredLengthMeters,
+                stdDevMeters: $0.stdDevMeters
+            )
+        }
+        let cxxScales = scaleObservations.map {
+            roomtwin.geometry.FactorGraphScaleObs(
+                measuredScale: $0.measuredScale,
+                relativeStdDev: $0.relativeStdDev,
+                provenanceRootHash: $0.provenanceRootHash
+            )
+        }
+        let out = cxxFaces.withUnsafeBufferPointer { fBuf in
+            cxxLengths.withUnsafeBufferPointer { lBuf in
+                cxxScales.withUnsafeBufferPointer { sBuf in
+                    facade.refineFactorGraphFP64(
+                        fBuf.baseAddress, Int32(fBuf.count),
+                        lBuf.baseAddress, Int32(lBuf.count),
+                        sBuf.baseAddress, Int32(sBuf.count)
+                    )
+                }
+            }
+        }
+        return FactorGraphSolveReportResult(
+            converged: out.converged,
+            iterations: Int(out.iterations),
+            initialCost: out.initialCost,
+            finalCost: out.finalCost,
+            estimatedScale: out.estimatedScale,
+            scaleStdDev: out.scaleStdDev,
+            widthMeters: out.widthMeters,
+            heightMeters: out.heightMeters,
+            depthMeters: out.depthMeters,
+            widthStdMeters: out.widthStdMeters,
+            heightStdMeters: out.heightStdMeters,
+            depthStdMeters: out.depthStdMeters,
+            covWidthHeightMetersSq: out.covWidthHeightMetersSq,
+            covWidthDepthMetersSq: out.covWidthDepthMetersSq,
+            outlierCount: Int(out.outlierCount)
+        )
     }
 
     public func activePrimitiveState() -> PrimitiveBoxState {

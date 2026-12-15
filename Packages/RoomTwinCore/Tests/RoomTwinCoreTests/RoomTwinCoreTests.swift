@@ -599,4 +599,70 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertGreaterThan(cylHidden.overlayUnoccludedLineVertices.count, 30)
         XCTAssertLessThan(cylHidden.overlayUnoccludedLineVertices.count, cylXray.overlayUnoccludedLineVertices.count)
     }
+
+    func testS1FP64FactorGraphHuberOutlierRejectionAndAnalyticalCovariance() {
+        let engine = GeometryEngineBridge()
+        engine.initializeActivePrimitive(centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+
+        // Feed consistent front/right face observations PLUS a huge +150mm shadow/edge-bleed outlier on Right (+X)
+        let faceObs: [FactorGraphFaceInput] = [
+            FactorGraphFaceInput(face: .rightPosX, measuredCoordMeters: 0.302, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+            FactorGraphFaceInput(face: .rightPosX, measuredCoordMeters: 0.299, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+            FactorGraphFaceInput(face: .rightPosX, measuredCoordMeters: 0.301, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+            // +150mm shadow/edge-bleed outlier on Right (+X)
+            FactorGraphFaceInput(face: .rightPosX, measuredCoordMeters: 0.450, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+            FactorGraphFaceInput(face: .leftNegX, measuredCoordMeters: -0.300, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+            FactorGraphFaceInput(face: .leftNegX, measuredCoordMeters: -0.301, stdDevMeters: 0.008, huberDeltaMeters: 0.02),
+        ]
+
+        // Authoritative ruler scale factor 1.04x + duplicate derived tool sharing provenance root hash 42
+        let scaleObs: [FactorGraphScaleInput] = [
+            FactorGraphScaleInput(measuredScale: 1.04, relativeStdDev: 0.003, provenanceRootHash: 42),
+            FactorGraphScaleInput(measuredScale: 1.04, relativeStdDev: 0.003, provenanceRootHash: 42),
+        ]
+
+        let report = engine.refineFactorGraphFP64(faceObservations: faceObs, lengthObservations: [], scaleObservations: scaleObs)
+        XCTAssertTrue(report.converged)
+        XCTAssertGreaterThanOrEqual(report.outlierCount, 1)
+        XCTAssertEqual(report.estimatedScale, 1.04, accuracy: 0.008)
+        // Expected scaled width ~ 0.60 * 1.04 = 0.624m (must NOT be pulled to 0.75m by the +150mm outlier!)
+        XCTAssertEqual(report.widthMeters, 0.624, accuracy: 0.025)
+        XCTAssertLessThan(report.widthStdMeters, 0.015)
+        // Shared scale induces positive analytical cross-covariance between Width and Height!
+        XCTAssertGreaterThan(report.covWidthHeightMetersSq, 0.0)
+    }
+
+    func testShadowInvariantMetalSharpnessKernel() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let renderer = try MetalOverlayRenderer(device: device)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 64, height: 64, mipmapped: false)
+        desc.usage = [.shaderRead]
+        guard let brightTex = device.makeTexture(descriptor: desc), let shadowTex = device.makeTexture(descriptor: desc) else {
+            XCTFail("Failed to allocate test textures")
+            return
+        }
+
+        // Same textured surface under bright light vs 50% darker cast user shadow!
+        var brightBytes = Array(repeating: UInt8(0), count: 64 * 64)
+        var shadowBytes = Array(repeating: UInt8(0), count: 64 * 64)
+        for y in 0..<64 {
+            for x in 0..<64 {
+                let hi = (((x / 4) + (y / 4)) % 2 == 0)
+                brightBytes[y * 64 + x] = hi ? 220 : 120
+                shadowBytes[y * 64 + x] = hi ? 110 : 60
+            }
+        }
+        let region = MTLRegionMake2D(0, 0, 64, 64)
+        brightTex.replace(region: region, mipmapLevel: 0, withBytes: brightBytes, bytesPerRow: 64)
+        shadowTex.replace(region: region, mipmapLevel: 0, withBytes: shadowBytes, bytesPerRow: 64)
+
+        let roi = SIMD4<Float>(0.1, 0.1, 0.9, 0.9)
+        let brightScore = try XCTUnwrap(renderer.computeROISharpness(lumaTexture: brightTex, roiNormalized: roi))
+        let shadowScore = try XCTUnwrap(renderer.computeROISharpness(lumaTexture: shadowTex, roiNormalized: roi))
+        XCTAssertGreaterThan(shadowScore, 0.12)
+        // Log-luma contrast keeps shadowed sharpness within 20% of bright sharpness despite 2x luminance drop.
+        XCTAssertLessThan(abs(brightScore - shadowScore) / max(1e-4, brightScore), 0.20)
+    }
 }

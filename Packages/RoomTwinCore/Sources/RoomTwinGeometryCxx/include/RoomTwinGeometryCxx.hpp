@@ -70,6 +70,43 @@ struct FaceStateSnapshot {
     int32_t observationCount = 0;
 };
 
+struct FactorGraphFaceObs {
+    int32_t faceIndex = 0; // 0..5 matching FaceIndex
+    double measuredCoordMeters = 0.0;
+    double stdDevMeters = 0.015;
+    double huberDeltaMeters = 0.025;
+};
+
+struct FactorGraphLengthObs {
+    int32_t axis = 0; // 0=W, 1=H, 2=D
+    double measuredLengthMeters = 0.0;
+    double stdDevMeters = 0.002;
+};
+
+struct FactorGraphScaleObs {
+    double measuredScale = 1.0;
+    double relativeStdDev = 0.005;
+    int32_t provenanceRootHash = 0;
+};
+
+struct FactorGraphSolveReport {
+    bool converged = false;
+    int32_t iterations = 0;
+    double initialCost = 0.0;
+    double finalCost = 0.0;
+    double estimatedScale = 1.0;
+    double scaleStdDev = 0.015;
+    double widthMeters = 0.0;
+    double heightMeters = 0.0;
+    double depthMeters = 0.0;
+    double widthStdMeters = 0.02;
+    double heightStdMeters = 0.02;
+    double depthStdMeters = 0.02;
+    double covWidthHeightMetersSq = 0.0;
+    double covWidthDepthMetersSq = 0.0;
+    int32_t outlierCount = 0;
+};
+
 struct FlatnessAssessment {
     int32_t sampleCount = 0;
     double maxProtrusionMeters = 0.0;
@@ -212,6 +249,12 @@ public:
                                       double depthNoiseMeters);
 
     FittedShapeSnapshot activeShapeSnapshot() const;
+
+    // FP64 Levenberg-Marquardt Factor Graph refinement with Huber robust loss and analytical
+    // marginal covariance extraction (J^T W J)^-1 across 6 face planes + shared global scale.
+    FactorGraphSolveReport refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, int32_t faceObsCount,
+                                                 const FactorGraphLengthObs* lengthObs, int32_t lengthObsCount,
+                                                 const FactorGraphScaleObs* scaleObs, int32_t scaleObsCount);
 
     PrimitiveBoxSnapshot activePrimitiveSnapshot() const;
 

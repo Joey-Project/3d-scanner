@@ -269,6 +269,17 @@ public struct ContentView: View {
                 }
 
                 Button {
+                    capture.toggleScanningTorch()
+                } label: {
+                    Image(systemName: capture.isTorchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
+                }
+                .disabled(isCapturingRAW)
+                .accessibilityLabel("开关扫描补光灯")
+                .font(.caption.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(capture.isTorchEnabled ? .yellow : .gray.opacity(0.65))
+
+                Button {
                     capture.resetActiveObject()
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
@@ -609,21 +620,28 @@ public struct ContentView: View {
                     .font(.caption2).buttonStyle(.bordered)
             }
 
-            HStack(spacing: 8) {
-                Toggle("点尺子两端 A/B", isOn: $capture.isRulerTapMode)
+            HStack(spacing: 6) {
+                Button("自动识别") { capture.autoDetectVisualReference() }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+
+                Toggle("点 A/B", isOn: $capture.isRulerTapMode)
                     .toggleStyle(.button)
                     .font(.caption2.bold())
                     .onChange(of: capture.isRulerTapMode) { _, active in
                         if active { capture.is2DCutMode = false }
                     }
 
-                Button("清除") { capture.clearRulerMeasurement() }
-                    .font(.caption2).buttonStyle(.bordered)
-
                 Button("应用尺度") { capture.applyLatestRulerCalibration() }
                     .font(.caption2.bold())
                     .buttonStyle(.borderedProminent)
                     .disabled(capture.latestRulerSolution == nil)
+
+                Button("FP64 精算") { capture.runFP64FactorGraphRefinement() }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .tint(.green)
             }
 
             if let sol = capture.latestRulerSolution {

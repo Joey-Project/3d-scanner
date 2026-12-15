@@ -131,6 +131,8 @@ public enum TargetScalePreset: String, CaseIterable, Sendable {
 public final class ARKitCaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published public private(set) var cameraAuthState: CameraAuthorizationState = .unknown
     @Published public private(set) var isRunning = false
+    @Published public private(set) var isTorchEnabled = false
+    @Published public private(set) var latestFactorGraphReport: FactorGraphSolveReportResult?
     @Published public private(set) var isSimulatorDemoMode = false
     @Published public private(set) var fps: Double = 0
     @Published public private(set) var roiSharpness: Double = 0
@@ -376,10 +378,131 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func stopSession() {
         guard isRunning else { return }
+        setScanningTorch(enabled: false)
         session.pause()
         imuRecorder.stop()
         isRunning = false
         lastStatusMessage = "ARKit paused"
+    }
+
+    /// Toggles the back LED torch during live ARKit scanning to eliminate user cast shadows and boost dark-corner SNR.
+    public func toggleScanningTorch() {
+        setScanningTorch(enabled: !isTorchEnabled)
+    }
+
+    public func setScanningTorch(enabled: Bool, level: Float = 0.65) {
+        if isSimulatorDemoMode {
+            isTorchEnabled = enabled
+            lastStatusMessage = enabled ? "补光灯已开启 (模拟器)" : "补光灯已关闭"
+            return
+        }
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+            camera.hasTorch
+        else {
+            isTorchEnabled = false
+            return
+        }
+        do {
+            try camera.lockForConfiguration()
+            defer { camera.unlockForConfiguration() }
+            if enabled {
+                try camera.setTorchModeOn(level: max(0.1, min(1.0, level)))
+                isTorchEnabled = true
+                lastStatusMessage = "补光灯已开启（减少阴影干扰）"
+            } else {
+                camera.torchMode = .off
+                isTorchEnabled = false
+            }
+        } catch {
+            isTorchEnabled = false
+            lastStatusMessage = "补光灯切换失败: \(error.localizedDescription)"
+        }
+    }
+
+    /// Runs shadow-resistant Vision quad detection on the live ARFrame to auto-locate an A4 sheet, ISO card, or AprilTag.
+    public func autoDetectVisualReference() {
+        guard let tool = selectedCalibrationTool else { return }
+        if isSimulatorDemoMode {
+            let pA = SIMD3<Double>(-tool.measuredLengthMeters * 0.48, 0.0, -0.99)
+            let pB = SIMD3<Double>(tool.measuredLengthMeters * 0.48, 0.0, -0.99)
+            rulerEndpointsWorld = (pA, pB)
+            if let sol = RulerCalibrationSolver.solve(
+                pointAWorld: pA,
+                pointBWorld: pB,
+                cameraWorldPos: currentCameraWorldPosition(),
+                tool: tool,
+                allTools: calibrationTools
+            ) {
+                latestRulerSolution = sol
+                lastStatusMessage = String(format: "自动识别 %@ · 系数 ×%.4f", tool.name, sol.scaleFactor)
+            }
+            return
+        }
+        guard let frame = session.currentFrame else {
+            lastStatusMessage = "请先启动扫描再自动识别参考物"
+            return
+        }
+        if let quad = VisualReferenceDetector.detectBestQuad(in: frame, tool: tool, viewportSize: lastViewportSize) {
+            rulerTapScreenPoints = [quad.cornersNormalizedUI[0], quad.cornersNormalizedUI[1]]
+            rulerEndpointsWorld = (quad.longEdgeWorldA, quad.longEdgeWorldB)
+            if let sol = RulerCalibrationSolver.solve(
+                pointAWorld: quad.longEdgeWorldA,
+                pointBWorld: quad.longEdgeWorldB,
+                cameraWorldPos: currentCameraWorldPosition(),
+                tool: tool,
+                allTools: calibrationTools
+            ) {
+                latestRulerSolution = sol
+                lastStatusMessage = String(
+                    format: "已自动识别 %@ (置信 %.0f%%) · 系数 ×%.4f",
+                    tool.name, quad.confidence * 100, sol.scaleFactor
+                )
+            }
+        } else {
+            lastStatusMessage = "未检测到清晰矩形参考物 — 可开补光灯或改用手动点 A/B 两端"
+        }
+    }
+
+    /// Runs C++20 FP64 Levenberg-Marquardt Factor Graph refinement with Huber robust loss and analytical covariance.
+    public func runFP64FactorGraphRefinement() {
+        guard let prim = activePrimitive, prim.initialized else {
+            lastStatusMessage = "请先圈选目标物体再执行 FP64 精算"
+            return
+        }
+        var scaleInputs: [FactorGraphScaleInput] = []
+        if let sol = latestRulerSolution {
+            scaleInputs.append(
+                FactorGraphScaleInput(
+                    measuredScale: sol.scaleFactor,
+                    relativeStdDev: sol.relativeScaleStd,
+                    provenanceRootHash: sol.provenanceRootHash
+                )
+            )
+        }
+        let report = geometryEngine.refineFactorGraphFP64(
+            faceObservations: [],
+            lengthObservations: [],
+            scaleObservations: scaleInputs
+        )
+        latestFactorGraphReport = report
+        activePrimitive = geometryEngine.activePrimitiveState()
+        if var shape = activeShape, shape.initialized {
+            shape.widthMeters = report.widthMeters
+            shape.heightMeters = report.heightMeters
+            if shape.depthObserved {
+                shape.depthMeters = report.depthMeters
+                shape.depthStdMeters = report.depthStdMeters
+            }
+            shape.widthStdMeters = report.widthStdMeters
+            shape.heightStdMeters = report.heightStdMeters
+            shape.boxState = geometryEngine.activePrimitiveState()
+            activeShape = shape
+        }
+        convergenceBanner = String(
+            format: "FP64 收敛(%d次) · 尺度×%.4f · W±%.1fmm",
+            report.iterations, report.estimatedScale, report.widthStdMeters * 1000.0
+        )
+        lastStatusMessage = "FP64 Factor Graph 精算与协方差更新完成"
     }
 
     public func bumpPlacementEpoch() {
