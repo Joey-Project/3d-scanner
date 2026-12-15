@@ -79,6 +79,7 @@ public struct CompletedObjectSnapshot: Sendable, Identifiable {
     public let previewContourSegments: [(SIMD3<Float>, SIMD3<Float>)]
     public let keyframeCount: Int
     public let sourceBundleId: String?
+    public let surfaceOpticalKind: SurfaceOpticalKind
 }
 
 public enum TargetScalePreset: String, CaseIterable, Sendable {
@@ -175,6 +176,21 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 refitSelectedSurfaceFromLiveMesh()
             } else if isSimulatorDemoMode {
                 setupSimulatorDemoScene()
+            }
+        }
+    }
+    @Published public var activeOpticalKind: SurfaceOpticalKind = .standard {
+        didSet {
+            if activeOpticalKind.rejectsInteriorDepth && requestedShapeKind == .auto {
+                // Mirrors and glass windows are planar; trigger immediate refit with phantom depth rejection.
+                if hasValidSelection {
+                    refitSelectedSurfaceFromLiveMesh()
+                }
+            } else if hasValidSelection {
+                refitSelectedSurfaceFromLiveMesh()
+            }
+            if activeOpticalKind.rejectsInteriorDepth {
+                lastStatusMessage = "\(activeOpticalKind.displayName)模式：已过滤镜后/窗外穿透深度并排除重定位锚点"
             }
         }
     }
@@ -574,6 +590,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         is4DoFAlignMode = false
         sideProfileCheckFace = nil
         latestFlatnessResult = nil
+        activeOpticalKind = .standard
         clearRulerMeasurement()
         clear2DCutLine()
         clearCurrentSelection()
@@ -731,7 +748,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             primitive: prim,
             previewContourSegments: contours,
             keyframeCount: capturedCount,
-            sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent
+            sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent,
+            surfaceOpticalKind: activeOpticalKind
         )
         workflowStage = .completed
         let haptic = UINotificationFeedbackGenerator()
@@ -775,21 +793,39 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         let seedF = selectedSeedWorldPos ?? SIMD3<Float>(Float(points[0].x), Float(points[0].y), Float(points[0].z))
         let normalF = selectedSeedWorldNormal ?? SIMD3<Float>(0, 0, 1)
+        let seedD = SIMD3<Double>(Double(seedF.x), Double(seedF.y), Double(seedF.z))
+        let normalD = SIMD3<Double>(Double(normalF.x), Double(normalF.y), Double(normalF.z))
 
-        latestROIPointsDouble = points
-        liveSampledWorldPoints = points.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
+        // Reject phantom behind-mirror / through-window LiDAR depth points when marked as Mirror or Glass Window!
+        let cleanPoints = OpticalSurfacePointFilter.filterPoints(
+            points,
+            seedWorldPos: seedD,
+            seedNormalWorld: normalD,
+            opticalKind: activeOpticalKind,
+            cameraWorldPos: camPos
+        )
+        let effectiveRequestedKind: FittedShapeKind =
+            (activeOpticalKind.rejectsInteriorDepth && requestedShapeKind == .auto) ? .planar : requestedShapeKind
+
+        latestROIPointsDouble = cleanPoints
+        liveSampledWorldPoints = cleanPoints.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
 
         let fitted = geometryEngine.fitMultiShape(
-            worldPoints: points,
-            seedWorldPos: SIMD3<Double>(Double(seedF.x), Double(seedF.y), Double(seedF.z)),
-            seedNormalWorld: SIMD3<Double>(Double(normalF.x), Double(normalF.y), Double(normalF.z)),
-            requestedKind: requestedShapeKind,
+            worldPoints: cleanPoints,
+            seedWorldPos: seedD,
+            seedNormalWorld: normalD,
+            requestedKind: effectiveRequestedKind,
             cameraWorldPos: camPos,
-            depthNoiseMeters: 0.015
+            depthNoiseMeters: activeOpticalKind.rejectsInteriorDepth ? 0.022 : 0.015
         )
         activeShape = fitted
         activePrimitive = fitted.boxState
-        lastStatusMessage = "\(fitted.summaryReadoutMM) (\(points.count) pts)"
+        let rejectedCount = points.count - cleanPoints.count
+        if activeOpticalKind.rejectsInteriorDepth && rejectedCount > 0 {
+            lastStatusMessage = "\(activeOpticalKind.displayName)已滤除\(rejectedCount)个穿透假点 · \(fitted.summaryReadoutMM)"
+        } else {
+            lastStatusMessage = "\(fitted.summaryReadoutMM) (\(cleanPoints.count) pts)"
+        }
     }
 
     public func cycleHiddenLineMode() {
@@ -836,7 +872,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     /// Saves the currently scanned single object directly into the user's lightweight personal library.
-    public func saveActiveObjectToLibrary(name: String, rigidity: ObjectRigidity, isReference: Bool, swingMM: Double = 0) {
+    public func saveActiveObjectToLibrary(
+        name: String,
+        rigidity: ObjectRigidity,
+        isReference: Bool,
+        swingMM: Double = 0,
+        opticalKind: SurfaceOpticalKind? = nil
+    ) {
         guard let prim = activePrimitive, prim.initialized else {
             lastStatusMessage = "Scan or initialize an object first"
             return
@@ -847,6 +889,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             name: finalName,
             category: isReference ? "reference" : "furniture",
             rigidity: rigidity,
+            surfaceOpticalKind: opticalKind ?? activeOpticalKind,
             isReferenceItem: isReference,
             primitive: prim,
             articulatedSwingMeters: max(0, swingMM) / 1000.0,
@@ -1364,7 +1407,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             fittedShape: hasValidSelection ? activeShape : nil,
             fitDecision: fitEval,
             targetToleranceMeters: 0.010,
-            userHasRulerOrCard: !calibrationTools.isEmpty
+            userHasRulerOrCard: !calibrationTools.isEmpty,
+            surfaceOpticalKind: activeOpticalKind
         )
         return recs.first
             ?? PlannerRecommendation(
@@ -1380,7 +1424,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func addSnapshotToMeasuredRoom(
         snapshot: CompletedObjectSnapshot,
         name: String,
-        rigidity: ObjectRigidity
+        rigidity: ObjectRigidity,
+        opticalKind: SurfaceOpticalKind? = nil
     ) {
         let roomFromAR = arFromRoomTransform.inverted()
         let centerAR = snapshot.primitive.centerWorld
@@ -1413,6 +1458,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             name: cleanName,
             roomId: activeRoomId,
             rigidity: rigidity,
+            surfaceOpticalKind: opticalKind ?? snapshot.surfaceOpticalKind,
             xMeters: centerRoom.x,
             yMeters: floorY,
             zMeters: centerRoom.z,
@@ -1562,11 +1608,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
     }
 
-    public func exportSnapshotToOBJFile(snapshot: CompletedObjectSnapshot, name: String, rigidity: ObjectRigidity) -> URL? {
+    public func exportSnapshotToOBJFile(
+        snapshot: CompletedObjectSnapshot,
+        name: String,
+        rigidity: ObjectRigidity,
+        opticalKind: SurfaceOpticalKind? = nil
+    ) -> URL? {
         let tempAsset = PersonalObjectAsset(
             id: snapshot.id,
             name: name.isEmpty ? "ScannedObject" : name,
             rigidity: rigidity,
+            surfaceOpticalKind: opticalKind ?? snapshot.surfaceOpticalKind,
             primitive: snapshot.primitive
         )
         let objText = RoomGeometryExporter.exportAssetOBJ(
@@ -1664,6 +1716,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 rulerEndpointsWorld: rulerPair,
                 sideProfileFace: sideProfileCheckFace,
                 translucentRelocalizeTint: is4DoFAlignMode,
+                surfaceOpticalKind: activeOpticalKind,
                 roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
                 arSessionFromRoomTransform: arFromRoomTransform
             )
@@ -1723,6 +1776,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             rulerEndpointsWorld: rulerPair,
             sideProfileFace: sideProfileCheckFace,
             translucentRelocalizeTint: is4DoFAlignMode,
+            surfaceOpticalKind: activeOpticalKind,
             roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
             arSessionFromRoomTransform: arFromRoomTransform
         )

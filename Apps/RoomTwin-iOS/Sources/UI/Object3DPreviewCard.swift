@@ -13,6 +13,7 @@ public struct CompletedObjectReviewSheet: View {
 
     @State private var objectName: String = ""
     @State private var rigidity: ObjectRigidity = .static
+    @State private var surfaceOpticalKind: SurfaceOpticalKind = .standard
     @State private var isReferenceItem: Bool = false
     @State private var addToMeasuredRoom: Bool = true
     @State private var yawAngle: Float = 0.55
@@ -153,6 +154,22 @@ public struct CompletedObjectReviewSheet: View {
                             }
                             .pickerStyle(.segmented)
                         }
+                        HStack(spacing: 6) {
+                            Text("材质")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                            Picker("表面材质", selection: $surfaceOpticalKind) {
+                                ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                                    Text(opt.displayName).tag(opt)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        if surfaceOpticalKind.excludesFromRigidLocalization {
+                            Label("已标记为\(surfaceOpticalKind.displayName)：自动排除出重定位锚点池，避免镜像/窗外误匹配", systemImage: "sparkles")
+                                .font(.caption2)
+                                .foregroundStyle(.cyan)
+                        }
                         Toggle("同时按真实 AR 坐标加入当前房间（同屏 LOD 1 可见）", isOn: $addToMeasuredRoom)
                             .font(.caption)
                         Toggle("同时登记为个人尺寸参考物", isOn: $isReferenceItem)
@@ -209,16 +226,24 @@ public struct CompletedObjectReviewSheet: View {
                 }
             }
             .onAppear {
+                surfaceOpticalKind = snapshot.surfaceOpticalKind
                 if objectName.isEmpty {
-                    switch snapshot.shape.detectedKind {
-                    case .planar: objectName = "门 / 平面"
-                    case .cylinder: objectName = "圆柱物体"
-                    case .box, .auto: objectName = "柜体 / 家具"
-                    case .freeform: objectName = "自由曲面物体"
+                    switch snapshot.surfaceOpticalKind {
+                    case .mirror: objectName = "穿衣镜 / 镜面"
+                    case .glassWindow: objectName = "玻璃 / 窗户"
+                    case .glossyMetal: objectName = "亮面金属柜"
+                    case .standard:
+                        switch snapshot.shape.detectedKind {
+                        case .planar: objectName = "门 / 平面"
+                        case .cylinder: objectName = "圆柱物体"
+                        case .box, .auto: objectName = "柜体 / 家具"
+                        case .freeform: objectName = "自由曲面物体"
+                        }
                     }
                 }
                 capture.slotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
-                exportedOBJURL = capture.exportSnapshotToOBJFile(snapshot: snapshot, name: objectName, rigidity: rigidity)
+                exportedOBJURL = capture.exportSnapshotToOBJFile(
+                    snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
             }
         }
     }
@@ -227,12 +252,15 @@ public struct CompletedObjectReviewSheet: View {
         capture.saveActiveObjectToLibrary(
             name: objectName,
             rigidity: rigidity,
-            isReference: isReferenceItem
+            isReference: isReferenceItem,
+            opticalKind: surfaceOpticalKind
         )
         if addToMeasuredRoom {
-            capture.addSnapshotToMeasuredRoom(snapshot: snapshot, name: objectName, rigidity: rigidity)
+            capture.addSnapshotToMeasuredRoom(
+                snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
         }
-        exportedOBJURL = capture.exportSnapshotToOBJFile(snapshot: snapshot, name: objectName, rigidity: rigidity)
+        exportedOBJURL = capture.exportSnapshotToOBJFile(
+            snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
         savedConfirmation = true
     }
 

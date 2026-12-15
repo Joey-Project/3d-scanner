@@ -93,6 +93,7 @@ public enum PrimitiveOverlayGeometryBuilder {
         rulerEndpointsWorld: (SIMD3<Float>, SIMD3<Float>)? = nil,
         sideProfileFace: PrimitiveFace? = nil,
         translucentRelocalizeTint: Bool = false,
+        surfaceOpticalKind: SurfaceOpticalKind = .standard,
         roomContextInstances: [RoomObjectInstance] = [],
         arSessionFromRoomTransform: Transform4DoF = Transform4DoF()
     ) -> LiveOverlayGeometry {
@@ -161,6 +162,7 @@ public enum PrimitiveOverlayGeometryBuilder {
                     shape,
                     showUncertaintyShell: showUncertaintyShell,
                     translucentTint: translucentRelocalizeTint,
+                    opticalKind: surfaceOpticalKind,
                     into: &unoccludedLines
                 )
                 return LiveOverlayGeometry(
@@ -454,13 +456,17 @@ public enum PrimitiveOverlayGeometryBuilder {
             }
 
             let col: SIMD4<Float>
-            switch item.rigidity {
-            case .static:
-                col = SIMD4<Float>(0.32, 0.80, 0.96, 0.62)
-            case .articulated:
-                col = SIMD4<Float>(1.0, 0.72, 0.25, 0.68)
-            case .soft:
-                col = SIMD4<Float>(0.85, 0.55, 1.0, 0.58)
+            if item.surfaceOpticalKind == .mirror || item.surfaceOpticalKind == .glassWindow {
+                col = SIMD4<Float>(0.45, 0.94, 1.0, 0.78)
+            } else {
+                switch item.rigidity {
+                case .static:
+                    col = SIMD4<Float>(0.32, 0.80, 0.96, 0.62)
+                case .articulated:
+                    col = SIMD4<Float>(1.0, 0.72, 0.25, 0.68)
+                case .soft:
+                    col = SIMD4<Float>(0.85, 0.55, 1.0, 0.58)
+                }
             }
 
             let edges: [(Int, Int)] = [
@@ -480,6 +486,7 @@ public enum PrimitiveOverlayGeometryBuilder {
         _ shape: FittedShapeState,
         showUncertaintyShell: Bool,
         translucentTint: Bool,
+        opticalKind: SurfaceOpticalKind = .standard,
         into out: inout [OverlayColoredVertex]
     ) {
         let c = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
@@ -495,11 +502,33 @@ public enum PrimitiveOverlayGeometryBuilder {
         let p2 = c + u * hw + v * hh + lift
         let p3 = c - u * hw + v * hh + lift
 
-        let col = translucentTint ? SIMD4<Float>(0.35, 0.82, 1.0, 0.75) : SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        let col: SIMD4<Float>
+        if translucentTint {
+            col = SIMD4<Float>(0.35, 0.82, 1.0, 0.75)
+        } else if opticalKind == .mirror {
+            col = SIMD4<Float>(0.42, 0.95, 1.0, 1.0)
+        } else if opticalKind == .glassWindow {
+            col = SIMD4<Float>(0.32, 0.78, 1.0, 1.0)
+        } else if opticalKind == .glossyMetal {
+            col = SIMD4<Float>(0.98, 0.86, 0.35, 1.0)
+        } else {
+            col = SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        }
         appendSegment(p0, p1, color: col, into: &out)
         appendSegment(p1, p2, color: col, into: &out)
         appendSegment(p2, p3, color: col, into: &out)
         appendSegment(p3, p0, color: col, into: &out)
+
+        // Specular / glass diagonal reflection strokes so mirrors & windows are unmistakable in AR!
+        if opticalKind == .mirror || opticalKind == .glassWindow {
+            let sheenCol = SIMD4<Float>(0.65, 0.96, 1.0, 0.80)
+            let offsets: [Float] = [-0.45, 0.0, 0.45]
+            for off in offsets {
+                let s0 = c + u * (off * hw - 0.25 * hw) + v * (-0.25 * hh) + lift
+                let s1 = c + u * (off * hw + 0.25 * hw) + v * (0.25 * hh) + lift
+                appendSegment(s0, s1, color: sheenCol, into: &out)
+            }
+        }
 
         // Subtle center axis ticks showing live W x H orientation on doors / walls / tabletops.
         let tickCol = SIMD4<Float>(0.35, 0.95, 1.0, 0.70)

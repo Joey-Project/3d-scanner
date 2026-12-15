@@ -505,6 +505,19 @@ public struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
+            // Special optical surface tag (Standard / Mirror / Glass Window / Glossy Metal)
+            HStack(spacing: 6) {
+                Text("表面")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Picker("表面特性", selection: $capture.activeOpticalKind) {
+                    ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
             if capture.scopingMode == .brush {
                 // Big thumb-friendly Hold-to-Paint button + Eraser / Undo / Clear
                 HStack(spacing: 8) {
@@ -665,6 +678,18 @@ public struct ContentView: View {
                 Picker("形状", selection: $capture.requestedShapeKind) {
                     ForEach(FittedShapeKind.allCases, id: \.self) { kind in
                         Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            HStack(spacing: 6) {
+                Text("表面")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Picker("表面特性", selection: $capture.activeOpticalKind) {
+                    ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                        Text(opt.displayName).tag(opt)
                     }
                 }
                 .pickerStyle(.segmented)

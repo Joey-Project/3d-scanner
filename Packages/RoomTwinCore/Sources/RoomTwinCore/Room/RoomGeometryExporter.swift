@@ -20,6 +20,7 @@ public struct ExportedObjectMetrics: Codable, Sendable {
     public var depthObserved: Bool
     public var hasUnboundedUnknownFace: Bool
     public var rigidity: String
+    public var surfaceOpticalKind: String
     public var positionMeters: [Double]
     public var yawDegrees: Double
 }
@@ -37,6 +38,7 @@ public enum RoomGeometryExporter {
             "# RoomTwin 3D Asset Export (meters, right-handed Y-up)",
             "# Name: \(asset.name)",
             "# Shape: \(shapeKind.rawValue)",
+            "# SurfaceOpticalKind: \(asset.surfaceOpticalKind.rawValue)",
             String(
                 format: "# Dimensions: W=%.1f±%.1fmm H=%.1f±%.1fmm D=%.1f±%.1fmm (depthObserved=%@)",
                 asset.primitive.widthMeters * 1000, asset.primitive.widthStdMeters * 1000,
@@ -158,6 +160,7 @@ public enum RoomGeometryExporter {
                 depthObserved: a.primitive.depthMeters > 0.005,
                 hasUnboundedUnknownFace: a.primitive.hasUnboundedUnknownFace,
                 rigidity: a.rigidity.rawValue,
+                surfaceOpticalKind: a.surfaceOpticalKind.rawValue,
                 positionMeters: [a.primitive.centerWorld.x, a.primitive.centerWorld.y, a.primitive.centerWorld.z],
                 yawDegrees: a.primitive.yawRadians * 180.0 / Double.pi
             )
@@ -176,6 +179,7 @@ public enum RoomGeometryExporter {
                     depthObserved: item.depthMeters > 0.005,
                     hasUnboundedUnknownFace: item.hasUnboundedUnknownFace,
                     rigidity: item.rigidity.rawValue,
+                    surfaceOpticalKind: item.surfaceOpticalKind.rawValue,
                     positionMeters: [item.xMeters, item.yMeters, item.zMeters],
                     yawDegrees: item.yawRadians * 180.0 / Double.pi
                 )

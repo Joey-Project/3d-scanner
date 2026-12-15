@@ -19,6 +19,69 @@ public enum ObjectRigidity: String, Codable, Sendable {
     case soft
 }
 
+/// Optical/reflective surface classification that actively protects geometry fitting & relocalization:
+/// - `mirror` & `glassWindow`: reject phantom behind-mirror / see-through outdoor depth, prefer planar frame fitting,
+///   and strictly exclude from visual/geometric relocalization anchor pools.
+/// - `glossyMetal`: warns of specular highlights and prepares metadata for S3+ active optics.
+public enum SurfaceOpticalKind: String, Codable, CaseIterable, Sendable {
+    case standard
+    case mirror
+    case glassWindow
+    case glossyMetal
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "普通"
+        case .mirror: return "镜面"
+        case .glassWindow: return "玻璃/窗"
+        case .glossyMetal: return "亮面金属"
+        }
+    }
+
+    public var rejectsInteriorDepth: Bool {
+        self == .mirror || self == .glassWindow
+    }
+
+    public var excludesFromRigidLocalization: Bool {
+        self == .mirror || self == .glassWindow
+    }
+}
+
+/// Filters raw LiDAR / depth points on mirrors and glass windows to reject phantom behind-mirror reflections
+/// or through-window outdoor returns, retaining front-plane and frame/border geometry.
+public enum OpticalSurfacePointFilter {
+    public static func filterPoints(
+        _ points: [SIMD3<Double>],
+        seedWorldPos: SIMD3<Double>,
+        seedNormalWorld: SIMD3<Double>,
+        opticalKind: SurfaceOpticalKind,
+        cameraWorldPos: SIMD3<Double>
+    ) -> [SIMD3<Double>] {
+        guard opticalKind.rejectsInteriorDepth, points.count >= 8 else {
+            return points
+        }
+        var n = simd_length(seedNormalWorld) > 1e-4 ? simd_normalize(seedNormalWorld) : SIMD3<Double>(0, 0, 1)
+        // Orient normal toward the camera so positive signed distance = toward user, negative = behind mirror/window!
+        if simd_dot(n, cameraWorldPos - seedWorldPos) < 0 {
+            n = -n
+        }
+
+        // Estimate the front-most frame/pane plane along `n` using the 80th percentile of signed distances
+        // (frame & glass edge lie closer to camera than phantom reflected/outdoor points behind the pane).
+        let signedDists = points.map { simd_dot($0 - seedWorldPos, n) }
+        let sorted = signedDists.sorted()
+        let frontIdx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * 0.80)))
+        let frontRef = sorted[frontIdx]
+
+        // Keep points within [-0.055m, +0.065m] of the front frame plane; discard deep behind-mirror / outdoor spikes!
+        let filtered = zip(points, signedDists).compactMap { pt, d -> SIMD3<Double>? in
+            let rel = d - frontRef
+            return (rel >= -0.055 && rel <= 0.065) ? pt : nil
+        }
+        return filtered.count >= 6 ? filtered : points
+    }
+}
+
 public enum ObservabilitySource: String, Codable, Sendable {
     case observed
     case constrained

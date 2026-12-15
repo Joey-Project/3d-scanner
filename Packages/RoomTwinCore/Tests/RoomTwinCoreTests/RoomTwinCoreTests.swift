@@ -839,4 +839,58 @@ final class RoomTwinCoreTests: XCTestCase {
         let back = tf.inverted().apply(to: tf.apply(to: pt))
         XCTAssertEqual(simd_distance(pt, back), 0.0, accuracy: 1e-9)
     }
+
+    func testSpecialOpticalSurfaceMirrorGlassDepthFilterAndAnchorExclusion() {
+        // 1. Mirror / Glass Window point filter rejects phantom behind-mirror / outdoor depth returns!
+        var mirrorPoints: [SIMD3<Double>] = []
+        // True mirror frame plane at z = -1.50m (camera at z = 0)
+        for ix in 0..<6 {
+            for iy in 0..<4 {
+                mirrorPoints.append(SIMD3(-0.3 + Double(ix) * 0.12, -0.6 + Double(iy) * 0.4, -1.50))
+            }
+        }
+        // Phantom reflection returns 0.8m–1.4m behind the mirror (z = -2.3m .. -2.9m)
+        for k in 0..<8 {
+            mirrorPoints.append(SIMD3(0.0, -0.2 + Double(k) * 0.08, -2.30 - Double(k) * 0.07))
+        }
+
+        let filtered = OpticalSurfacePointFilter.filterPoints(
+            mirrorPoints,
+            seedWorldPos: SIMD3(0, 0, -1.50),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            opticalKind: .mirror,
+            cameraWorldPos: SIMD3(0, 0, 0)
+        )
+        XCTAssertEqual(filtered.count, 24)
+        XCTAssertTrue(filtered.allSatisfy { abs($0.z - (-1.50)) < 0.06 })
+
+        // 2. Mirrors and Glass Windows are strictly excluded from rigid relocalization anchors even when `.static`!
+        let wall = RoomObjectInstance(
+            id: "wall-cab", assetId: "a1", name: "书柜", roomId: "r1", rigidity: .static, surfaceOpticalKind: .standard,
+            widthMeters: 1.0, heightMeters: 2.0, depthMeters: 0.35)
+        let mirror = RoomObjectInstance(
+            id: "mirror", assetId: "a2", name: "穿衣镜", roomId: "r1", rigidity: .static, surfaceOpticalKind: .mirror,
+            widthMeters: 0.6, heightMeters: 1.7, depthMeters: 0.03)
+        let window = RoomObjectInstance(
+            id: "win", assetId: "a3", name: "落地窗", roomId: "r1", rigidity: .static, surfaceOpticalKind: .glassWindow,
+            widthMeters: 2.2, heightMeters: 2.4, depthMeters: 0.05)
+
+        let anchors = RoomLODManager.rigidLocalizationAnchors(from: [wall, mirror, window], inRoomId: "r1")
+        XCTAssertEqual(anchors.map(\.id), ["wall-cab"])
+
+        // 3. Mirror planar overlay emits extra specular reflection diagonal strokes
+        let engine = GeometryEngineBridge()
+        let fit = engine.fitMultiShape(
+            worldPoints: filtered,
+            seedWorldPos: SIMD3(0, 0, -1.50),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 0, 0)
+        )
+        let stdGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: fit.boxState, fittedShape: fit, showUncertaintyShell: false, surfaceOpticalKind: .standard)
+        let mirrorGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: fit.boxState, fittedShape: fit, showUncertaintyShell: false, surfaceOpticalKind: .mirror)
+        XCTAssertGreaterThan(mirrorGeom.overlayUnoccludedLineVertices.count, stdGeom.overlayUnoccludedLineVertices.count)
+    }
 }

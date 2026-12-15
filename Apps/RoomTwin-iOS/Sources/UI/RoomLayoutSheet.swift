@@ -374,6 +374,26 @@ struct RoomLayoutWorkbenchView: View {
             }
             .pickerStyle(.segmented)
 
+            // Special optical surface tag (mirror / glass window excluded from rigid localization anchors!)
+            Picker(
+                "表面材质",
+                selection: Binding(
+                    get: { sel.surfaceOpticalKind },
+                    set: { newOpt in
+                        updateInstance(id: sel.id) { $0.surfaceOpticalKind = newOpt }
+                        changeNotice =
+                            newOpt.excludesFromRigidLocalization
+                            ? "\(sel.name) 已标为「\(newOpt.displayName)」，已自动排除出重定位锚点池"
+                            : "\(sel.name) 表面材质已更新为「\(newOpt.displayName)」"
+                    }
+                )
+            ) {
+                ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                    Text(opt.displayName).tag(opt)
+                }
+            }
+            .pickerStyle(.segmented)
+
             Divider()
 
             // L-shaped hallway / doorway moving-path clearance test

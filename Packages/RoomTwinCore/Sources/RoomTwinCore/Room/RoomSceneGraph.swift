@@ -8,6 +8,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
     public var name: String
     public var roomId: String
     public var rigidity: ObjectRigidity
+    public var surfaceOpticalKind: SurfaceOpticalKind
     public var xMeters: Double
     public var yMeters: Double
     public var zMeters: Double
@@ -31,6 +32,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         name: String,
         roomId: String = "room-main",
         rigidity: ObjectRigidity = .static,
+        surfaceOpticalKind: SurfaceOpticalKind = .standard,
         xMeters: Double = 0,
         yMeters: Double = 0,
         zMeters: Double = 0,
@@ -52,6 +54,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         self.name = name
         self.roomId = roomId
         self.rigidity = rigidity
+        self.surfaceOpticalKind = surfaceOpticalKind
         self.xMeters = xMeters
         self.yMeters = yMeters
         self.zMeters = zMeters
@@ -69,12 +72,38 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         self.lastObservedEpochId = lastObservedEpochId
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        assetId = try c.decode(String.self, forKey: .assetId)
+        name = try c.decode(String.self, forKey: .name)
+        roomId = try c.decode(String.self, forKey: .roomId)
+        rigidity = try c.decode(ObjectRigidity.self, forKey: .rigidity)
+        surfaceOpticalKind = try c.decodeIfPresent(SurfaceOpticalKind.self, forKey: .surfaceOpticalKind) ?? .standard
+        xMeters = try c.decode(Double.self, forKey: .xMeters)
+        yMeters = try c.decode(Double.self, forKey: .yMeters)
+        zMeters = try c.decode(Double.self, forKey: .zMeters)
+        yawRadians = try c.decode(Double.self, forKey: .yawRadians)
+        widthMeters = try c.decode(Double.self, forKey: .widthMeters)
+        heightMeters = try c.decode(Double.self, forKey: .heightMeters)
+        depthMeters = try c.decode(Double.self, forKey: .depthMeters)
+        widthStdMeters = try c.decode(Double.self, forKey: .widthStdMeters)
+        heightStdMeters = try c.decode(Double.self, forKey: .heightStdMeters)
+        depthStdMeters = try c.decode(Double.self, forKey: .depthStdMeters)
+        hasUnboundedUnknownFace = try c.decode(Bool.self, forKey: .hasUnboundedUnknownFace)
+        swingClearanceMeters = try c.decode(Double.self, forKey: .swingClearanceMeters)
+        swingOpenEnabled = try c.decode(Bool.self, forKey: .swingOpenEnabled)
+        focusLOD = try c.decode(FocusLODLevel.self, forKey: .focusLOD)
+        lastObservedEpochId = try c.decode(String.self, forKey: .lastObservedEpochId)
+    }
+
     public static func from(asset: PersonalObjectAsset, roomId: String = "room-main", x: Double = 0, z: Double = 0) -> RoomObjectInstance {
         RoomObjectInstance(
             assetId: asset.id,
             name: asset.name,
             roomId: roomId,
             rigidity: asset.rigidity,
+            surfaceOpticalKind: asset.surfaceOpticalKind,
             xMeters: x,
             yMeters: 0,
             zMeters: z,
@@ -177,9 +206,9 @@ public enum RoomLODManager {
     }
 
     /// Returns only rigid static instances eligible as visual/geometric relocalization anchors.
-    /// Articulated (doors/drawers) and soft (curtains/textiles) objects are strictly excluded!
+    /// Articulated (doors/drawers), soft (curtains/textiles), and optically deceptive (mirrors/glass windows) objects are strictly excluded!
     public static func rigidLocalizationAnchors(from instances: [RoomObjectInstance], inRoomId roomId: String) -> [RoomObjectInstance] {
-        instances.filter { $0.roomId == roomId && $0.rigidity == .static }
+        instances.filter { $0.roomId == roomId && $0.rigidity == .static && !$0.surfaceOpticalKind.excludesFromRigidLocalization }
     }
 }
 

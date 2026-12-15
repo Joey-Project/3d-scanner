@@ -45,9 +45,20 @@ public enum ActiveExperimentPlanner {
         fittedShape: FittedShapeState?,
         fitDecision: FitDecisionStatus? = nil,
         targetToleranceMeters: Double = 0.010,
-        userHasRulerOrCard: Bool = true
+        userHasRulerOrCard: Bool = true,
+        surfaceOpticalKind: SurfaceOpticalKind = .standard
     ) -> [PlannerRecommendation] {
         guard let prim = primitive, prim.initialized else {
+            if surfaceOpticalKind.rejectsInteriorDepth {
+                return [
+                    PlannerRecommendation(
+                        kind: .captureAdditionalViewpoint,
+                        title: "\(surfaceOpticalKind.displayName)模式：请沿边框/窗框涂抹（已过滤镜后/窗外假深度）",
+                        detail: "请优先涂抹镜框、窗框与边缘墙体，系统将自动滤除穿透深度并排除重定位锚点",
+                        utilityScore: 100.0
+                    )
+                ]
+            }
             return [
                 PlannerRecommendation(
                     kind: .captureAdditionalViewpoint,
