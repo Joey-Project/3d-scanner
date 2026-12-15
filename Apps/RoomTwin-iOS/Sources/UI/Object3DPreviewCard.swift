@@ -63,6 +63,12 @@ public struct CompletedObjectReviewSheet: View {
                             .font(.callout.monospaced().bold())
                             .foregroundStyle(.green)
 
+                        if !snapshot.shape.depthObserved {
+                            Label("单面扫描：深度/厚度未观测（可开门补拍侧面或手工录入厚度）", systemImage: "info.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+
                         HStack(spacing: 12) {
                             Label("\(snapshot.shape.samplePointCount) 表面点", systemImage: "point.3.connected.trianglepath.dotted")
                             Label("\(snapshot.keyframeCount) 关键帧", systemImage: "camera")
@@ -299,20 +305,32 @@ private struct Object3DOrbitPreviewCanvas: View {
                 ctx.stroke(primaryPath, with: .color(.green), lineWidth: 2.2)
 
             case .box, .freeform, .auto:
-                let c: [SIMD3<Float>] = [
-                    SIMD3(-hw, -hh, -hd), SIMD3(hw, -hh, -hd), SIMD3(hw, hh, -hd), SIMD3(-hw, hh, -hd),
-                    SIMD3(-hw, -hh, hd), SIMD3(hw, -hh, hd), SIMD3(hw, hh, hd), SIMD3(-hw, hh, hd),
-                ]
-                let edges = [
-                    (0, 1), (1, 2), (2, 3), (3, 0),
-                    (4, 5), (5, 6), (6, 7), (7, 4),
-                    (0, 4), (1, 5), (2, 6), (3, 7),
-                ]
-                for (a, b) in edges {
-                    primaryPath.move(to: project(c[a]))
-                    primaryPath.addLine(to: project(c[b]))
+                if !shape.depthObserved {
+                    let corners = [
+                        SIMD3<Float>(-hw, -hh, 0), SIMD3<Float>(hw, -hh, 0),
+                        SIMD3<Float>(hw, hh, 0), SIMD3<Float>(-hw, hh, 0),
+                    ]
+                    for i in 0..<4 {
+                        primaryPath.move(to: project(corners[i]))
+                        primaryPath.addLine(to: project(corners[(i + 1) % 4]))
+                    }
+                    ctx.stroke(primaryPath, with: .color(.green), lineWidth: 2.4)
+                } else {
+                    let c: [SIMD3<Float>] = [
+                        SIMD3(-hw, -hh, -hd), SIMD3(hw, -hh, -hd), SIMD3(hw, hh, -hd), SIMD3(-hw, hh, -hd),
+                        SIMD3(-hw, -hh, hd), SIMD3(hw, -hh, hd), SIMD3(hw, hh, hd), SIMD3(-hw, hh, hd),
+                    ]
+                    let edges = [
+                        (0, 1), (1, 2), (2, 3), (3, 0),
+                        (4, 5), (5, 6), (6, 7), (7, 4),
+                        (0, 4), (1, 5), (2, 6), (3, 7),
+                    ]
+                    for (a, b) in edges {
+                        primaryPath.move(to: project(c[a]))
+                        primaryPath.addLine(to: project(c[b]))
+                    }
+                    ctx.stroke(primaryPath, with: .color(shape.detectedKind == .freeform ? .mint : .green), lineWidth: 2.2)
                 }
-                ctx.stroke(primaryPath, with: .color(shape.detectedKind == .freeform ? .mint : .green), lineWidth: 2.2)
             }
         }
     }

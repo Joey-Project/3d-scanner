@@ -538,6 +538,27 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(fullFit.detectedKind, .planar)
         XCTAssertEqual(fullFit.planeHeightMeters, 2.00, accuracy: 0.08)
+        XCTAssertFalse(fullFit.depthObserved)
+        XCTAssertEqual(fullFit.depthMeters, 0.0, accuracy: 1e-9)
+
+        // 1b. Closed door with protruding +65mm door handle & tilted initial seed normal must STILL detect Planar (no fake depth!)
+        var doorWithHandle = fullDoorPts
+        for i in 0..<8 {
+            doorWithHandle.append(SIMD3(0.32 + Double(i) * 0.01, 0.0, -1.435))  // +65mm handle protruding out from z=-1.5
+        }
+        let tiltedSeedNormal = simd_normalize(SIMD3<Double>(0.22, 0.18, 0.95))
+        let handleDoorFit = engine.fitMultiShape(
+            worldPoints: doorWithHandle,
+            seedWorldPos: SIMD3(0, 0, -1.5),
+            seedNormalWorld: tiltedSeedNormal,
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(handleDoorFit.detectedKind, .planar)
+        XCTAssertFalse(handleDoorFit.depthObserved)
+        XCTAssertEqual(handleDoorFit.depthMeters, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(handleDoorFit.planeWidthMeters, 0.90, accuracy: 0.06)
+        XCTAssertEqual(handleDoorFit.planeHeightMeters, 2.00, accuracy: 0.08)
 
         // 2. Cylinder auto-detection: vertical round column / stool (R = 0.20m, H = 0.70m)
         var cylPts: [SIMD3<Double>] = []

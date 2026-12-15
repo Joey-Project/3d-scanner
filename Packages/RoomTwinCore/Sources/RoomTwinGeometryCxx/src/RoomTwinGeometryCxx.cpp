@@ -726,6 +726,139 @@ double dotVec(Vec3d a, Vec3d b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+// Finds the unit eigenvector corresponding to the smallest eigenvalue of a 3x3 real symmetric matrix
+// using deterministic cyclic Jacobi rotations (used to extract the true best-fit plane normal).
+Vec3d smallestEigenvectorSym3x3(double a00, double a01, double a02, double a11, double a12, double a22) {
+    double a[3][3] = {{a00, a01, a02}, {a01, a11, a12}, {a02, a12, a22}};
+    double v[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+
+    for (int iter = 0; iter < 18; ++iter) {
+        int p = 0, q = 1;
+        double maxOff = std::abs(a[0][1]);
+        if (std::abs(a[0][2]) > maxOff) {
+            maxOff = std::abs(a[0][2]);
+            p = 0;
+            q = 2;
+        }
+        if (std::abs(a[1][2]) > maxOff) {
+            maxOff = std::abs(a[1][2]);
+            p = 1;
+            q = 2;
+        }
+        if (maxOff < 1e-13) {
+            break;
+        }
+        const double diff = a[q][q] - a[p][p];
+        double t = 0.0;
+        if (std::abs(a[p][q]) < std::abs(diff) * 1e-18) {
+            t = a[p][q] / diff;
+        } else {
+            const double phi = diff / (2.0 * a[p][q]);
+            t = 1.0 / (std::abs(phi) + std::sqrt(phi * phi + 1.0));
+            if (phi < 0.0) {
+                t = -t;
+            }
+        }
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        const double tau = s / (1.0 + c);
+        const double apq = a[p][q];
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        a[p][p] -= t * apq;
+        a[q][q] += t * apq;
+        for (int r = 0; r < 3; ++r) {
+            if (r != p && r != q) {
+                const double arp = a[r][p];
+                const double arq = a[r][q];
+                a[r][p] = arp - s * (arq + tau * arp);
+                a[p][r] = a[r][p];
+                a[r][q] = arq + s * (arp - tau * arq);
+                a[q][r] = a[r][q];
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            const double vrp = v[r][p];
+            const double vrq = v[r][q];
+            v[r][p] = vrp - s * (vrq + tau * vrp);
+            v[r][q] = vrq + s * (vrp - tau * vrq);
+        }
+    }
+
+    int minIdx = 0;
+    if (a[1][1] < a[minIdx][minIdx]) {
+        minIdx = 1;
+    }
+    if (a[2][2] < a[minIdx][minIdx]) {
+        minIdx = 2;
+    }
+    return normalizeVec({v[0][minIdx], v[1][minIdx], v[2][minIdx]});
+}
+
+// Robust 2-pass PCA plane normal estimator: pass 1 fits all points, pass 2 refits on inliers within +/-3.5cm
+// so protruding door handles or recessed door frames never tilt the fitted door plane!
+Vec3d estimateRobustPlaneNormal(const Vec3d* pts, int32_t count, Vec3d centroid, Vec3d fallbackNormal) {
+    if (!pts || count < 6) {
+        return normalizeVec(fallbackNormal);
+    }
+    auto fitCovNormal = [&](const std::vector<int32_t>& indices) -> Vec3d {
+        if (indices.size() < 6) {
+            return normalizeVec(fallbackNormal);
+        }
+        double mx = 0, my = 0, mz = 0;
+        for (int32_t idx : indices) {
+            mx += pts[idx].x;
+            my += pts[idx].y;
+            mz += pts[idx].z;
+        }
+        const double inv = 1.0 / static_cast<double>(indices.size());
+        mx *= inv;
+        my *= inv;
+        mz *= inv;
+        double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
+        for (int32_t idx : indices) {
+            const double dx = pts[idx].x - mx;
+            const double dy = pts[idx].y - my;
+            const double dz = pts[idx].z - mz;
+            c00 += dx * dx;
+            c01 += dx * dy;
+            c02 += dx * dz;
+            c11 += dy * dy;
+            c12 += dy * dz;
+            c22 += dz * dz;
+        }
+        return smallestEigenvectorSym3x3(c00, c01, c02, c11, c12, c22);
+    };
+
+    std::vector<int32_t> allIdx(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        allIdx[static_cast<size_t>(i)] = i;
+    }
+    Vec3d n1 = fitCovNormal(allIdx);
+
+    std::vector<double> signedD;
+    signedD.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        const Vec3d d{pts[i].x - centroid.x, pts[i].y - centroid.y, pts[i].z - centroid.z};
+        signedD.push_back(dotVec(d, n1));
+    }
+    std::vector<double> sortedD = signedD;
+    std::sort(sortedD.begin(), sortedD.end());
+    const double med = quantileSorted(sortedD, 0.5);
+
+    std::vector<int32_t> inliers;
+    inliers.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        if (std::abs(signedD[static_cast<size_t>(i)] - med) <= 0.035) {
+            inliers.push_back(i);
+        }
+    }
+    if (inliers.size() >= static_cast<size_t>(count / 2) && inliers.size() >= 6) {
+        return fitCovNormal(inliers);
+    }
+    return n1;
+}
+
 // Algebraic Kasa circle fit in 2D (x, z) via closed-form 3x3 normal equations.
 // Returns false if points are collinear or degenerate.
 bool fitCircle2DKasa(const std::vector<double>& xs, const std::vector<double>& zs, double& outCx, double& outCz,
@@ -814,8 +947,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     }
     const Vec3d centroid{sx * invN, sy * invN, sz * invN};
 
-    // --- 1. Planar Fit (using gravity-friendly basis on seed/dominant normal) ---
-    Vec3d planeN = normalizeVec(seedNormalWorld);
+    // --- 1. Robust Planar Fit (2-pass PCA so tilted reticle rays, door handles & frame steps never corrupt the plane)
+    // ---
+    Vec3d planeN = estimateRobustPlaneNormal(worldPoints, pointCount, centroid, seedNormalWorld);
     // Orient plane normal toward the camera.
     const Vec3d toCam =
         normalizeVec({cameraWorldPos.x - centroid.x, cameraWorldPos.y - centroid.y, cameraWorldPos.z - centroid.z});
@@ -849,16 +983,11 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     us.reserve(static_cast<size_t>(pointCount));
     vs.reserve(static_cast<size_t>(pointCount));
     ns.reserve(static_cast<size_t>(pointCount));
-    double planeErrSq = 0.0;
     for (int32_t i = 0; i < pointCount; ++i) {
         const Vec3d d{worldPoints[i].x - centroid.x, worldPoints[i].y - centroid.y, worldPoints[i].z - centroid.z};
-        const double u = dotVec(d, planeU);
-        const double v = dotVec(d, planeV);
-        const double nn = dotVec(d, planeN);
-        us.push_back(u);
-        vs.push_back(v);
-        ns.push_back(nn);
-        planeErrSq += nn * nn;
+        us.push_back(dotVec(d, planeU));
+        vs.push_back(dotVec(d, planeV));
+        ns.push_back(dotVec(d, planeN));
     }
     std::sort(us.begin(), us.end());
     std::sort(vs.begin(), vs.end());
@@ -868,19 +997,31 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     const double uMax = quantileSorted(us, 0.98);
     const double vMin = quantileSorted(vs, 0.02);
     const double vMax = quantileSorted(vs, 0.98);
-    const double nMin = quantileSorted(ns, 0.05);
-    const double nMax = quantileSorted(ns, 0.95);
+    const double nMed = quantileSorted(ns, 0.50);
+    const double coreThick = std::max(0.0, quantileSorted(ns, 0.85) - quantileSorted(ns, 0.15));
+    const double fullThick = std::max(0.0, quantileSorted(ns, 0.95) - quantileSorted(ns, 0.05));
+
+    // Evaluate plane inliers within +/- 3.5cm of the median plane to stay immune to door handles/trim.
+    double inlierErrSq = 0.0;
+    int32_t inlierCount = 0;
+    for (double nn : ns) {
+        const double e = nn - nMed;
+        if (std::abs(e) <= 0.035) {
+            inlierErrSq += e * e;
+            inlierCount += 1;
+        }
+    }
+    const double inlierRatio = static_cast<double>(inlierCount) * invN;
+    const double planeRms = (inlierCount > 0) ? std::sqrt(inlierErrSq / static_cast<double>(inlierCount)) : fullThick;
     const double planeW = std::max(0.03, uMax - uMin);
     const double planeH = std::max(0.03, vMax - vMin);
-    const double planeThick = std::max(0.005, nMax - nMin);
-    const double planeRms = std::sqrt(planeErrSq * invN);
+    const double planeThick = fullThick;
     const double uMid = 0.5 * (uMin + uMax);
     const double vMid = 0.5 * (vMin + vMax);
-    const double nMid = 0.5 * (nMin + nMax);
     const Vec3d planeCenterWorld{
-        centroid.x + planeU.x * uMid + planeV.x * vMid + planeN.x * nMid,
-        centroid.y + planeU.y * uMid + planeV.y * vMid + planeN.y * nMid,
-        centroid.z + planeU.z * uMid + planeV.z * vMid + planeN.z * nMid,
+        centroid.x + planeU.x * uMid + planeV.x * vMid + planeN.x * nMed,
+        centroid.y + planeU.y * uMid + planeV.y * vMid + planeN.y * nMed,
+        centroid.z + planeU.z * uMid + planeV.z * vMid + planeN.z * nMed,
     };
 
     // --- 2. Oriented 4-DoF Box Fit (XZ PCA) ---
@@ -1009,15 +1150,19 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     }
 
     // --- 4. Model Selection (Auto vs User-Requested) ---
+    const double majorPlanar = std::max(planeW, planeH);
+    // Single-surface planar check: >=75% of painted points lie on a single thin slab (immune to door handles/recessed
+    // trim).
+    const bool isSinglePlanarSurface =
+        (inlierRatio >= 0.75 && coreThick < 0.055 && planeRms < 0.022 && majorPlanar > 2.5 * std::max(0.02, coreThick));
+
     ShapeKind chosen = requestedKind;
     if (requestedKind == ShapeKind::Auto) {
-        const double majorPlanar = std::max(planeW, planeH);
-        const bool isPlanar = (planeThick < 0.095 && planeRms < 0.018 && majorPlanar > 3.2 * planeThick);
         const double aspectXZ = std::min(boxW, boxD) / std::max(0.02, std::max(boxW, boxD));
         const bool isCylinder = cylFitOk && (angularSpanRad >= 1.15) && (cylRadius <= 1.2) && (cylRms < 0.020) &&
                                 (cylRms < 0.85 * boxPerimRms) && (aspectXZ > 0.65);
 
-        if (isPlanar) {
+        if (isSinglePlanarSurface) {
             chosen = ShapeKind::Planar;
         } else if (isCylinder) {
             chosen = ShapeKind::Cylinder;
@@ -1035,7 +1180,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         initializeActivePrimitive({cylCx, boxCenterWorld.y, cylCz}, boxYaw, {diam, boxH, diam});
     } else if (chosen == ShapeKind::Planar) {
         const double pYaw = std::atan2(planeN.x, planeN.z);
-        initializeActivePrimitive(planeCenterWorld, pYaw, {planeW, planeH, std::max(0.02, planeThick)});
+        // Planar surface (e.g. closed door): do not fabricate a thickness/depth — back face is Unknown until observed
+        // or entered!
+        initializeActivePrimitive(planeCenterWorld, pYaw, {planeW, planeH, 0.02});
     } else {
         initializeActivePrimitive(boxCenterWorld, boxYaw, {boxW, boxH, boxD});
     }
@@ -1059,6 +1206,11 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             impl_->faces[i].information = 1.0 / (0.035 * 0.035);
             impl_->faces[i].observationCount = 0;
         }
+    }
+    if (chosen == ShapeKind::Planar || isSinglePlanarSurface) {
+        // Closed door / single-face scan: opposite face depth has zero physical observation!
+        impl_->faces[5].observability = FaceObservabilityCode::Unknown;
+        impl_->faces[5].hypothesis = FaceHypothesisCode::UnboundedUnknown;
     }
     impl_->fusedFrameCount = std::max(1, impl_->fusedFrameCount + 1);
     (void)seedWorldPos;
@@ -1094,10 +1246,12 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.yawRadians = std::atan2(planeN.x, planeN.z);
         snap.widthMeters = planeW;
         snap.heightMeters = planeH;
-        snap.depthMeters = planeThick;
+        // Single-sided planar surface (e.g. closed door): depth is unobserved, never fabricated!
+        snap.depthMeters = 0.0;
+        snap.depthObserved = false;
         snap.widthStdMeters = snap.planeWidthStdMeters;
         snap.heightStdMeters = snap.planeHeightStdMeters;
-        snap.depthStdMeters = std::max(0.002, planeRms);
+        snap.depthStdMeters = 0.0;
         break;
     case ShapeKind::Cylinder:
         snap.centerWorld = {cylCx, boxCenterWorld.y, cylCz};
@@ -1105,6 +1259,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.widthMeters = 2.0 * cylRadius;
         snap.heightMeters = boxH;
         snap.depthMeters = 2.0 * cylRadius;
+        snap.depthObserved = true;
         snap.widthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
         snap.heightStdMeters = snap.cylinderHeightStdMeters;
         snap.depthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
@@ -1116,10 +1271,11 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = snap.boxSnapshot.widthMeters;
         snap.heightMeters = snap.boxSnapshot.heightMeters;
-        snap.depthMeters = snap.boxSnapshot.depthMeters;
+        snap.depthObserved = !isSinglePlanarSurface;
+        snap.depthMeters = snap.depthObserved ? snap.boxSnapshot.depthMeters : 0.0;
         snap.widthStdMeters = snap.boxSnapshot.widthStdMeters;
         snap.heightStdMeters = snap.boxSnapshot.heightStdMeters;
-        snap.depthStdMeters = snap.boxSnapshot.depthStdMeters;
+        snap.depthStdMeters = snap.depthObserved ? snap.boxSnapshot.depthStdMeters : 0.0;
         break;
     }
 

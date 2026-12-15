@@ -139,6 +139,7 @@ public struct FittedShapeState: Codable, Sendable, Equatable {
     public var widthStdMeters: Double
     public var heightStdMeters: Double
     public var depthStdMeters: Double
+    public var depthObserved: Bool
     public var samplePointCount: Int
     public var boxPerimeterRmsMeters: Double
     public var hasUnboundedUnknownFace: Bool
@@ -153,28 +154,41 @@ public struct FittedShapeState: Codable, Sendable, Equatable {
         switch detectedKind {
         case .planar:
             return String(
-                format: "PLANE · %.0f±%.0f × %.0f±%.0f mm (RMS %.1fmm)",
+                format: "平面 · %.0f±%.0f × %.0f±%.0f mm · 深度未测 (RMS %.1fmm)",
                 planeWidthMeters * 1000, planeWidthStdMeters * 1000,
                 planeHeightMeters * 1000, planeHeightStdMeters * 1000,
                 planeRmsMeters * 1000
             )
         case .cylinder:
             return String(
-                format: "CYL · Ø%.0f±%.0f × H %.0f±%.0f mm (RMS %.1fmm)",
+                format: "圆柱 · Ø%.0f±%.0f × 高 %.0f±%.0f mm (RMS %.1fmm)",
                 cylinderRadiusMeters * 2000, cylinderRadiusStdMeters * 2000,
                 cylinderHeightMeters * 1000, cylinderHeightStdMeters * 1000,
                 cylinderCircularityRmsMeters * 1000
             )
         case .box, .auto:
+            if !depthObserved {
+                return String(
+                    format: "单面 · 宽 %.0f±%.0f · 高 %.0f±%.0f · 深 未测 mm",
+                    widthMeters * 1000, widthStdMeters * 1000,
+                    heightMeters * 1000, heightStdMeters * 1000
+                )
+            }
             return String(
-                format: "BOX · W %.0f±%.0f · H %.0f±%.0f · D %.0f±%.0f mm",
+                format: "盒体 · 宽 %.0f±%.0f · 高 %.0f±%.0f · 深 %.0f±%.0f mm",
                 widthMeters * 1000, widthStdMeters * 1000,
                 heightMeters * 1000, heightStdMeters * 1000,
                 depthMeters * 1000, depthStdMeters * 1000
             )
         case .freeform:
+            if !depthObserved {
+                return String(
+                    format: "自由表面 · %.0f × %.0f mm · 深度未测",
+                    widthMeters * 1000, heightMeters * 1000
+                )
+            }
             return String(
-                format: "MESH · %.0f × %.0f × %.0f mm (±%.0fmm)",
+                format: "自由曲面 · %.0f × %.0f × %.0f mm (±%.0fmm)",
                 widthMeters * 1000, heightMeters * 1000, depthMeters * 1000,
                 max(widthStdMeters, depthStdMeters) * 1000
             )
@@ -576,6 +590,7 @@ public final class GeometryEngineBridge: @unchecked Sendable {
             widthStdMeters: s.widthStdMeters,
             heightStdMeters: s.heightStdMeters,
             depthStdMeters: s.depthStdMeters,
+            depthObserved: s.depthObserved,
             samplePointCount: Int(s.samplePointCount),
             boxPerimeterRmsMeters: s.boxPerimeterRmsMeters,
             hasUnboundedUnknownFace: s.hasUnboundedUnknownFace,

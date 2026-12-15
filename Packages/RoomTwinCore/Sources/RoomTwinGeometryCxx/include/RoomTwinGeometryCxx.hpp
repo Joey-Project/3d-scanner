@@ -135,6 +135,7 @@ struct FittedShapeSnapshot {
     double widthStdMeters = 0.03;
     double heightStdMeters = 0.03;
     double depthStdMeters = 0.03;
+    bool depthObserved = true;
     int32_t samplePointCount = 0;
     double boxPerimeterRmsMeters = 0.0;
     bool hasUnboundedUnknownFace = false;
