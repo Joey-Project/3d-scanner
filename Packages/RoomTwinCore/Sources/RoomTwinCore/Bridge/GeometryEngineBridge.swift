@@ -84,6 +84,104 @@ public struct PrimitiveFaceState: Codable, Sendable, Equatable {
     }
 }
 
+public enum FittedShapeKind: String, Codable, CaseIterable, Sendable {
+    case auto
+    case planar
+    case box
+    case cylinder
+    case freeform
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .planar: return "Plane"
+        case .box: return "Box"
+        case .cylinder: return "Cylinder"
+        case .freeform: return "Freeform"
+        }
+    }
+}
+
+public struct FittedShapeState: Codable, Sendable, Equatable {
+    public var initialized: Bool
+    public var requestedKind: FittedShapeKind
+    public var detectedKind: FittedShapeKind
+    public var centerX: Double
+    public var centerY: Double
+    public var centerZ: Double
+    public var yawRadians: Double
+
+    public var planeNormalX: Double
+    public var planeNormalY: Double
+    public var planeNormalZ: Double
+    public var planeAxisUX: Double
+    public var planeAxisUY: Double
+    public var planeAxisUZ: Double
+    public var planeAxisVX: Double
+    public var planeAxisVY: Double
+    public var planeAxisVZ: Double
+    public var planeWidthMeters: Double
+    public var planeHeightMeters: Double
+    public var planeWidthStdMeters: Double
+    public var planeHeightStdMeters: Double
+    public var planeThicknessMeters: Double
+    public var planeRmsMeters: Double
+
+    public var cylinderRadiusMeters: Double
+    public var cylinderRadiusStdMeters: Double
+    public var cylinderHeightMeters: Double
+    public var cylinderHeightStdMeters: Double
+    public var cylinderCircularityRmsMeters: Double
+
+    public var widthMeters: Double
+    public var heightMeters: Double
+    public var depthMeters: Double
+    public var widthStdMeters: Double
+    public var heightStdMeters: Double
+    public var depthStdMeters: Double
+    public var samplePointCount: Int
+    public var boxPerimeterRmsMeters: Double
+    public var hasUnboundedUnknownFace: Bool
+    public var boxState: PrimitiveBoxState
+
+    public var centerWorld: SIMD3<Double> { SIMD3<Double>(centerX, centerY, centerZ) }
+    public var planeNormalWorld: SIMD3<Float> { SIMD3<Float>(Float(planeNormalX), Float(planeNormalY), Float(planeNormalZ)) }
+    public var planeAxisUWorld: SIMD3<Float> { SIMD3<Float>(Float(planeAxisUX), Float(planeAxisUY), Float(planeAxisUZ)) }
+    public var planeAxisVWorld: SIMD3<Float> { SIMD3<Float>(Float(planeAxisVX), Float(planeAxisVY), Float(planeAxisVZ)) }
+
+    public var summaryReadoutMM: String {
+        switch detectedKind {
+        case .planar:
+            return String(
+                format: "PLANE · %.0f±%.0f × %.0f±%.0f mm (RMS %.1fmm)",
+                planeWidthMeters * 1000, planeWidthStdMeters * 1000,
+                planeHeightMeters * 1000, planeHeightStdMeters * 1000,
+                planeRmsMeters * 1000
+            )
+        case .cylinder:
+            return String(
+                format: "CYL · Ø%.0f±%.0f × H %.0f±%.0f mm (RMS %.1fmm)",
+                cylinderRadiusMeters * 2000, cylinderRadiusStdMeters * 2000,
+                cylinderHeightMeters * 1000, cylinderHeightStdMeters * 1000,
+                cylinderCircularityRmsMeters * 1000
+            )
+        case .box, .auto:
+            return String(
+                format: "BOX · W %.0f±%.0f · H %.0f±%.0f · D %.0f±%.0f mm",
+                widthMeters * 1000, widthStdMeters * 1000,
+                heightMeters * 1000, heightStdMeters * 1000,
+                depthMeters * 1000, depthStdMeters * 1000
+            )
+        case .freeform:
+            return String(
+                format: "MESH · %.0f × %.0f × %.0f mm (±%.0fmm)",
+                widthMeters * 1000, heightMeters * 1000, depthMeters * 1000,
+                max(widthStdMeters, depthStdMeters) * 1000
+            )
+        }
+    }
+}
+
 public struct FlatnessAssessmentResult: Sendable, Equatable {
     public var sampleCount: Int
     public var maxProtrusionMeters: Double
@@ -329,6 +427,34 @@ public final class GeometryEngineBridge: @unchecked Sendable {
         )
     }
 
+    @discardableResult
+    public func fitMultiShape(
+        worldPoints: [SIMD3<Double>],
+        seedWorldPos: SIMD3<Double>,
+        seedNormalWorld: SIMD3<Double>,
+        requestedKind: FittedShapeKind = .auto,
+        cameraWorldPos: SIMD3<Double>,
+        depthNoiseMeters: Double = 0.015
+    ) -> FittedShapeState {
+        lock.lock()
+        defer { lock.unlock() }
+        let cxxPts = worldPoints.map { roomtwin.geometry.Vec3d(x: $0.x, y: $0.y, z: $0.z) }
+        let seedP = roomtwin.geometry.Vec3d(x: seedWorldPos.x, y: seedWorldPos.y, z: seedWorldPos.z)
+        let seedN = roomtwin.geometry.Vec3d(x: seedNormalWorld.x, y: seedNormalWorld.y, z: seedNormalWorld.z)
+        let camP = roomtwin.geometry.Vec3d(x: cameraWorldPos.x, y: cameraWorldPos.y, z: cameraWorldPos.z)
+        let cxxKind = Self.toCxxShapeKind(requestedKind)
+        let snap = cxxPts.withUnsafeBufferPointer { buf in
+            facade.fitMultiShape(buf.baseAddress, Int32(buf.count), seedP, seedN, cxxKind, camP, depthNoiseMeters)
+        }
+        return Self.convertShapeSnapshot(snap)
+    }
+
+    public func activeShapeState() -> FittedShapeState {
+        lock.lock()
+        defer { lock.unlock() }
+        return Self.convertShapeSnapshot(facade.activeShapeSnapshot())
+    }
+
     public func activePrimitiveState() -> PrimitiveBoxState {
         lock.lock()
         defer { lock.unlock() }
@@ -391,6 +517,69 @@ public final class GeometryEngineBridge: @unchecked Sendable {
                 convertFace(s.faceFront),
                 convertFace(s.faceBack),
             ]
+        )
+    }
+
+    private static func toCxxShapeKind(_ kind: FittedShapeKind) -> roomtwin.geometry.ShapeKind {
+        switch kind {
+        case .auto: return .Auto
+        case .planar: return .Planar
+        case .box: return .Box
+        case .cylinder: return .Cylinder
+        case .freeform: return .Freeform
+        }
+    }
+
+    private static func fromCxxShapeKind(_ kind: roomtwin.geometry.ShapeKind) -> FittedShapeKind {
+        switch kind {
+        case .Auto: return .auto
+        case .Planar: return .planar
+        case .Box: return .box
+        case .Cylinder: return .cylinder
+        case .Freeform: return .freeform
+        @unknown default: return .box
+        }
+    }
+
+    private static func convertShapeSnapshot(_ s: roomtwin.geometry.FittedShapeSnapshot) -> FittedShapeState {
+        FittedShapeState(
+            initialized: s.initialized,
+            requestedKind: fromCxxShapeKind(s.requestedKind),
+            detectedKind: fromCxxShapeKind(s.detectedKind),
+            centerX: s.centerWorld.x,
+            centerY: s.centerWorld.y,
+            centerZ: s.centerWorld.z,
+            yawRadians: s.yawRadians,
+            planeNormalX: s.planeNormalWorld.x,
+            planeNormalY: s.planeNormalWorld.y,
+            planeNormalZ: s.planeNormalWorld.z,
+            planeAxisUX: s.planeAxisUWorld.x,
+            planeAxisUY: s.planeAxisUWorld.y,
+            planeAxisUZ: s.planeAxisUWorld.z,
+            planeAxisVX: s.planeAxisVWorld.x,
+            planeAxisVY: s.planeAxisVWorld.y,
+            planeAxisVZ: s.planeAxisVWorld.z,
+            planeWidthMeters: s.planeWidthMeters,
+            planeHeightMeters: s.planeHeightMeters,
+            planeWidthStdMeters: s.planeWidthStdMeters,
+            planeHeightStdMeters: s.planeHeightStdMeters,
+            planeThicknessMeters: s.planeThicknessMeters,
+            planeRmsMeters: s.planeRmsMeters,
+            cylinderRadiusMeters: s.cylinderRadiusMeters,
+            cylinderRadiusStdMeters: s.cylinderRadiusStdMeters,
+            cylinderHeightMeters: s.cylinderHeightMeters,
+            cylinderHeightStdMeters: s.cylinderHeightStdMeters,
+            cylinderCircularityRmsMeters: s.cylinderCircularityRmsMeters,
+            widthMeters: s.widthMeters,
+            heightMeters: s.heightMeters,
+            depthMeters: s.depthMeters,
+            widthStdMeters: s.widthStdMeters,
+            heightStdMeters: s.heightStdMeters,
+            depthStdMeters: s.depthStdMeters,
+            samplePointCount: Int(s.samplePointCount),
+            boxPerimeterRmsMeters: s.boxPerimeterRmsMeters,
+            hasUnboundedUnknownFace: s.hasUnboundedUnknownFace,
+            boxState: convertSnapshot(s.boxSnapshot)
         )
     }
 }

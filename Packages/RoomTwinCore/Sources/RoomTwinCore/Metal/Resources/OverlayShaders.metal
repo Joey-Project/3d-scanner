@@ -66,6 +66,18 @@ fragment float4 cameraPlaceholderFragment(CameraQuadVertexOut in [[stage_in]]) {
     return float4(col, 1.0);
 }
 
+struct DepthOnlyVertexIn {
+    float3 position [[attribute(0)]];
+};
+
+// Depth-only prepass for real LiDAR scene mesh so occluded wireframe lines behind physical walls/objects are hidden.
+vertex float4 depthOnlyVertex(DepthOnlyVertexIn in [[stage_in]], constant OverlayUniforms& u [[buffer(1)]]) {
+    float4 clip = u.viewProjection * u.modelMatrix * float4(in.position, 1.0);
+    // Tiny positive depth bias pushes occluder slightly back so lines sitting right on the scanned surface stay crisp!
+    clip.z += 0.0018 * clip.w;
+    return clip;
+}
+
 // Per-vertex colored 3D wireframe & sampled point overlay (measured solid edges,
 // translucent uncertainty shell, hatched unknown faces, virtual slot & live depth anchors).
 vertex WireVertexOut wireframeVertex(WireVertexIn in [[stage_in]], constant OverlayUniforms& u [[buffer(1)]]) {

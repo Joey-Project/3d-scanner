@@ -1,21 +1,29 @@
 import RoomTwinCore
 import SwiftUI
 
-enum S1Tab: String, CaseIterable {
-    case scan = "Scan"
-    case ruler = "Ruler"
-    case edit = "Edit"
-    case library = "Library"
-    case fit = "Fit"
-    case tools = "Tools"
+enum RefineSubTool: String, CaseIterable {
+    case faces = "补拍 / 未知面"
+    case ruler = "尺子校准"
+    case tune = "微调 / 平整度"
+}
+
+enum DrawerSection: String, CaseIterable {
+    case library = "物体库"
+    case fit = "虚拟试放"
+    case probes = "硬件探针"
+    case storage = "外置SSD"
 }
 
 public struct ContentView: View {
     @StateObject private var capture = ARKitCaptureController()
     @StateObject private var storage = ExternalStorageManager()
-    @State private var selectedTab: S1Tab = .scan
+
+    @State private var refineSubTool: RefineSubTool = .faces
+    @State private var showToolsDrawer: Bool = false
+    @State private var drawerSection: DrawerSection = .library
+
     @State private var capabilityProfile: DeviceCapabilityProfile?
-    @State private var probeLog: String = "Hardware & optical probes ready"
+    @State private var probeLog: String = "iPhone 16 Pro 硬件与光学探针就绪"
     @State private var showOLEDFlashPattern = false
     @State private var oledColorIndex = 0
     @State private var isCapturingRAW = false
@@ -23,7 +31,7 @@ public struct ContentView: View {
 
     // Ruler & Stationery calibration state
     @State private var showAddToolSheet: Bool = false
-    @State private var customToolName: String = "My Desk Ruler"
+    @State private var customToolName: String = "我的钢尺"
     @State private var customToolKind: CalibrationToolKind = .steelRuler
     @State private var customToolLengthMM: String = "300"
     @State private var customToolThicknessMM: String = "1.0"
@@ -32,18 +40,15 @@ public struct ContentView: View {
     @State private var activeCutDragStart: CGPoint?
     @State private var activeCutDragEnd: CGPoint?
 
-    // Edit tab state
+    // Edit & face hypothesis state
     @State private var selectedFace: PrimitiveFace = .backNegZ
     @State private var hypothesisOffsetMM: Double = 25.0
-    @State private var rulerAxis: Int = 0  // 0=W, 1=H, 2=D
+    @State private var rulerAxis: Int = 0
     @State private var rulerInputMM: String = "600"
 
-    // Library tab state
-    @State private var newAssetName: String = ""
-    @State private var newAssetRigidity: ObjectRigidity = .static
-    @State private var newAssetIsReference: Bool = false
+    // Manual everyday reference sheet
     @State private var showAddRefSheet: Bool = false
-    @State private var refName: String = "Everyday Box"
+    @State private var refName: String = "日常参考物"
     @State private var refW: String = "300"
     @State private var refH: String = "200"
     @State private var refD: String = "150"
@@ -53,47 +58,36 @@ public struct ContentView: View {
 
     public init() {}
 
-    private var roiBorderColor: Color {
-        if capture.gravityCorrectionMode { return .orange }
-        if capture.autoCapturePhase == .stabilising || capture.autoCapturePhase == .capturing { return .green }
-        if capture.roiSharpness >= 25.0 { return .green.opacity(0.85) }
-        if capture.roiSharpness >= 12.0 { return .yellow.opacity(0.9) }
-        return .white.opacity(0.6)
-    }
-
     public var body: some View {
         ZStack {
-            // Pure Metal zero-copy camera + live 3D geometry overlay viewport
+            // Pure Metal zero-copy camera + hardware depth-occluded real surface growth & multi-shape wireframe
             MetalCameraView(captureController: capture)
                 .ignoresSafeArea()
 
-            // Focus-ROI active zone indicator + interactive touch layer for Ruler 2-point taps & 2D Cut drag
+            // Center Measure-style aim reticle + touch layer for Ruler 2-point taps & 2D Cut drag
             GeometryReader { geo in
                 ZStack {
-                    Rectangle()
-                        .strokeBorder(
-                            roiBorderColor,
-                            style: StrokeStyle(lineWidth: 2, dash: [8, 6])
-                        )
-                        .frame(width: geo.size.width * 0.6, height: geo.size.height * 0.52)
-                        .position(x: geo.size.width * 0.5, y: geo.size.height * 0.44)
-                        .allowsHitTesting(false)
+                    if capture.workflowStage == .scanAndSelect || capture.isBrushPaintingActive {
+                        centerReticleHUD
+                            .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5 - 12)
+                            .allowsHitTesting(false)
+                    }
 
                     // 2D Ruler tap pins
                     ForEach(Array(capture.rulerTapScreenPoints.enumerated()), id: \.offset) { idx, normPt in
                         Circle()
                             .fill(Color.yellow)
-                            .frame(width: 14, height: 14)
+                            .frame(width: 16, height: 16)
                             .overlay(
                                 Text(idx == 0 ? "A" : "B")
-                                    .font(.system(size: 8, weight: .bold))
+                                    .font(.system(size: 9, weight: .bold))
                                     .foregroundStyle(.black)
                             )
                             .position(x: normPt.x * geo.size.width, y: normPt.y * geo.size.height)
                             .allowsHitTesting(false)
                     }
 
-                    // 2D Cut line visualization (active drag or committed)
+                    // 2D Cut line visualization
                     if let line = activeCutDragLine(in: geo.size) {
                         Path { p in
                             p.move(to: line.0)
@@ -103,7 +97,7 @@ public struct ContentView: View {
                         .allowsHitTesting(false)
                     }
 
-                    // Capture touch input only when Ruler Tap or 2D Cut mode is active
+                    // Intercept screen touches only when Ruler Tap or 2D Cut mode is toggled on
                     if capture.isRulerTapMode || capture.is2DCutMode {
                         Color.clear
                             .contentShape(Rectangle())
@@ -121,12 +115,13 @@ public struct ContentView: View {
                                         let w = max(1, geo.size.width)
                                         let h = max(1, geo.size.height)
                                         if capture.isRulerTapMode {
-                                            let norm = CGPoint(x: value.location.x / w, y: value.location.y / h)
-                                            capture.handleRulerScreenTap(normalizedPoint: norm)
+                                            capture.handleRulerScreenTap(
+                                                normalizedPoint: CGPoint(x: value.location.x / w, y: value.location.y / h))
                                         } else if capture.is2DCutMode, let s = activeCutDragStart {
-                                            let sNorm = CGPoint(x: s.x / w, y: s.y / h)
-                                            let eNorm = CGPoint(x: value.location.x / w, y: value.location.y / h)
-                                            capture.apply2DScreenCutLine(startNormalized: sNorm, endNormalized: eNorm)
+                                            capture.apply2DScreenCutLine(
+                                                startNormalized: CGPoint(x: s.x / w, y: s.y / h),
+                                                endNormalized: CGPoint(x: value.location.x / w, y: value.location.y / h)
+                                            )
                                             activeCutDragStart = nil
                                             activeCutDragEnd = nil
                                         }
@@ -138,7 +133,7 @@ public struct ContentView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 6) {
-                topHUD
+                topGuidedHUD
                 if capture.cameraAuthState == .denied {
                     deniedPermissionBanner
                 }
@@ -147,12 +142,11 @@ public struct ContentView: View {
                         .font(.caption.monospaced().bold())
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.85), in: Capsule())
+                        .background(Color.green.opacity(0.88), in: Capsule())
                         .foregroundStyle(.black)
                 }
                 Spacer()
-                overlayLegendStrip
-                bottomControlDeck
+                bottomGuidedWizardDeck
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -160,6 +154,24 @@ public struct ContentView: View {
             if showOLEDFlashPattern {
                 oledPatternOverlay
             }
+        }
+        // Step 3: Finished Single-Object Closed-Loop 3D Review Sheet
+        .sheet(item: $capture.completedSnapshot) { snap in
+            CompletedObjectReviewSheet(
+                snapshot: snap,
+                capture: capture,
+                onDismissToRefine: {
+                    capture.completedSnapshot = nil
+                    capture.workflowStage = .refine
+                },
+                onStartNextObject: {
+                    capture.resetActiveObject()
+                }
+            )
+        }
+        // Top-right Tools & Library Drawer Sheet
+        .sheet(isPresented: $showToolsDrawer) {
+            toolsAndLibraryDrawer
         }
         .sheet(isPresented: $storage.isPickerPresented) {
             ExternalFolderPicker { url in
@@ -188,107 +200,124 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - Top HUD & Legend
+    // MARK: - Center Measure-Style Reticle
 
-    private var topHUD: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(capture.isSimulatorDemoMode ? "RoomTwin S1 · Sim Demo" : "RoomTwin S1")
-                        .font(.subheadline.bold()).foregroundStyle(.white)
-                    Text(
-                        String(
-                            format: "%.0f FPS · Sharp %.0f/100 · KF %d · Views %d",
-                            capture.fps, capture.roiSharpness, capture.capturedCount,
-                            capture.activePrimitive?.distinctViewBins ?? 0)
-                    )
-                    .font(.caption2.monospaced()).foregroundStyle(roiBorderColor)
-                }
-                Spacer()
-                if !capture.isSimulatorDemoMode {
-                    Button(capture.isRunning ? "Pause" : "Start") {
-                        if capture.isRunning {
-                            capture.stopSession()
-                        } else {
-                            capture.startSession(with: capabilityProfile)
-                        }
-                    }
-                    .disabled(isCapturingRAW)
-                    .font(.caption.bold())
-                    .buttonStyle(.borderedProminent)
-                    .tint(capture.isRunning ? .orange : .green)
-                }
-            }
+    private var centerReticleHUD: some View {
+        let isPainting = capture.isBrushPaintingActive
+        let color: Color =
+            isPainting
+            ? (capture.isBrushEraserMode ? .red : .green)
+            : (capture.surfaceReticle?.isSnappedToPlane == true ? .yellow : .white.opacity(0.88))
 
-            if let prim = capture.activePrimitive, prim.initialized {
-                HStack(spacing: 6) {
-                    Text(
-                        String(
-                            format: "W %.0f±%.0f · H %.0f±%.0f · D %.0f±%.0f mm",
-                            prim.widthMeters * 1000, prim.widthStdMeters * 1000,
-                            prim.heightMeters * 1000, prim.heightStdMeters * 1000,
-                            prim.depthMeters * 1000, prim.depthStdMeters * 1000)
-                    )
+        return VStack(spacing: 5) {
+            if let dist = capture.reticleDistanceMeters {
+                Text(String(format: "%.2fm · %@", dist, capture.reticleSurfaceLabel))
                     .font(.caption2.monospaced().bold())
-                    .foregroundStyle(.white)
-                    Spacer()
-                    if prim.hasUnboundedUnknownFace {
-                        Text("UNKNOWN")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(.purple, in: Capsule())
-                            .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    .foregroundStyle(color)
+            }
+            ZStack {
+                Circle()
+                    .strokeBorder(color, lineWidth: isPainting ? 3 : 2)
+                    .frame(width: isPainting ? 44 : 34, height: isPainting ? 44 : 34)
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+            }
+        }
+    }
+
+    // MARK: - Clean Top Guided HUD
+
+    private var topGuidedHUD: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(capture.workflowStage.stepTitle)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    if let shape = capture.activeShape, shape.initialized {
+                        Text(shape.summaryReadoutMM)
+                            .font(.caption2.monospaced().bold())
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    } else {
+                        Text(
+                            capture.scannedMeshTriangles > 0
+                                ? "已扫描表面 \(capture.scannedMeshTriangles) 面 · \(Int(capture.fps)) FPS"
+                                : "移动手机扫出真实表面 · \(Int(capture.fps)) FPS"
+                        )
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.cyan)
+                        .lineLimit(1)
                     }
                 }
+
+                Spacer()
+
+                if capture.hasValidSelection {
+                    Button(
+                        capture.hiddenLineMode == .hidden ? "仅可见" : (capture.hiddenLineMode == .dashed ? "虚线" : "透视")
+                    ) {
+                        capture.cycleHiddenLineMode()
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                }
+
+                Button {
+                    capture.resetActiveObject()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .accessibilityLabel("重置扫下一个物体")
+                .font(.caption.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+
+                Button {
+                    showToolsDrawer = true
+                } label: {
+                    Image(systemName: "line.3.horizontal")
+                }
+                .accessibilityLabel("物体库与工具抽屉")
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+                .tint(.white)
             }
 
-            if capture.autoCaptureEnabled {
-                HStack(spacing: 6) {
+            // Compact live guidance status line
+            HStack(spacing: 6) {
+                if capture.workflowStage == .refine && capture.autoCaptureEnabled {
                     ProgressView(value: capture.autoCaptureProgress)
                         .tint(capture.autoCapturePhase == .stabilising ? .green : .cyan)
-                        .frame(width: 64)
-                    Text(capture.autoCaptureGuidance)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(1)
+                        .frame(width: 48)
                 }
-            } else {
-                Text(capture.lastStatusMessage)
+                Text(capture.autoCaptureGuidance)
                     .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.88))
                     .lineLimit(1)
+                Spacer()
+                if capture.showVirtualSlotOverlay {
+                    Button("关闭试放框") { capture.showVirtualSlotOverlay = false }
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                }
             }
         }
         .padding(9)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var overlayLegendStrip: some View {
-        HStack(spacing: 10) {
-            legendChip("Measured", color: .green)
-            legendChip("Ruler", color: .cyan)
-            legendChip("Inferred ▤", color: .orange)
-            legendChip("Unknown", color: .purple)
-            legendChip("±2σ Shell", color: .mint)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(.black.opacity(0.45), in: Capsule())
-    }
-
-    private func legendChip(_ title: String, color: Color) -> some View {
-        HStack(spacing: 3) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(title).font(.system(size: 9, weight: .medium)).foregroundStyle(.white)
-        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var deniedPermissionBanner: some View {
         HStack {
-            Text("Camera permission denied. Enable Camera access in Settings.")
+            Text("未获得相机权限，请在设置中开启。")
                 .font(.caption).foregroundStyle(.white)
             Spacer()
-            Button("Settings") {
+            Button("去设置") {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
                     UIApplication.shared.open(url)
                 }
@@ -299,55 +328,276 @@ public struct ContentView: View {
         .background(.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Bottom S1 Control Deck
+    // MARK: - Bottom Guided Wizard Deck (Step 1 / Step 2)
 
-    private var bottomControlDeck: some View {
+    private var bottomGuidedWizardDeck: some View {
         VStack(spacing: 8) {
-            Picker("Tab", selection: $selectedTab) {
-                ForEach(S1Tab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
+            if capture.workflowStage == .scanAndSelect {
+                step1ScanAndSelectDeck
+            } else {
+                step2RefineDeck
+            }
+        }
+        .padding(11)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Step 1: Sweep Surface + Brush Paint (Default) or 2-Corner / Precision 3-Corner
+
+    private var step1ScanAndSelectDeck: some View {
+        VStack(spacing: 8) {
+            // Scoping mode switcher (default Brush / 2-Point, with small Precision 3-Point toggle)
+            HStack(spacing: 8) {
+                Picker(
+                    "圈选方式",
+                    selection: Binding(
+                        get: { capture.scopingMode == .brush ? 0 : 1 },
+                        set: { idx in
+                            if idx == 0 {
+                                capture.scopingMode = .brush
+                            } else {
+                                capture.scopingMode = capture.isPrecisionCornerEnabled ? .precisionThreePoint : .twoPoint
+                            }
+                        }
+                    )
+                ) {
+                    Text("涂抹表面").tag(0)
+                    Text(capture.isPrecisionCornerEnabled ? "精确3点" : "2点框选").tag(1)
+                }
+                .pickerStyle(.segmented)
+
+                if capture.scopingMode != .brush {
+                    Toggle("精确", isOn: $capture.isPrecisionCornerEnabled)
+                        .toggleStyle(.button)
+                        .font(.caption2.bold())
+                } else {
+                    Picker("笔刷", selection: $capture.targetScalePreset) {
+                        Text("小").tag(TargetScalePreset.small)
+                        Text("中").tag(TargetScalePreset.medium)
+                        Text("大").tag(TargetScalePreset.large)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 112)
+                }
+            }
+
+            // Shape type selector (Auto / Plane / Box / Cylinder / Freeform)
+            Picker("形状", selection: $capture.requestedShapeKind) {
+                ForEach(FittedShapeKind.allCases, id: \.self) { kind in
+                    Text(kind.displayName).tag(kind)
                 }
             }
             .pickerStyle(.segmented)
 
-            switch selectedTab {
-            case .scan:
-                scanControls
+            if capture.scopingMode == .brush {
+                // Big thumb-friendly Hold-to-Paint button + Eraser / Undo / Clear
+                HStack(spacing: 8) {
+                    Text(
+                        capture.isBrushPaintingActive
+                            ? (capture.isBrushEraserMode ? "松手停止擦除..." : "涂抹中 — 扫过整扇门/鞋柜...")
+                            : (capture.isBrushEraserMode ? "按住擦除多余区域" : "按住涂抹物体表面")
+                    )
+                    .font(.subheadline.bold())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(
+                        capture.isBrushPaintingActive
+                            ? (capture.isBrushEraserMode ? Color.red : Color.green)
+                            : (capture.isBrushEraserMode ? Color.red.opacity(0.75) : Color.blue),
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
+                    .foregroundStyle(.white)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in
+                                if !capture.isBrushPaintingActive {
+                                    capture.beginBrushStroke()
+                                }
+                            }
+                            .onEnded { _ in
+                                capture.endBrushStroke()
+                            }
+                    )
+
+                    Toggle(isOn: $capture.isBrushEraserMode) {
+                        Image(systemName: "eraser.fill")
+                    }
+                    .toggleStyle(.button)
+                    .tint(.red)
+
+                    Button {
+                        capture.undoLastBrushStroke()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!capture.canUndoPaintStroke)
+
+                    Button {
+                        capture.clearCurrentSelection()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(capture.paintedSurfaceCount == 0)
+                }
+            } else {
+                let needed = (capture.scopingMode == .precisionThreePoint) ? 3 : 2
+                let count = capture.markedCornersWorld.count
+                HStack(spacing: 8) {
+                    Button {
+                        capture.markCornerAtReticle()
+                    } label: {
+                        Label(
+                            count < needed ? "标记第 \(count + 1)/\(needed) 个角点" : "重新标记角点",
+                            systemImage: "scope"
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.subheadline.bold())
+
+                    Button {
+                        capture.clearCurrentSelection()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(capture.markedCornersWorld.isEmpty)
+                }
+            }
+
+            // Primary progression button into Step 2 (or direct Finish!)
+            HStack(spacing: 8) {
+                Button {
+                    capture.proceedToRefineStep()
+                } label: {
+                    Label("下一步：精校与尺子", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!capture.hasValidSelection)
+
+                Button {
+                    capture.completeCurrentObject()
+                } label: {
+                    Label("直接完成 ✓", systemImage: "checkmark.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(!capture.hasValidSelection)
+            }
+            .font(.caption.bold())
+        }
+    }
+
+    // MARK: - Step 2: Focused Refinement (Missing Faces, Ruler Scale, Trim/Align/Flatness) -> Finish!
+
+    private var step2RefineDeck: some View {
+        VStack(spacing: 8) {
+            Picker("精校工具", selection: $refineSubTool) {
+                ForEach(RefineSubTool.allCases, id: \.self) { t in
+                    Text(t.rawValue).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: refineSubTool) { _, newTool in
+                if newTool != .ruler { capture.isRulerTapMode = false }
+                if newTool != .tune {
+                    capture.is2DCutMode = false
+                    capture.is4DoFAlignMode = false
+                }
+            }
+
+            switch refineSubTool {
+            case .faces:
+                refineFacesControls
             case .ruler:
                 rulerControls
-            case .edit:
-                editControls
-            case .library:
-                libraryControls
-            case .fit:
-                fitControls
-            case .tools:
-                toolsControls
+            case .tune:
+                tuneControls
             }
+
+            // Clear closed-loop navigation bar: Back to Paint <-> Finish & Inspect 3D Asset
+            HStack(spacing: 8) {
+                Button {
+                    capture.backToScanSelectStep()
+                } label: {
+                    Label("补涂 / 重选", systemImage: "chevron.left")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    capture.completeCurrentObject()
+                } label: {
+                    Label("完成并预览 3D 成品", systemImage: "checkmark.seal.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+            }
+            .font(.subheadline.bold())
         }
-        .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func activeCutDragLine(in size: CGSize) -> (CGPoint, CGPoint)? {
-        if let s = activeCutDragStart, let e = activeCutDragEnd {
-            return (s, e)
-        }
-        if let committed = capture.cutLineNormalized {
-            return (
-                CGPoint(x: committed.0.x * size.width, y: committed.0.y * size.height),
-                CGPoint(x: committed.1.x * size.width, y: committed.1.y * size.height)
-            )
-        }
-        return nil
-    }
+    private var refineFacesControls: some View {
+        let faceState = capture.activePrimitive?.faces.first { $0.face == selectedFace }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Picker("形状", selection: $capture.requestedShapeKind) {
+                    ForEach(FittedShapeKind.allCases, id: \.self) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
 
-    // MARK: - Tab 2: Ruler & Stationery Calibration (Scale Provenance + Thickness Offset)
+            HStack(spacing: 8) {
+                Button(capture.isSimulatorDemoMode ? "模拟新角度" : "手动补拍一帧") {
+                    capture.captureKeyframe(isAuto: false)
+                }
+                .disabled(isCapturingRAW)
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+
+                Toggle("自动补拍", isOn: $capture.autoCaptureEnabled)
+                    .font(.caption2)
+
+                Spacer()
+
+                Picker("表面", selection: $selectedFace) {
+                    ForEach(PrimitiveFace.allCases, id: \.self) { f in
+                        Text(f.displayName).tag(f)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            // Hypothesis buttons for unobserved / back faces
+            HStack(spacing: 6) {
+                Button("平直") { capture.setFaceHypothesis(selectedFace, hypothesis: .flatDefault) }
+                Button("内凹") { capture.setFaceHypothesis(selectedFace, hypothesis: .recessed, offsetMM: hypothesisOffsetMM) }
+                Button("凸出") { capture.setFaceHypothesis(selectedFace, hypothesis: .protruding, offsetMM: hypothesisOffsetMM) }
+                Button("标为未知") { capture.setFaceHypothesis(selectedFace, hypothesis: .unboundedUnknown) }
+                    .tint(.purple)
+                Spacer()
+                if let fs = faceState {
+                    Text("\(fs.observability.rawValue)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption2)
+            .buttonStyle(.bordered)
+        }
+    }
 
     private var rulerControls: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Picker("Tool", selection: $capture.selectedToolId) {
+                Picker("工具", selection: $capture.selectedToolId) {
                     ForEach(capture.calibrationTools) { tool in
                         Text(String(format: "%@ (%.0fmm)", tool.name, tool.measuredLengthMeters * 1000.0))
                             .tag(tool.id)
@@ -355,36 +605,23 @@ public struct ContentView: View {
                 }
                 .pickerStyle(.menu)
                 Spacer()
-                Button("+ Custom") { showAddToolSheet = true }
+                Button("+ 登记新尺") { showAddToolSheet = true }
                     .font(.caption2).buttonStyle(.bordered)
             }
 
-            if let tool = capture.selectedCalibrationTool {
-                Text(
-                    String(
-                        format: "Spec: %.1fmm · Thick %.1fmm · Tol ±%.1fmm%@",
-                        tool.measuredLengthMeters * 1000.0,
-                        tool.thicknessOffsetMeters * 1000.0,
-                        tool.toleranceMeters * 1000.0,
-                        tool.parentScaleToolId != nil ? " · Linked Provenance" : ""
-                    )
-                )
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-            }
-
             HStack(spacing: 8) {
-                Toggle("Tap 2 Ends", isOn: $capture.isRulerTapMode)
-                    .font(.caption2)
+                Toggle("点尺子两端 A/B", isOn: $capture.isRulerTapMode)
+                    .toggleStyle(.button)
+                    .font(.caption2.bold())
                     .onChange(of: capture.isRulerTapMode) { _, active in
                         if active { capture.is2DCutMode = false }
                     }
 
-                Button("Clear") { capture.clearRulerMeasurement() }
+                Button("清除") { capture.clearRulerMeasurement() }
                     .font(.caption2).buttonStyle(.bordered)
 
-                Button("Apply Scale") { capture.applyLatestRulerCalibration() }
-                    .font(.caption2)
+                Button("应用尺度") { capture.applyLatestRulerCalibration() }
+                    .font(.caption2.bold())
                     .buttonStyle(.borderedProminent)
                     .disabled(capture.latestRulerSolution == nil)
             }
@@ -392,178 +629,23 @@ public struct ContentView: View {
             if let sol = capture.latestRulerSolution {
                 Text(
                     String(
-                        format: "3D Span %.1fmm → True %.1fmm · Scale ×%.4f (%+.1f%%, ±%.2f%%)",
+                        format: "实测 %.1fmm → 真值 %.1fmm · 系数 ×%.4f (%+.1f%%)",
                         sol.thicknessCompensatedMeters * 1000.0,
                         sol.trueLengthMeters * 1000.0,
                         sol.scaleFactor,
-                        sol.relativeErrorPercent,
-                        sol.relativeScaleStd * 100.0
+                        sol.relativeErrorPercent
                     )
                 )
                 .font(.caption2.monospaced())
                 .foregroundStyle(.yellow)
-                .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Place a ruler, set square, A4 sheet, or card on the object, toggle 'Tap 2 Ends', and tap points A & B on screen.")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    // MARK: - Tab 1: Live Scan & Auto-Capture
-
-    private var scanControls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button(capture.isSimulatorDemoMode ? "Sim Angle" : "Capture & Fuse") {
-                    capture.captureKeyframe(isAuto: false)
-                }
-                .disabled(isCapturingRAW)
-                .buttonStyle(.borderedProminent)
-
-                Button("Reset Obj") {
-                    capture.resetActiveObject()
-                }
-                .buttonStyle(.bordered)
-
-                Button("Place Box") {
-                    capture.placeTargetInFrontOfCamera()
-                }
-                .buttonStyle(.bordered)
-
-                Button("Epoch") {
-                    capture.bumpPlacementEpoch()
-                }
-                .buttonStyle(.bordered)
-            }
-            .font(.caption)
-
-            HStack {
-                Toggle("Auto-Capture", isOn: $capture.autoCaptureEnabled)
-                    .font(.caption)
-                Spacer(minLength: 12)
-                Toggle("Gravity Fix", isOn: $capture.gravityCorrectionMode)
-                    .font(.caption)
             }
 
-            if capture.gravityCorrectionMode {
-                VStack(spacing: 4) {
-                    HStack {
-                        Text(String(format: "Pitch %.1f°", capture.manualPitchDegrees)).font(.caption2.monospaced())
-                        Slider(value: $capture.manualPitchDegrees, in: -10...10)
-                    }
-                    HStack {
-                        Text(String(format: "Roll %.1f°", capture.manualRollDegrees)).font(.caption2.monospaced())
-                        Slider(value: $capture.manualRollDegrees, in: -10...10)
-                    }
-                    Button("Reset Gravity Offsets") { capture.resetGravityManualCorrection() }
-                        .font(.caption2)
-                }
-            }
-        }
-    }
-
-    // MARK: - Tab 2: Unknown Face Hypothesis, 3D Trim & Ruler Override
-
-    private var editControls: some View {
-        let faceState = capture.activePrimitive?.faces.first { $0.face == selectedFace }
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Picker("Face", selection: $selectedFace) {
-                    ForEach(PrimitiveFace.allCases, id: \.self) { f in
-                        Text(f.displayName).tag(f)
-                    }
-                }
-                .pickerStyle(.menu)
-                Spacer()
-                if let faceState {
-                    Text("\(faceState.observability.rawValue) · σ=\(String(format: "%.1f", faceState.stdDevMeters * 1000))mm")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // Hypothesis quick actions for unobserved / inferred surfaces
+            // Direct tape/laser manual dimension entry
             HStack(spacing: 6) {
-                Button("Flat") {
-                    capture.setFaceHypothesis(selectedFace, hypothesis: .flatDefault)
-                }.buttonStyle(.bordered)
-                Button("Recess") {
-                    capture.setFaceHypothesis(selectedFace, hypothesis: .recessed, offsetMM: hypothesisOffsetMM)
-                }.buttonStyle(.bordered)
-                Button("Protrude") {
-                    capture.setFaceHypothesis(selectedFace, hypothesis: .protruding, offsetMM: hypothesisOffsetMM)
-                }.buttonStyle(.bordered)
-                Button("Unknown") {
-                    capture.setFaceHypothesis(selectedFace, hypothesis: .unboundedUnknown)
-                }.buttonStyle(.bordered).tint(.purple)
-            }
-            .font(.caption2)
-
-            HStack {
-                Text(String(format: "Offset %.0fmm", hypothesisOffsetMM)).font(.caption2.monospaced())
-                Slider(value: $hypothesisOffsetMM, in: 5...100, step: 5)
-                Button("-10mm") { capture.trimFace(selectedFace, deltaMM: -10) }
-                    .font(.caption2).buttonStyle(.bordered)
-                Button("+10mm") { capture.trimFace(selectedFace, deltaMM: 10) }
-                    .font(.caption2).buttonStyle(.bordered)
-            }
-
-            // Dual segmentation (2D Cut Line vs 3D Face Trim) + 4-DoF Relocalization + Side-Profile Flatness
-            HStack(spacing: 6) {
-                Toggle("2D Cut", isOn: $capture.is2DCutMode)
-                    .font(.caption2)
-                    .onChange(of: capture.is2DCutMode) { _, active in
-                        if active { capture.isRulerTapMode = false }
-                    }
-                if capture.cutLineNormalized != nil {
-                    Button("Clear Cut") { capture.clear2DCutLine() }
-                        .font(.caption2).buttonStyle(.bordered)
-                }
-                Toggle("4-DoF Align", isOn: $capture.is4DoFAlignMode)
-                    .font(.caption2)
-                Button("Flatness") {
-                    capture.runSideProfileFlatnessCheck(face: selectedFace)
-                }
-                .font(.caption2).buttonStyle(.bordered).tint(.pink)
-            }
-
-            if capture.is4DoFAlignMode {
-                HStack(spacing: 4) {
-                    Button("←X") { capture.shift4DoF(dxMM: -20) }
-                    Button("X→") { capture.shift4DoF(dxMM: 20) }
-                    Button("↑Z") { capture.shift4DoF(dzMM: -20) }
-                    Button("Z↓") { capture.shift4DoF(dzMM: 20) }
-                    Button("↺5°") { capture.shift4DoF(dYawDeg: 5) }
-                    Button("↻5°") { capture.shift4DoF(dYawDeg: -5) }
-                    Button("Snap") { capture.snapRefineAfterRelocalize() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .font(.caption2)
-                .buttonStyle(.bordered)
-            }
-
-            if let flat = capture.latestFlatnessResult, capture.sideProfileCheckFace == selectedFace {
-                Text(
-                    String(
-                        format: "Side Profile (%d pts): Bump +%.1fmm · Recess -%.1fmm · RMS %.1fmm%@",
-                        flat.sampleCount,
-                        flat.maxProtrusionMeters * 1000.0,
-                        flat.maxRecessMeters * 1000.0,
-                        flat.rmsMeters * 1000.0,
-                        flat.hasSignificantBump ? " [NON-FLAT]" : " [FLAT]"
-                    )
-                )
-                .font(.caption2.monospaced())
-                .foregroundStyle(flat.hasSignificantBump ? .pink : .green)
-            }
-
-            // Quick manual ruler / tape measurement injection
-            HStack(spacing: 6) {
-                Picker("Axis", selection: $rulerAxis) {
-                    Text("W").tag(0)
-                    Text("H").tag(1)
-                    Text("D").tag(2)
+                Picker("轴", selection: $rulerAxis) {
+                    Text("宽").tag(0)
+                    Text("高").tag(1)
+                    Text("深").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 96)
@@ -574,171 +656,242 @@ public struct ContentView: View {
                     .font(.caption.monospaced())
                     .frame(width: 72)
 
-                Button("Apply Ruler (±1mm)") {
+                Button("直接录入 (±1mm)") {
                     if let val = Double(rulerInputMM), val >= 20 {
                         capture.applyManualDimension(axis: rulerAxis, measuredMM: val, stdMM: 1.0)
                     }
                 }
                 .font(.caption2)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
             }
         }
     }
 
-    // MARK: - Tab 3: Lightweight Personal Single-Object Library
-
-    private var libraryControls: some View {
-        VStack(alignment: .leading, spacing: 7) {
+    private var tuneControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                TextField("Object name (e.g. Side Cabinet)", text: $newAssetName)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                Picker("Rigidity", selection: $newAssetRigidity) {
-                    Text("Static").tag(ObjectRigidity.static)
-                    Text("Movable").tag(ObjectRigidity.articulated)
-                    Text("Soft").tag(ObjectRigidity.soft)
+                Picker("微调面", selection: $selectedFace) {
+                    ForEach(PrimitiveFace.allCases, id: \.self) { f in
+                        Text(f.displayName).tag(f)
+                    }
                 }
                 .pickerStyle(.menu)
+                Button("-10mm") { capture.trimFace(selectedFace, deltaMM: -10) }
+                    .font(.caption2).buttonStyle(.bordered)
+                Button("+10mm") { capture.trimFace(selectedFace, deltaMM: 10) }
+                    .font(.caption2).buttonStyle(.bordered)
+                Button("查平整度") { capture.runSideProfileFlatnessCheck(face: selectedFace) }
+                    .font(.caption2).buttonStyle(.bordered).tint(.pink)
             }
 
-            HStack(spacing: 8) {
-                Toggle("Ref Item", isOn: $newAssetIsReference)
+            HStack(spacing: 6) {
+                Toggle("2D 划线切分", isOn: $capture.is2DCutMode)
+                    .toggleStyle(.button)
                     .font(.caption2)
-                    .frame(width: 95)
-                Button("Save Scanned") {
-                    capture.saveActiveObjectToLibrary(
-                        name: newAssetName,
-                        rigidity: newAssetRigidity,
-                        isReference: newAssetIsReference
-                    )
-                    newAssetName = ""
+                    .onChange(of: capture.is2DCutMode) { _, active in
+                        if active { capture.isRulerTapMode = false }
+                    }
+                if capture.cutLineNormalized != nil {
+                    Button("清除切线") { capture.clear2DCutLine() }
+                        .font(.caption2).buttonStyle(.bordered)
                 }
-                .font(.caption2)
-                .buttonStyle(.borderedProminent)
+                Toggle("4-DoF 叠图对齐", isOn: $capture.is4DoFAlignMode)
+                    .toggleStyle(.button)
+                    .font(.caption2)
+            }
 
-                Button("+ Manual Ref") {
-                    showAddRefSheet = true
+            if capture.is4DoFAlignMode {
+                HStack(spacing: 4) {
+                    Button("←X") { capture.shift4DoF(dxMM: -20) }
+                    Button("X→") { capture.shift4DoF(dxMM: 20) }
+                    Button("↑Z") { capture.shift4DoF(dzMM: -20) }
+                    Button("Z↓") { capture.shift4DoF(dzMM: 20) }
+                    Button("↺5°") { capture.shift4DoF(dYawDeg: 5) }
+                    Button("↻5°") { capture.shift4DoF(dYawDeg: -5) }
+                    Button("吸附") { capture.snapRefineAfterRelocalize() }
+                        .buttonStyle(.borderedProminent)
                 }
                 .font(.caption2)
                 .buttonStyle(.bordered)
             }
 
-            if capture.libraryAssets.isEmpty {
-                Text("No saved objects yet — save the live scanned object or add an everyday reference item.")
-                    .font(.caption2).foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(capture.libraryAssets) { item in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("\(item.name)\(item.isReferenceItem ? " [Ref]" : "") · \(item.rigidity.rawValue)")
-                                        .font(.caption2.bold())
-                                    Text(
-                                        String(
-                                            format: "%.0f×%.0f×%.0f mm (±%.1fmm)",
-                                            item.primitive.widthMeters * 1000,
-                                            item.primitive.heightMeters * 1000,
-                                            item.primitive.depthMeters * 1000,
-                                            item.primitive.widthStdMeters * 1000)
-                                    )
-                                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Fit") {
-                                    capture.selectedAssetForFitId = item.id
-                                    capture.showVirtualSlotOverlay = true
-                                    selectedTab = .fit
-                                }
-                                .font(.caption2).buttonStyle(.bordered)
-                                Button(role: .destructive) {
-                                    capture.deleteLibraryAsset(id: item.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .font(.caption2).buttonStyle(.borderless)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                }
-                .frame(maxHeight: 110)
+            if let flat = capture.latestFlatnessResult, capture.sideProfileCheckFace == selectedFace {
+                Text(
+                    String(
+                        format: "平整度(%d点): 凸起+%.1fmm · 凹陷-%.1fmm · RMS %.1fmm%@",
+                        flat.sampleCount,
+                        flat.maxProtrusionMeters * 1000.0,
+                        flat.maxRecessMeters * 1000.0,
+                        flat.rmsMeters * 1000.0,
+                        flat.hasSignificantBump ? " [有凹凸]" : " [平整]"
+                    )
+                )
+                .font(.caption2.monospaced())
+                .foregroundStyle(flat.hasSignificantBump ? .pink : .green)
             }
         }
     }
 
-    // MARK: - Tab 4: 4-State Virtual Slot Fit
+    // MARK: - Top-Right Tools & Library Drawer Sheet
 
-    private var fitControls: some View {
-        let eval = capture.currentFitEvaluation()
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Toggle("3D Slot Overlay", isOn: $capture.showVirtualSlotOverlay)
-                    .font(.caption)
-                Spacer()
-                if capture.selectedAssetForFitId != nil {
-                    Button("Use Live Obj") { capture.selectedAssetForFitId = nil }
-                        .font(.caption2).buttonStyle(.bordered)
+    private var toolsAndLibraryDrawer: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("抽屉分区", selection: $drawerSection) {
+                    ForEach(DrawerSection.allCases, id: \.self) { sec in
+                        Text(sec.rawValue).tag(sec)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch drawerSection {
+                        case .library:
+                            drawerLibrarySection
+                        case .fit:
+                            drawerFitSection
+                        case .probes:
+                            drawerProbesSection
+                        case .storage:
+                            drawerStorageSection
+                        }
+                    }
+                    .padding(.horizontal)
                 }
             }
+            .padding(.top, 8)
+            .navigationTitle("物体库与高级工具")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showToolsDrawer = false }
+                }
+            }
+        }
+    }
 
+    private var drawerLibrarySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(String(format: "Slot %.0f±%.0fmm", capture.slotWidthMM, capture.slotStdMM))
-                    .font(.caption2.monospaced())
-                Slider(value: $capture.slotWidthMM, in: 200...1400, step: 5)
+                Text("已保存的单体物体（\(capture.libraryAssets.count)）")
+                    .font(.subheadline.bold())
+                Spacer()
+                Button("+ 手动登记参考物") { showAddRefSheet = true }
+                    .font(.caption).buttonStyle(.bordered)
             }
 
-            HStack {
-                Text(String(format: "Margin %.0fmm", capture.requiredMarginMM))
-                    .font(.caption2.monospaced())
-                Slider(value: $capture.requiredMarginMM, in: 0...25, step: 1)
-                Toggle("Shared Scale", isOn: $capture.sharedScaleCorrelation)
-                    .font(.caption2)
-                    .frame(width: 115)
+            if capture.libraryAssets.isEmpty {
+                Text("暂无已保存物体。完成一次单物体扫描并点击「保存入库」即可在此管理与试放。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(capture.libraryAssets) { item in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(item.name)\(item.isReferenceItem ? " [参考]" : "") · \(item.rigidity.rawValue)")
+                                .font(.caption.bold())
+                            Text(
+                                String(
+                                    format: "%.0f × %.0f × %.0f mm (±%.1fmm)",
+                                    item.primitive.widthMeters * 1000,
+                                    item.primitive.heightMeters * 1000,
+                                    item.primitive.depthMeters * 1000,
+                                    item.primitive.widthStdMeters * 1000)
+                            )
+                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("AR 试放") {
+                            capture.selectedAssetForFitId = item.id
+                            capture.showVirtualSlotOverlay = true
+                            showToolsDrawer = false
+                        }
+                        .font(.caption2).buttonStyle(.borderedProminent)
+                        Button(role: .destructive) {
+                            capture.deleteLibraryAsset(id: item.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(10)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                }
             }
+        }
+    }
+
+    private var drawerFitSection: some View {
+        let eval = capture.currentFitEvaluation()
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle("在实时相机画面显示 3D 凹槽墙", isOn: $capture.showVirtualSlotOverlay)
+            HStack {
+                Text(String(format: "目标槽宽 %.0f ± %.0f mm", capture.slotWidthMM, capture.slotStdMM))
+                    .font(.caption.monospaced())
+                Slider(value: $capture.slotWidthMM, in: 150...2200, step: 5)
+            }
+            HStack {
+                Text(String(format: "安装余量 %.0f mm", capture.requiredMarginMM))
+                    .font(.caption.monospaced())
+                Slider(value: $capture.requiredMarginMM, in: 0...30, step: 1)
+            }
+            Toggle("共享尺子尺度相关性 (Shared Scale)", isOn: $capture.sharedScaleCorrelation)
+                .font(.caption)
 
             if let eval {
                 let d = eval.result.decision
-                let verdictColor: Color = (d == .pass ? .green : (d == .fail ? .red : (d == .blockedByUnknown ? .purple : .orange)))
-                VStack(alignment: .leading, spacing: 2) {
+                let color: Color = (d == .pass ? .green : (d == .fail ? .red : (d == .blockedByUnknown ? .purple : .orange)))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(eval.targetName) → \(d.rawValue.uppercased())")
+                        .font(.subheadline.monospaced().bold())
+                        .foregroundStyle(color)
                     Text(
                         String(
-                            format: "%@ (%.0f±%.1fmm) → %@",
-                            eval.targetName, eval.objectWidthMM, eval.objectStdMM, d.rawValue.uppercased())
-                    )
-                    .font(.caption.monospaced().bold())
-                    .foregroundStyle(verdictColor)
-                    if d == .blockedByUnknown {
-                        Text("Blocked: an unobserved face is marked Unknown. Edit hypothesis or scan the hidden face.")
-                            .font(.caption2).foregroundStyle(.purple)
-                    } else {
-                        let suggestTarget =
-                            eval.result.dominantVarianceShareSlot >= 0.5
-                            ? "Remeasure slot width" : "Capture wider baseline or ruler-measure object"
-                        Text(
-                            String(
-                                format: "Clearance %.1fmm (±%.1fmm) · P(fit)=%.1f%% %@",
-                                eval.result.expectedClearanceMeters * 1000,
-                                eval.result.clearanceStdDevMeters * 1000,
-                                eval.result.passProbability * 100,
-                                d == .marginalNeedsRemeasure ? "· Tip: \(suggestTarget)" : "")
+                            format: "预计余量 %.1fmm (±%.1fmm) · 适配概率 %.1f%%",
+                            eval.result.expectedClearanceMeters * 1000,
+                            eval.result.clearanceStdDevMeters * 1000,
+                            eval.result.passProbability * 100
                         )
-                        .font(.caption2.monospaced())
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
+                    )
+                    .font(.caption.monospaced())
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
             } else {
-                Text("Scan an object or pick one from Library to evaluate 4-state fit.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                Text("请先在主界面圈选物体或从物体库选择一项。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
-    // MARK: - Tab 5: S0 Hardware Probes & SSD Export Tools
+    private var drawerProbesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("显示与重力调试")
+                .font(.subheadline.bold())
+            Toggle("显示真实表面网格线条", isOn: $capture.showSurfaceContours)
+            Toggle("显示 ±2σ 误差外壳", isOn: $capture.showUncertaintyShell)
+            Toggle("显示 LiDAR 调试蓝点", isOn: $capture.showLiDARDebugPoints)
+            Toggle("独立重力向量修正模式 (仅 Pitch/Roll)", isOn: $capture.gravityCorrectionMode)
 
-    private var toolsControls: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
+            if capture.gravityCorrectionMode {
+                HStack {
+                    Text(String(format: "Pitch %.1f°", capture.manualPitchDegrees)).font(.caption2.monospaced())
+                    Slider(value: $capture.manualPitchDegrees, in: -10...10)
+                }
+                HStack {
+                    Text(String(format: "Roll %.1f°", capture.manualRollDegrees)).font(.caption2.monospaced())
+                    Slider(value: $capture.manualRollDegrees, in: -10...10)
+                }
+                Button("重置重力偏移") { capture.resetGravityManualCorrection() }
+                    .font(.caption).buttonStyle(.bordered)
+            }
+
+            Divider()
+            Text("S0 硬件与光学探针")
+                .font(.subheadline.bold())
+            HStack(spacing: 8) {
                 Button("HW Probe") {
                     guard !isCapturingRAW else { return }
                     let wasRunning = capture.isRunning
@@ -749,27 +902,26 @@ public struct ContentView: View {
                         $0.position == "back" && $0.deviceType == "AVCaptureDeviceTypeBuiltInWideAngleCamera"
                     }
                     let rawFlag = backWide.map { "RAW:\($0.supportsBayerRAW)/ProRAW:\($0.supportsAppleProRAW)" } ?? "RAW:n/a"
-                    let rtFlag = p.supportsRayTracing
-                    let mcFlag = "\(p.supportsMultiCam)(\(p.multiCamSetCount))"
-                    probeLog = "\(p.modelIdentifier) | \(p.gpuName) RT:\(rtFlag) | MultiCam:\(mcFlag) | \(rawFlag) | \(p.displayMaxFPS)Hz"
+                    probeLog =
+                        "\(p.modelIdentifier) | \(p.gpuName) RT:\(p.supportsRayTracing) | MultiCam:\(p.supportsMultiCam)(\(p.multiCamSetCount)) | \(rawFlag) | \(p.displayMaxFPS)Hz"
                     if wasRunning { capture.startSession(with: p) }
                 }
                 .disabled(isCapturingRAW)
                 .buttonStyle(.borderedProminent)
 
-                Button(isCapturingRAW ? "RAW..." : "Bayer DNG") {
+                Button(isCapturingRAW ? "采集中..." : "Bayer DNG") {
                     guard !isCapturingRAW else { return }
                     isCapturingRAW = true
                     let wasRunning = capture.isRunning
-                    probeLog = "Pausing ARKit & capturing Bayer DNG..."
+                    probeLog = "暂停 ARKit 采集线性 Bayer DNG..."
                     Task {
                         if wasRunning { capture.stopSession() }
                         do {
                             let dng = try await opticalProbe.captureSingleBayerRAW()
                             capture.appendBayerRAWProbe(dng)
-                            probeLog = "Captured Bayer DNG: \(dng.count / 1024) KB"
+                            probeLog = "已保存 Bayer DNG: \(dng.count / 1024) KB"
                         } catch {
-                            probeLog = "DNG error: \(error.localizedDescription)"
+                            probeLog = "DNG 失败: \(error.localizedDescription)"
                         }
                         if wasRunning { capture.startSession(with: capabilityProfile) }
                         isCapturingRAW = false
@@ -791,55 +943,96 @@ public struct ContentView: View {
                 .disabled(isCapturingRAW)
                 .buttonStyle(.bordered)
 
-                Button("OLED") { runShortOLEDSequence() }
-                    .buttonStyle(.bordered)
+                Button("OLED") {
+                    showToolsDrawer = false
+                    runShortOLEDSequence()
+                }
+                .buttonStyle(.bordered)
             }
-            .font(.caption2)
+            .font(.caption)
 
-            HStack(spacing: 6) {
-                Button("SSD: \(storage.authorizedDirectoryName)") { storage.isPickerPresented = true }
+            Text(probeLog)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var drawerStorageSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("外置目录：\(storage.authorizedDirectoryName)")
+                    .font(.caption.monospaced())
+                Spacer()
+                Button("选择外置盘") { storage.isPickerPresented = true }
                     .buttonStyle(.bordered)
-                    .lineLimit(1)
-                Button("Bench") { storage.runWriteReadBenchmark(megabytes: 32) }
+                    .disabled(storage.isBusy)
+            }
+
+            HStack(spacing: 8) {
+                Button("32MB 测速") { storage.runWriteReadBenchmark(megabytes: 32) }
                     .buttonStyle(.bordered).disabled(storage.isBusy)
-                Button("Sync") {
+                Button("同步并校验") {
                     storage.syncBundleToExternal(capture.ensureBundleCommitted())
-                }.buttonStyle(.borderedProminent).disabled(storage.isBusy)
-                Button("JSON") {
-                    if let url = capture.exportReadableReportJSON() { shareURL = url }
-                }.buttonStyle(.bordered)
-                Button("Verify") { capture.commitAndVerifyCurrentBundle() }
+                }
+                .buttonStyle(.borderedProminent).disabled(storage.isBusy)
+                Button("新 Epoch") { capture.bumpPlacementEpoch() }
                     .buttonStyle(.bordered)
             }
-            .font(.caption2)
+            .font(.caption)
 
-            Text(probeLog).font(.caption2.monospaced()).fixedSize(horizontal: false, vertical: true)
-            Text("SSD: \(storage.lastSyncResult)").font(.caption2.monospaced()).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("分享 JSON 报告") {
+                    if let url = capture.exportReadableReportJSON() { shareURL = url }
+                }
+                .buttonStyle(.bordered)
+                Button("分享整包 .rtbundle") {
+                    if let url = capture.ensureBundleCommitted() { shareURL = url }
+                }
+                .buttonStyle(.bordered)
+                Button("本地校验") { capture.commitAndVerifyCurrentBundle() }
+                    .buttonStyle(.bordered)
+            }
+            .font(.caption)
+
+            Text("测速：\(storage.lastBenchmarkResult)").font(.caption2.monospaced())
+            Text("同步：\(storage.lastSyncResult)").font(.caption2.monospaced())
             if let v = capture.latestVerificationSummary {
-                Text("Verify: \(v)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                Text("校验：\(v)").font(.caption2.monospaced()).foregroundStyle(.green)
             }
         }
     }
 
-    // MARK: - Sheets & Overlays
+    // MARK: - Helpers & Modal Sheets
+
+    private func activeCutDragLine(in size: CGSize) -> (CGPoint, CGPoint)? {
+        if let s = activeCutDragStart, let e = activeCutDragEnd {
+            return (s, e)
+        }
+        if let committed = capture.cutLineNormalized {
+            return (
+                CGPoint(x: committed.0.x * size.width, y: committed.0.y * size.height),
+                CGPoint(x: committed.1.x * size.width, y: committed.1.y * size.height)
+            )
+        }
+        return nil
+    }
 
     private var addEverydayReferenceSheet: some View {
         NavigationStack {
             Form {
-                Section("Everyday Item on Hand") {
-                    TextField("Name (e.g. MacBook 14, A4 Paper, Box)", text: $refName)
-                    TextField("Width (mm)", text: $refW).keyboardType(.decimalPad)
-                    TextField("Height (mm)", text: $refH).keyboardType(.decimalPad)
-                    TextField("Depth (mm)", text: $refD).keyboardType(.decimalPad)
+                Section("手边日常已知尺寸参考物") {
+                    TextField("名称（如 MacBook 14、A4 纸、纸箱）", text: $refName)
+                    TextField("宽 (mm)", text: $refW).keyboardType(.decimalPad)
+                    TextField("高 (mm)", text: $refH).keyboardType(.decimalPad)
+                    TextField("深 (mm)", text: $refD).keyboardType(.decimalPad)
                 }
             }
-            .navigationTitle("Add Personal Reference")
+            .navigationTitle("登记参考物")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showAddRefSheet = false }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { showAddRefSheet = false } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button("保存") {
                         capture.addManualReferenceToLibrary(
                             name: refName,
                             widthMM: Double(refW) ?? 300,
@@ -856,33 +1049,31 @@ public struct ContentView: View {
     private var addCustomCalibrationToolSheet: some View {
         NavigationStack {
             Form {
-                Section("Physical Ruler / Stationery Spec") {
-                    TextField("Name (e.g. Steel Ruler 30cm)", text: $customToolName)
-                    Picker("Type", selection: $customToolKind) {
+                Section("实体文具 / 标尺规格") {
+                    TextField("名称（如 30cm 钢尺）", text: $customToolName)
+                    Picker("类型", selection: $customToolKind) {
                         ForEach(CalibrationToolKind.allCases, id: \.self) { k in
                             Text(k.displayName).tag(k)
                         }
                     }
-                    TextField("Measured Length (mm)", text: $customToolLengthMM).keyboardType(.decimalPad)
-                    TextField("Thickness Offset (mm)", text: $customToolThicknessMM).keyboardType(.decimalPad)
-                    TextField("Tolerance ± (mm)", text: $customToolToleranceMM).keyboardType(.decimalPad)
+                    TextField("实测长度 (mm)", text: $customToolLengthMM).keyboardType(.decimalPad)
+                    TextField("厚度视差偏移 (mm)", text: $customToolThicknessMM).keyboardType(.decimalPad)
+                    TextField("公差 ± (mm)", text: $customToolToleranceMM).keyboardType(.decimalPad)
                 }
-                Section("Scale Provenance (Optional)") {
-                    Picker("Calibrated By", selection: $customToolParentId) {
-                        Text("Independent Master").tag("")
+                Section("尺度溯源（防止同源重复降方差）") {
+                    Picker("由哪把主尺校准", selection: $customToolParentId) {
+                        Text("独立主基准").tag("")
                         ForEach(capture.calibrationTools) { t in
                             Text(t.name).tag(t.id)
                         }
                     }
                 }
             }
-            .navigationTitle("Register Calibration Tool")
+            .navigationTitle("登记个人标尺")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showAddToolSheet = false }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { showAddToolSheet = false } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button("保存") {
                         capture.registerCustomCalibrationTool(
                             name: customToolName,
                             kind: customToolKind,
@@ -920,7 +1111,7 @@ public struct ContentView: View {
                 try? await Task.sleep(for: .milliseconds(300))
             }
             showOLEDFlashPattern = false
-            probeLog = "Completed 1.5s handheld OLED RGBW probe sequence"
+            probeLog = "已完成 1.5s 手持 OLED RGBW 短序列探针"
         }
     }
 }

@@ -101,6 +101,46 @@ struct PrimitiveBoxSnapshot {
     FaceStateSnapshot faceBack{};
 };
 
+enum class ShapeKind : int32_t { Auto = 0, Planar = 1, Box = 2, Cylinder = 3, Freeform = 4 };
+
+struct FittedShapeSnapshot {
+    bool initialized = false;
+    ShapeKind requestedKind = ShapeKind::Auto;
+    ShapeKind detectedKind = ShapeKind::Box;
+    Vec3d centerWorld{};
+    double yawRadians = 0.0;
+
+    // Planar surface geometry (doors, walls, tabletops — grows dynamically as new area is scanned)
+    Vec3d planeNormalWorld{0.0, 0.0, 1.0};
+    Vec3d planeAxisUWorld{1.0, 0.0, 0.0};
+    Vec3d planeAxisVWorld{0.0, 1.0, 0.0};
+    double planeWidthMeters = 0.0;
+    double planeHeightMeters = 0.0;
+    double planeWidthStdMeters = 0.02;
+    double planeHeightStdMeters = 0.02;
+    double planeThicknessMeters = 0.0;
+    double planeRmsMeters = 0.0;
+
+    // Cylinder / rounded object geometry (columns, round tables, mugs, stools)
+    double cylinderRadiusMeters = 0.0;
+    double cylinderRadiusStdMeters = 0.02;
+    double cylinderHeightMeters = 0.0;
+    double cylinderHeightStdMeters = 0.02;
+    double cylinderCircularityRmsMeters = 0.0;
+
+    // General / Box / Freeform extents & uncertainty
+    double widthMeters = 0.0;
+    double heightMeters = 0.0;
+    double depthMeters = 0.0;
+    double widthStdMeters = 0.03;
+    double heightStdMeters = 0.03;
+    double depthStdMeters = 0.03;
+    int32_t samplePointCount = 0;
+    double boxPerimeterRmsMeters = 0.0;
+    bool hasUnboundedUnknownFace = false;
+    PrimitiveBoxSnapshot boxSnapshot{};
+};
+
 // Thin Pimpl facade exposed to Swift via native C++20 interoperability.
 // Heavy solver headers (Eigen/Ceres in S1+) remain strictly hidden inside .cpp files.
 class RoomTwinEngineFacade {
@@ -163,6 +203,14 @@ public:
 
     // Evaluates signed out-of-plane flatness residuals (protrusions / recesses) on a face.
     FlatnessAssessment evaluateFaceFlatness(FaceIndex face, const Vec3d* worldPoints, int32_t pointCount) const;
+
+    // Multi-shape geometric fitter (Auto / Planar / Box / Cylinder / Freeform) over live selected surface points.
+    // Grows dynamically as more surface mesh vertices are scanned (e.g. panning across a door or around a column).
+    FittedShapeSnapshot fitMultiShape(const Vec3d* worldPoints, int32_t pointCount, Vec3d seedWorldPos,
+                                      Vec3d seedNormalWorld, ShapeKind requestedKind, Vec3d cameraWorldPos,
+                                      double depthNoiseMeters);
+
+    FittedShapeSnapshot activeShapeSnapshot() const;
 
     PrimitiveBoxSnapshot activePrimitiveSnapshot() const;
 

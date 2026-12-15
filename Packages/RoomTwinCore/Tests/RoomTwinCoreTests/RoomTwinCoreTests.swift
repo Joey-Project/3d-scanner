@@ -310,15 +310,39 @@ final class RoomTwinCoreTests: XCTestCase {
         let snapTrim = engine.trimFace(.topPosY, deltaMeters: -0.02)
         XCTAssertEqual(snapTrim.heightMeters, snapRuler.heightMeters - 0.02, accuracy: 1e-4)
 
-        // Overlay builder produces both measured edges, hatched unknown/assumed faces, and virtual slot lines.
-        let overlay = PrimitiveOverlayGeometryBuilder.build(
+        // Overlay builder: default `.hidden` mode hides occluded back edges, while `.dashed` / `.xray` include them.
+        let camFront = SIMD3<Float>(0, 0, 1.0)
+        let overlayHidden = PrimitiveOverlayGeometryBuilder.build(
             primitive: snapUnknown,
+            cameraWorldPosition: camFront,
+            hiddenLineMode: .hidden,
+            surfaceReticle: SurfaceReticleState(
+                worldPosition: SIMD3<Float>(0, 0, -1.0), worldNormal: SIMD3<Float>(0, 1, 0), isSnappedToPlane: true),
             sampledWorldPoints: [SIMD3<Float>(0, 0, -1.2)],
+            showSampledPoints: false,
+            showUncertaintyShell: false
+        )
+        let overlayDashed = PrimitiveOverlayGeometryBuilder.build(
+            primitive: snapUnknown,
+            cameraWorldPosition: camFront,
+            hiddenLineMode: .dashed,
+            sampledWorldPoints: [SIMD3<Float>(0, 0, -1.2)],
+            showSampledPoints: true,
+            showUncertaintyShell: false,
             virtualSlotWidthMeters: 0.65,
             virtualSlotDecision: .blockedByUnknown
         )
-        XCTAssertGreaterThan(overlay.lineVertices.count, 60)
-        XCTAssertEqual(overlay.pointVertices.count, 1)
+        // Hidden mode suppresses back-interior edges and debug points (only reticle center dot remains).
+        XCTAssertEqual(overlayHidden.pointVertices.count, 1)
+        XCTAssertEqual(overlayDashed.pointVertices.count, 1)
+        // Dashed back edges + back-face hatching + slot walls produce strictly more line vertices than clean visible-only mode.
+        let hiddenBoxOnly = PrimitiveOverlayGeometryBuilder.build(
+            primitive: snapUnknown,
+            cameraWorldPosition: camFront,
+            hiddenLineMode: .hidden,
+            showUncertaintyShell: false
+        )
+        XCTAssertLessThan(hiddenBoxOnly.lineVertices.count, overlayDashed.lineVertices.count)
     }
 
     func testS1AutoCaptureStateMachineAndPersonalAssetStore() throws {
@@ -470,5 +494,88 @@ final class RoomTwinCoreTests: XCTestCase {
         try tkStore.upsert(derivedTag)
         let loadedTools = try tkStore.loadAll()
         XCTAssertTrue(loadedTools.contains { $0.id == derivedTag.id && $0.parentScaleToolId == masterRuler.id })
+    }
+
+    func testS1MultiShapeFittingDoorPlanarGrowthAndCylinderDetection() {
+        let engine = GeometryEngineBridge()
+        let cam = SIMD3<Double>(0.0, 0.2, 0.5)
+
+        // 1. Planar Door Growth: start with half-scanned door (0.9m x 1.0m), then expand to full door (0.9m x 2.0m)!
+        var halfDoorPts: [SIMD3<Double>] = []
+        for ix in 0..<8 {
+            for iy in 0..<8 {
+                let x = -0.45 + (Double(ix) / 7.0) * 0.90
+                let y = -0.50 + (Double(iy) / 7.0) * 1.00
+                halfDoorPts.append(SIMD3(x, y, -1.5))
+            }
+        }
+        let halfFit = engine.fitMultiShape(
+            worldPoints: halfDoorPts,
+            seedWorldPos: SIMD3(0, 0, -1.5),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(halfFit.detectedKind, .planar)
+        XCTAssertEqual(halfFit.planeWidthMeters, 0.90, accuracy: 0.05)
+        XCTAssertEqual(halfFit.planeHeightMeters, 1.00, accuracy: 0.06)
+
+        // Pan camera down/up across rest of door -> plane dynamically grows to ~2.0m!
+        var fullDoorPts = halfDoorPts
+        for ix in 0..<8 {
+            for iy in 0..<8 {
+                let x = -0.45 + (Double(ix) / 7.0) * 0.90
+                let y = 0.50 + (Double(iy) / 7.0) * 1.00
+                fullDoorPts.append(SIMD3(x, y, -1.5))
+            }
+        }
+        let fullFit = engine.fitMultiShape(
+            worldPoints: fullDoorPts,
+            seedWorldPos: SIMD3(0, 0, -1.5),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(fullFit.detectedKind, .planar)
+        XCTAssertEqual(fullFit.planeHeightMeters, 2.00, accuracy: 0.08)
+
+        // 2. Cylinder auto-detection: vertical round column / stool (R = 0.20m, H = 0.70m)
+        var cylPts: [SIMD3<Double>] = []
+        let cylCenter = SIMD3<Double>(0.0, 0.0, -1.2)
+        for iy in 0..<6 {
+            let y = -0.35 + (Double(iy) / 5.0) * 0.70
+            for ia in 0..<24 {
+                let a = (Double(ia) / 24.0) * 2.0 * Double.pi
+                cylPts.append(cylCenter + SIMD3(cos(a) * 0.20, y, sin(a) * 0.20))
+            }
+        }
+        let cylFit = engine.fitMultiShape(
+            worldPoints: cylPts,
+            seedWorldPos: SIMD3(0, 0, -1.0),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(cylFit.detectedKind, .cylinder)
+        XCTAssertEqual(cylFit.cylinderRadiusMeters, 0.20, accuracy: 0.015)
+        XCTAssertEqual(cylFit.cylinderHeightMeters, 0.70, accuracy: 0.04)
+
+        // 3. Cylinder overlay builds clean 36-segment rings with occluded back arc hidden in `.hidden` mode
+        let cylHidden = PrimitiveOverlayGeometryBuilder.build(
+            primitive: cylFit.boxState,
+            fittedShape: cylFit,
+            cameraWorldPosition: SIMD3<Float>(0, 0, 1.0),
+            hiddenLineMode: .hidden,
+            showUncertaintyShell: false
+        )
+        let cylXray = PrimitiveOverlayGeometryBuilder.build(
+            primitive: cylFit.boxState,
+            fittedShape: cylFit,
+            cameraWorldPosition: SIMD3<Float>(0, 0, 1.0),
+            hiddenLineMode: .xray,
+            showUncertaintyShell: false
+        )
+        XCTAssertGreaterThan(cylHidden.overlayUnoccludedLineVertices.count, 30)
+        XCTAssertLessThan(cylHidden.overlayUnoccludedLineVertices.count, cylXray.overlayUnoccludedLineVertices.count)
     }
 }

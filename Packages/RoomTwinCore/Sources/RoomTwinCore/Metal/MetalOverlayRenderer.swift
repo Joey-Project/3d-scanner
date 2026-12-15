@@ -75,15 +75,23 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
     public let commandQueue: MTLCommandQueue
     private let cameraPipeline: MTLRenderPipelineState
     private let placeholderPipeline: MTLRenderPipelineState
+    private let depthOnlyPipeline: MTLRenderPipelineState?
     private let wireframePipeline: MTLRenderPipelineState
     private let sharpnessPipeline: MTLComputePipelineState
+    private let depthWriteState: MTLDepthStencilState?
+    private let depthTestReadOnlyState: MTLDepthStencilState?
+    private let depthDisabledState: MTLDepthStencilState?
     private let cubeVertexBuffer: MTLBuffer
     private let cubeVertexCount: Int
     private let sharpnessSumBuffer: MTLBuffer
     private let sharpnessCountBuffer: MTLBuffer
     private var textureCache: CVMetalTextureCache?
 
-    public init(device: MTLDevice? = MTLCreateSystemDefaultDevice(), pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+    public init(
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        pixelFormat: MTLPixelFormat = .bgra8Unorm,
+        depthPixelFormat: MTLPixelFormat = .invalid
+    ) throws {
         guard let dev = device else { throw MetalRendererError.metalUnavailable }
         self.device = dev
         guard let queue = dev.makeCommandQueue() else { throw MetalRendererError.commandQueueFailed }
@@ -96,6 +104,7 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         camDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
         camDesc.fragmentFunction = library.makeFunction(name: "cameraYCbCrFragment")
         camDesc.colorAttachments[0].pixelFormat = pixelFormat
+        camDesc.depthAttachmentPixelFormat = depthPixelFormat
         self.cameraPipeline = try dev.makeRenderPipelineState(descriptor: camDesc)
 
         // Placeholder background pipeline
@@ -103,7 +112,45 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         phDesc.vertexFunction = library.makeFunction(name: "cameraQuadVertex")
         phDesc.fragmentFunction = library.makeFunction(name: "cameraPlaceholderFragment")
         phDesc.colorAttachments[0].pixelFormat = pixelFormat
+        phDesc.depthAttachmentPixelFormat = depthPixelFormat
         self.placeholderPipeline = try dev.makeRenderPipelineState(descriptor: phDesc)
+
+        // Depth-only occlusion prepass pipeline (writes real LiDAR mesh surface depth without touching color)
+        if depthPixelFormat != .invalid, let depthFn = library.makeFunction(name: "depthOnlyVertex") {
+            let dDesc = MTLRenderPipelineDescriptor()
+            dDesc.vertexFunction = depthFn
+            dDesc.fragmentFunction = nil
+            dDesc.colorAttachments[0].pixelFormat = pixelFormat
+            dDesc.colorAttachments[0].writeMask = []
+            dDesc.depthAttachmentPixelFormat = depthPixelFormat
+            let dvDesc = MTLVertexDescriptor()
+            dvDesc.attributes[0].format = .float3
+            dvDesc.attributes[0].offset = 0
+            dvDesc.attributes[0].bufferIndex = 0
+            dvDesc.layouts[0].stride = MemoryLayout<SIMD3<Float>>.stride
+            dDesc.vertexDescriptor = dvDesc
+            self.depthOnlyPipeline = try dev.makeRenderPipelineState(descriptor: dDesc)
+
+            let dsWrite = MTLDepthStencilDescriptor()
+            dsWrite.depthCompareFunction = .lessEqual
+            dsWrite.isDepthWriteEnabled = true
+            self.depthWriteState = dev.makeDepthStencilState(descriptor: dsWrite)
+
+            let dsRead = MTLDepthStencilDescriptor()
+            dsRead.depthCompareFunction = .lessEqual
+            dsRead.isDepthWriteEnabled = false
+            self.depthTestReadOnlyState = dev.makeDepthStencilState(descriptor: dsRead)
+
+            let dsOff = MTLDepthStencilDescriptor()
+            dsOff.depthCompareFunction = .always
+            dsOff.isDepthWriteEnabled = false
+            self.depthDisabledState = dev.makeDepthStencilState(descriptor: dsOff)
+        } else {
+            self.depthOnlyPipeline = nil
+            self.depthWriteState = nil
+            self.depthTestReadOnlyState = nil
+            self.depthDisabledState = nil
+        }
 
         // 3D wireframe & point overlay pipeline (per-vertex colored)
         let wireDesc = MTLRenderPipelineDescriptor()
@@ -113,6 +160,7 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         wireDesc.colorAttachments[0].isBlendingEnabled = true
         wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        wireDesc.depthAttachmentPixelFormat = depthPixelFormat
         let vDesc = MTLVertexDescriptor()
         vDesc.attributes[0].format = .float3
         vDesc.attributes[0].offset = MemoryLayout<OverlayColoredVertex>.offset(of: \.position) ?? 0
@@ -229,7 +277,10 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             config.uvCorners.3,
         ]
 
-        // 1. Background pass: zero-copy YCbCr camera frame if available
+        // 1. Background pass: zero-copy YCbCr camera frame if available (depth disabled)
+        if let dsOff = depthDisabledState {
+            encoder.setDepthStencilState(dsOff)
+        }
         if let pb = pixelBuffer,
             let (yCV, cCV, yTex, cbcrTex) = makeYCbCrTextures(from: pb)
         {
@@ -253,21 +304,64 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        // 2. 3D Live Geometry Overlay pass (measured lines, uncertainty shell, hatched unknown faces, live points)
+        // 2. Hardware Depth-Only Occlusion Prepass: write real scanned LiDAR surface triangles into depth buffer
+        if let liveGeometry,
+            !liveGeometry.occluderTriangleVertices.isEmpty,
+            let depthPipe = depthOnlyPipeline,
+            let dsWrite = depthWriteState
+        {
+            var worldUniforms = uniforms
+            worldUniforms.modelMatrix = matrix_identity_float4x4
+            let byteLen = liveGeometry.occluderTriangleVertices.count * MemoryLayout<SIMD3<Float>>.stride
+            if let occBuf = device.makeBuffer(bytes: liveGeometry.occluderTriangleVertices, length: byteLen, options: .storageModeShared) {
+                encoder.setRenderPipelineState(depthPipe)
+                encoder.setDepthStencilState(dsWrite)
+                encoder.setVertexBuffer(occBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&worldUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: liveGeometry.occluderTriangleVertices.count)
+            }
+        }
+
+        // 3. 3D Live Geometry Overlay pass
         encoder.setRenderPipelineState(wireframePipeline)
-        if let liveGeometry, !liveGeometry.lineVertices.isEmpty || !liveGeometry.pointVertices.isEmpty {
+        if let liveGeometry {
             var worldUniforms = uniforms
             worldUniforms.modelMatrix = matrix_identity_float4x4
             encoder.setVertexBytes(&worldUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
 
+            // 3a. Depth-tested foreground surface & wireframe lines (occluded behind real walls/objects!)
             if !liveGeometry.lineVertices.isEmpty {
+                if let dsRead = depthTestReadOnlyState, !liveGeometry.occluderTriangleVertices.isEmpty {
+                    encoder.setDepthStencilState(dsRead)
+                } else if let dsOff = depthDisabledState {
+                    encoder.setDepthStencilState(dsOff)
+                }
                 let byteLen = liveGeometry.lineVertices.count * MemoryLayout<OverlayColoredVertex>.stride
                 if let lineBuf = device.makeBuffer(bytes: liveGeometry.lineVertices, length: byteLen, options: .storageModeShared) {
                     encoder.setVertexBuffer(lineBuf, offset: 0, index: 0)
                     encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: liveGeometry.lineVertices.count)
                 }
             }
+
+            // 3b. Always-visible UI guides (reticle, active ruler, selected parametric frame / dashed back lines)
+            if !liveGeometry.overlayUnoccludedLineVertices.isEmpty {
+                if let dsOff = depthDisabledState {
+                    encoder.setDepthStencilState(dsOff)
+                }
+                let byteLen = liveGeometry.overlayUnoccludedLineVertices.count * MemoryLayout<OverlayColoredVertex>.stride
+                if let uBuf = device.makeBuffer(
+                    bytes: liveGeometry.overlayUnoccludedLineVertices, length: byteLen, options: .storageModeShared)
+                {
+                    encoder.setVertexBuffer(uBuf, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: liveGeometry.overlayUnoccludedLineVertices.count)
+                }
+            }
+
+            // 3c. Optional anchor/debug points
             if !liveGeometry.pointVertices.isEmpty {
+                if let dsOff = depthDisabledState {
+                    encoder.setDepthStencilState(dsOff)
+                }
                 let byteLen = liveGeometry.pointVertices.count * MemoryLayout<OverlayColoredVertex>.stride
                 if let ptBuf = device.makeBuffer(bytes: liveGeometry.pointVertices, length: byteLen, options: .storageModeShared) {
                     encoder.setVertexBuffer(ptBuf, offset: 0, index: 0)
@@ -275,6 +369,9 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
                 }
             }
         } else {
+            if let dsOff = depthDisabledState {
+                encoder.setDepthStencilState(dsOff)
+            }
             encoder.setVertexBuffer(cubeVertexBuffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
             encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: cubeVertexCount)

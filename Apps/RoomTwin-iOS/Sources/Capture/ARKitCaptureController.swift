@@ -33,11 +33,98 @@ private struct UncheckedARSessionBox: @unchecked Sendable {
     let session: ARSession
 }
 
+private struct UncheckedMeshAnchorsBox: @unchecked Sendable {
+    let anchors: [ARMeshAnchor]
+}
+
 public enum CameraAuthorizationState: String, Sendable {
     case unknown
     case authorized
     case denied
     case unavailable
+}
+
+public enum ScanWorkflowStage: Int, Sendable {
+    case scanAndSelect = 1
+    case refine = 2
+    case completed = 3
+
+    public var stepTitle: String {
+        switch self {
+        case .scanAndSelect: return "1/3 · 扫面与圈选"
+        case .refine: return "2/3 · 精校与补测"
+        case .completed: return "3/3 · 成品验收"
+        }
+    }
+}
+
+public enum ScopingMode: String, CaseIterable, Sendable {
+    case brush
+    case twoPoint
+    case precisionThreePoint
+
+    public var displayName: String {
+        switch self {
+        case .brush: return "涂抹"
+        case .twoPoint: return "2点框"
+        case .precisionThreePoint: return "精确3点"
+        }
+    }
+}
+
+public struct CompletedObjectSnapshot: Sendable, Identifiable {
+    public let id: String = UUID().uuidString
+    public let shape: FittedShapeState
+    public let primitive: PrimitiveBoxState
+    public let previewContourSegments: [(SIMD3<Float>, SIMD3<Float>)]
+    public let keyframeCount: Int
+    public let sourceBundleId: String?
+}
+
+public enum TargetScalePreset: String, CaseIterable, Sendable {
+    case small
+    case medium
+    case large
+
+    public var displayName: String {
+        switch self {
+        case .small: return "小刷 (10cm)"
+        case .medium: return "中刷 (18cm)"
+        case .large: return "大刷 (30cm)"
+        }
+    }
+
+    public var brushRadiusMeters: Float {
+        switch self {
+        case .small: return 0.10
+        case .medium: return 0.18
+        case .large: return 0.30
+        }
+    }
+
+    public var clusterRadiusMeters: Double {
+        switch self {
+        case .small: return 0.18
+        case .medium: return 0.50
+        case .large: return 1.15
+        }
+    }
+
+    public var defaultExtentsMeters: SIMD3<Double> {
+        switch self {
+        case .small: return SIMD3<Double>(0.18, 0.05, 0.08)
+        case .medium: return SIMD3<Double>(0.55, 0.65, 0.40)
+        case .large: return SIMD3<Double>(1.20, 0.85, 0.65)
+        }
+    }
+
+    public var reticleRadiusMeters: Float {
+        switch self {
+        case .small: return 0.032
+        case .medium: return 0.055
+        case .large: return 0.085
+        }
+    }
 }
 
 @MainActor
@@ -54,11 +141,63 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public private(set) var activeBundleURL: URL?
     @Published public private(set) var latestVerificationSummary: String?
 
+    // --- S1 Guided 3-Step Closed-Loop Workflow, Brush/Corner Scoping & Multi-Shape Fitting ---
+    @Published public var workflowStage: ScanWorkflowStage = .scanAndSelect
+    @Published public var scopingMode: ScopingMode = .brush {
+        didSet {
+            if scopingMode != oldValue {
+                clearCurrentSelection()
+            }
+        }
+    }
+    @Published public var isPrecisionCornerEnabled: Bool = false {
+        didSet {
+            if isPrecisionCornerEnabled {
+                scopingMode = .precisionThreePoint
+            } else if scopingMode == .precisionThreePoint {
+                scopingMode = .twoPoint
+            }
+        }
+    }
+    @Published public var isBrushPaintingActive: Bool = false
+    @Published public var isBrushEraserMode: Bool = false
+    @Published public private(set) var paintedSurfaceCount: Int = 0
+    @Published public private(set) var canUndoPaintStroke: Bool = false
+    @Published public private(set) var markedCornersWorld: [SIMD3<Float>] = []
+    @Published public var completedSnapshot: CompletedObjectSnapshot?
+
+    @Published public var targetScalePreset: TargetScalePreset = .medium
+    @Published public var requestedShapeKind: FittedShapeKind = .auto {
+        didSet {
+            if hasValidSelection {
+                refitSelectedSurfaceFromLiveMesh()
+            } else if isSimulatorDemoMode {
+                setupSimulatorDemoScene()
+            }
+        }
+    }
+    @Published public private(set) var activeShape: FittedShapeState?
+    @Published public private(set) var scannedMeshTriangles: Int = 0
+    @Published public var showSurfaceContours: Bool = true
+    @Published public var hiddenLineMode: HiddenLineDisplayMode = .hidden
+    @Published public var showLiDARDebugPoints: Bool = false
+    @Published public var showUncertaintyShell: Bool = true
+    @Published public private(set) var surfaceReticle: SurfaceReticleState?
+    @Published public private(set) var reticleDistanceMeters: Double?
+    @Published public private(set) var reticleSurfaceLabel: String = "寻找真实表面..."
+
+    public var hasValidSelection: Bool {
+        if let shape = activeShape, shape.initialized { return true }
+        if scopingMode == .brush { return paintedSurfaceCount >= 3 }
+        let needed = (scopingMode == .precisionThreePoint) ? 3 : 2
+        return markedCornersWorld.count >= needed
+    }
+
     // --- S1 Live Geometry, Auto-Capture & Personal Asset Library ---
     @Published public var autoCaptureEnabled: Bool = true
     @Published public private(set) var autoCapturePhase: AutoCapturePhase = .searching
     @Published public private(set) var autoCaptureProgress: Double = 0.0
-    @Published public private(set) var autoCaptureGuidance: String = "Aim ROI box at target object"
+    @Published public private(set) var autoCaptureGuidance: String = "Aim reticle at object surface, then tap Lock Target"
     @Published public private(set) var activePrimitive: PrimitiveBoxState?
     @Published public private(set) var libraryAssets: [PersonalObjectAsset] = []
     @Published public var selectedAssetForFitId: String?
@@ -101,6 +240,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public let session = ARSession()
     public let geometryEngine = GeometryEngineBridge()
+    private let meshManager = LiveSurfaceMeshManager()
     private let autoCaptureSM = AutoCaptureStateMachine()
     private let imuRecorder = IMURecorder(maxSamples: 400)
     private let ciContext = CIContext()
@@ -124,6 +264,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var lastViewportSize: CGSize = CGSize(width: 1179, height: 2556)
     private var liveSampledWorldPoints: [SIMD3<Float>] = []
     private var latestROIPointsDouble: [SIMD3<Double>] = []
+    private var selectedSeedWorldPos: SIMD3<Float>?
+    private var selectedSeedWorldNormal: SIMD3<Float>?
+    private var supportPlaneYWorld: Double?
     private var simOrbitPhase: Float = 0.35
     private var simViewStepIndex: Int = 0
 
@@ -198,6 +341,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
+        config.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
         }
@@ -221,7 +368,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         imuRecorder.start(hz: 100.0)
         isRunning = true
-        lastStatusMessage = "Live S1 scan active — move around object"
+        lastStatusMessage =
+            workflowStage == .scanAndSelect
+            ? "移动手机扫出表面线条，按住按钮涂抹目标物体"
+            : "精校当前物体 — 可补涂、尺子校准或完成保存"
     }
 
     public func stopSession() {
@@ -252,40 +402,271 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         syncGravityRecordToWriter()
     }
 
-    // MARK: - S1 Single-Object Scanning, Editing & Personal Asset Library
+    // MARK: - S1 Single-Object Closed-Loop Actions (Brush Paint, 2/3-Corner Mark, Refine & Complete)
 
-    public func resetActiveObject() {
+    public func clearCurrentSelection() {
+        meshManager.clearPaintSelection()
+        markedCornersWorld.removeAll()
         geometryEngine.resetActivePrimitive()
         autoCaptureSM.reset()
         activePrimitive = nil
+        activeShape = nil
+        selectedSeedWorldPos = nil
+        selectedSeedWorldNormal = nil
+        paintedSurfaceCount = 0
+        canUndoPaintStroke = false
         liveSampledWorldPoints.removeAll()
         latestROIPointsDouble.removeAll()
         convergenceBanner = nil
-        lastStatusMessage = "Object reset — aim ROI at new target"
+        lastStatusMessage =
+            scopingMode == .brush
+            ? "已清空选区 — 按住按钮涂抹门、鞋柜或圆柱表面"
+            : "已清空角点 — 对准物体边角点选"
+    }
+
+    /// Resets the current object scan completely and returns to Step 1 for the next object.
+    public func resetActiveObject() {
+        completedSnapshot = nil
+        workflowStage = .scanAndSelect
+        supportPlaneYWorld = nil
+        capturedCount = 0
+        isBrushPaintingActive = false
+        isBrushEraserMode = false
+        isRulerTapMode = false
+        is2DCutMode = false
+        is4DoFAlignMode = false
+        sideProfileCheckFace = nil
+        latestFlatnessResult = nil
+        clearRulerMeasurement()
+        clear2DCutLine()
+        clearCurrentSelection()
+        autoCapturePhase = .searching
+        autoCaptureProgress = 0
+        autoCaptureGuidance = "扫出表面后，按住「涂抹表面」选中整件物体"
+        lastStatusMessage = "已重置 — 准备扫描下一个物体"
         if isSimulatorDemoMode {
             simViewStepIndex = 0
             setupSimulatorDemoScene()
         }
     }
 
+    public func beginBrushStroke() {
+        guard !isBrushPaintingActive else { return }
+        if !isBrushEraserMode {
+            meshManager.beginNewPaintStroke()
+        }
+        isBrushPaintingActive = true
+        applyBrushSampleAtCurrentReticle()
+        let haptic = UIImpactFeedbackGenerator(style: .light)
+        haptic.impactOccurred()
+    }
+
+    public func endBrushStroke() {
+        guard isBrushPaintingActive else { return }
+        isBrushPaintingActive = false
+        canUndoPaintStroke = meshManager.canUndoPaintStroke
+        refitSelectedSurfaceFromLiveMesh()
+    }
+
+    public func undoLastBrushStroke() {
+        meshManager.undoLastPaintStroke()
+        paintedSurfaceCount = meshManager.paintedVoxelCount
+        canUndoPaintStroke = meshManager.canUndoPaintStroke
+        if paintedSurfaceCount == 0 {
+            activeShape = nil
+            activePrimitive = nil
+        } else {
+            refitSelectedSurfaceFromLiveMesh()
+        }
+        lastStatusMessage = "已撤销上一笔涂抹"
+    }
+
+    private func applyBrushSampleAtCurrentReticle() {
+        if isSimulatorDemoMode {
+            meshManager.paintAllDemoChunks()
+            paintedSurfaceCount = meshManager.paintedVoxelCount
+            canUndoPaintStroke = meshManager.canUndoPaintStroke
+            refitSelectedSurfaceFromLiveMesh(cameraOverride: SIMD3<Double>(0.55, 0.28, 0.15))
+            return
+        }
+        guard let ret = surfaceReticle else { return }
+        if selectedSeedWorldPos == nil {
+            selectedSeedWorldPos = ret.worldPosition
+            selectedSeedWorldNormal = ret.worldNormal
+        }
+        let added = meshManager.paintSurfaceAt(
+            worldPos: ret.worldPosition,
+            surfaceNormal: ret.worldNormal,
+            radiusMeters: targetScalePreset.brushRadiusMeters,
+            isErase: isBrushEraserMode,
+            respectSurfaceNormal: requestedShapeKind == .planar
+        )
+        paintedSurfaceCount = meshManager.paintedVoxelCount
+        canUndoPaintStroke = meshManager.canUndoPaintStroke
+        if added > 0 && frameCounter % 4 == 0 {
+            refitSelectedSurfaceFromLiveMesh()
+        }
+    }
+
+    /// Marks one corner point under the center reticle (2-point quick box or 3-point precision prism).
+    public func markCornerAtReticle() {
+        let maxCorners = (scopingMode == .precisionThreePoint) ? 3 : 2
+        if markedCornersWorld.count >= maxCorners {
+            markedCornersWorld.removeAll()
+        }
+
+        let pos: SIMD3<Float>
+        let normal: SIMD3<Float>
+        if isSimulatorDemoMode {
+            let demoCorners: [SIMD3<Float>] = [
+                SIMD3<Float>(-0.32, -0.40, -1.25),
+                SIMD3<Float>(0.32, 0.40, -1.25),
+                SIMD3<Float>(0.32, 0.40, -0.90),
+            ]
+            pos = demoCorners[min(markedCornersWorld.count, demoCorners.count - 1)]
+            normal = SIMD3<Float>(0, 0, 1)
+        } else if let ret = surfaceReticle {
+            pos = ret.worldPosition
+            normal = ret.worldNormal
+        } else {
+            lastStatusMessage = "请稍移动手机让黄色圆环贴上真实表面"
+            return
+        }
+
+        if markedCornersWorld.isEmpty {
+            selectedSeedWorldPos = pos
+            selectedSeedWorldNormal = normal
+        }
+        markedCornersWorld.append(pos)
+        let haptic = UIImpactFeedbackGenerator(style: .medium)
+        haptic.impactOccurred()
+
+        if markedCornersWorld.count >= maxCorners {
+            refitSelectedSurfaceFromLiveMesh()
+            lastStatusMessage = "已完成 \(maxCorners) 点框定 — 可进入下一步精校"
+        } else {
+            lastStatusMessage = "已定第 \(markedCornersWorld.count)/\(maxCorners) 点，继续对准下一角点"
+        }
+    }
+
+    public func proceedToRefineStep() {
+        refitSelectedSurfaceFromLiveMesh()
+        guard activeShape?.initialized == true else {
+            lastStatusMessage = "请先涂抹或框选出足够的目标表面"
+            return
+        }
+        isBrushPaintingActive = false
+        workflowStage = .refine
+        lastStatusMessage = "Step 2：确认形状、补拍缺失面或放尺子校准"
+    }
+
+    public func backToScanSelectStep() {
+        isRulerTapMode = false
+        is2DCutMode = false
+        is4DoFAlignMode = false
+        workflowStage = .scanAndSelect
+        lastStatusMessage = "返回 Step 1：可继续补涂或重选角点"
+    }
+
+    /// Finalizes the single object into an inspectable 3D digital twin preview card (Step 3 Closed Loop!).
+    public func completeCurrentObject() {
+        isBrushPaintingActive = false
+        isRulerTapMode = false
+        is2DCutMode = false
+        is4DoFAlignMode = false
+
+        if activeShape == nil || !(activeShape?.initialized ?? false) {
+            refitSelectedSurfaceFromLiveMesh()
+        }
+        guard let shape = activeShape, shape.initialized, let prim = activePrimitive else {
+            lastStatusMessage = "当前尚无已拟合的物体可完成"
+            return
+        }
+        _ = ensureBundleCommitted()
+        let centerF = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
+        let contours = meshManager.extractSelectedObjectPreviewContours(
+            corners: markedCornersWorld,
+            useBrushSelection: scopingMode == .brush,
+            centerWorld: centerF
+        )
+        completedSnapshot = CompletedObjectSnapshot(
+            shape: shape,
+            primitive: prim,
+            previewContourSegments: contours,
+            keyframeCount: capturedCount,
+            sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent
+        )
+        workflowStage = .completed
+        let haptic = UINotificationFeedbackGenerator()
+        haptic.notificationOccurred(.success)
+        lastStatusMessage = "单体建模已完成 — 可 3D 检视、保存入库或试放"
+    }
+
+    public func lockTargetAtReticle() {
+        if scopingMode == .brush {
+            beginBrushStroke()
+            endBrushStroke()
+        } else {
+            markCornerAtReticle()
+        }
+    }
+
+    /// Re-runs multi-shape fitting strictly on the user's brush-painted or corner-bounded real surface!
+    public func refitSelectedSurfaceFromLiveMesh(cameraOverride: SIMD3<Double>? = nil) {
+        let camPos = cameraOverride ?? currentCameraWorldPosition()
+        var points: [SIMD3<Double>] = []
+
+        if scopingMode == .brush {
+            points = meshManager.collectBrushPaintedPoints()
+        } else {
+            let needed = (scopingMode == .precisionThreePoint) ? 3 : 2
+            guard markedCornersWorld.count >= needed else { return }
+            let camF = SIMD3<Float>(Float(camPos.x), Float(camPos.y), Float(camPos.z))
+            points = meshManager.collectPointsInCorners(
+                corners: markedCornersWorld,
+                cameraWorldPos: camF,
+                requestedKind: requestedShapeKind
+            )
+        }
+
+        guard points.count >= 8 else {
+            if scopingMode == .brush && paintedSurfaceCount > 0 {
+                lastStatusMessage = "继续移动手机扫出更多表面并涂抹..."
+            }
+            return
+        }
+
+        let seedF = selectedSeedWorldPos ?? SIMD3<Float>(Float(points[0].x), Float(points[0].y), Float(points[0].z))
+        let normalF = selectedSeedWorldNormal ?? SIMD3<Float>(0, 0, 1)
+
+        latestROIPointsDouble = points
+        liveSampledWorldPoints = points.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
+
+        let fitted = geometryEngine.fitMultiShape(
+            worldPoints: points,
+            seedWorldPos: SIMD3<Double>(Double(seedF.x), Double(seedF.y), Double(seedF.z)),
+            seedNormalWorld: SIMD3<Double>(Double(normalF.x), Double(normalF.y), Double(normalF.z)),
+            requestedKind: requestedShapeKind,
+            cameraWorldPos: camPos,
+            depthNoiseMeters: 0.015
+        )
+        activeShape = fitted
+        activePrimitive = fitted.boxState
+        lastStatusMessage = "\(fitted.summaryReadoutMM) (\(points.count) pts)"
+    }
+
+    public func cycleHiddenLineMode() {
+        switch hiddenLineMode {
+        case .hidden: hiddenLineMode = .dashed
+        case .dashed: hiddenLineMode = .xray
+        case .xray: hiddenLineMode = .hidden
+        }
+        lastStatusMessage = "Lines: \(hiddenLineMode.displayName)"
+    }
+
     /// Places a starter primitive 1.2m directly ahead if no depth points have initialized one yet.
     public func placeTargetInFrontOfCamera() {
-        let camPos = SIMD3<Double>(
-            Double(latestCameraTransform.columns.3.x),
-            Double(latestCameraTransform.columns.3.y),
-            Double(latestCameraTransform.columns.3.z)
-        )
-        let camForward = -SIMD3<Double>(
-            Double(latestCameraTransform.columns.2.x),
-            Double(latestCameraTransform.columns.2.y),
-            Double(latestCameraTransform.columns.2.z)
-        )
-        let horizForward = simd_normalize(SIMD3<Double>(camForward.x, 0, camForward.z))
-        let pos = camPos + simd_normalize(camForward) * 1.15
-        let yaw = atan2(-horizForward.x, -horizForward.z)
-        geometryEngine.initializeActivePrimitive(centerWorld: pos, yawRadians: yaw, extentsMeters: SIMD3<Double>(0.50, 0.65, 0.38))
-        activePrimitive = geometryEngine.activePrimitiveState()
-        lastStatusMessage = "Initialized starter wireframe 1.15m ahead"
+        lockTargetAtReticle()
     }
 
     public func setFaceHypothesis(_ face: PrimitiveFace, hypothesis: FaceHypothesisKind, offsetMM: Double = 0) {
@@ -741,37 +1122,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 return
             }
 
-            // Fuse depth points into C++20 fast-loop primitive immediately for <1s visual convergence.
-            let prev = self.activePrimitive
-            let depthPoints = Self.extractROWorldPoints(from: chosenFrame) ?? fallbackROI
-            if !depthPoints.isEmpty {
-                let fCam = SIMD3<Double>(
-                    Double(chosenFrame.camera.transform.columns.3.x),
-                    Double(chosenFrame.camera.transform.columns.3.y),
-                    Double(chosenFrame.camera.transform.columns.3.z)
-                )
-                let updated = self.geometryEngine.ingestDepthPoints(depthPoints, cameraWorldPos: fCam, depthNoiseMeters: 0.015)
-                self.activePrimitive = updated
-                self.liveSampledWorldPoints = depthPoints.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
-                if let prev, prev.initialized {
-                    self.convergenceBanner = String(
-                        format: "%@KF #%d · W %.0fmm (±%.1f → ±%.1fmm)",
-                        isAuto ? "Auto " : "",
-                        self.capturedCount + 1,
-                        updated.widthMeters * 1000.0,
-                        prev.widthStdMeters * 1000.0,
-                        updated.widthStdMeters * 1000.0
-                    )
-                } else {
-                    self.convergenceBanner = String(
-                        format: "Locked object %.0f×%.0f×%.0fmm (±%.1fmm)",
-                        updated.widthMeters * 1000.0,
-                        updated.heightMeters * 1000.0,
-                        updated.depthMeters * 1000.0,
-                        updated.widthStdMeters * 1000.0
-                    )
-                }
+            // Refresh the multi-shape fit from the latest live growing LiDAR surface mesh (Plane / Cylinder / Box / Freeform).
+            let fCam = SIMD3<Double>(
+                Double(chosenFrame.camera.transform.columns.3.x),
+                Double(chosenFrame.camera.transform.columns.3.y),
+                Double(chosenFrame.camera.transform.columns.3.z)
+            )
+            self.refitSelectedSurfaceFromLiveMesh(cameraOverride: fCam)
+            if let shape = self.activeShape, shape.initialized {
+                self.convergenceBanner = "\(isAuto ? "Auto " : "")KF #\(self.capturedCount + 1) · \(shape.summaryReadoutMM)"
             }
+            _ = fallbackROI
 
             let targetCenter = self.activePrimitive?.centerWorld ?? SIMD3<Double>(0, 0, -1.2)
             self.autoCaptureSM.markCaptureFinished(
@@ -885,9 +1246,23 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                     SIMD3<Float>(Float($0.1.x), Float($0.1.y), Float($0.1.z))
                 )
             }
+            let batch = meshManager.buildRenderBatch(
+                cameraWorldPos: camPos,
+                selectedCorners: markedCornersWorld,
+                useBrushSelection: scopingMode == .brush,
+                showSurfaceContours: showSurfaceContours
+            )
             let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-                primitive: activePrimitive,
+                primitive: hasValidSelection ? activePrimitive : nil,
+                fittedShape: hasValidSelection ? activeShape : nil,
+                cameraWorldPosition: camPos,
+                hiddenLineMode: hiddenLineMode,
+                surfaceReticle: workflowStage == .scanAndSelect ? surfaceReticle : nil,
+                liveSurfaceEdgeVertices: batch.surfaceEdgeLines,
+                occluderTriangleVertices: hiddenLineMode == .xray ? [] : batch.occluderTriangles,
                 sampledWorldPoints: liveSampledWorldPoints,
+                showSampledPoints: showLiDARDebugPoints,
+                showUncertaintyShell: showUncertaintyShell,
                 virtualSlotWidthMeters: showVirtualSlotOverlay ? (slotWidthMM / 1000.0) : nil,
                 virtualSlotDecision: fitEval?.result.decision,
                 gravityLevelRotation: levelRot,
@@ -915,6 +1290,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         // Use ARKit's portrait-oriented viewMatrix so live 3D geometry lines stay strictly registered with the portrait feed!
         let vp = latestProjectionMatrix * latestPortraitViewMatrix
+        let camPosF = SIMD3<Float>(
+            latestCameraTransform.columns.3.x,
+            latestCameraTransform.columns.3.y,
+            latestCameraTransform.columns.3.z
+        )
         let fitEval = showVirtualSlotOverlay ? currentFitEvaluation() : nil
         let levelRot = currentManualGravityRotation()
         let rulerPair = rulerEndpointsWorld.map {
@@ -923,9 +1303,23 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 SIMD3<Float>(Float($0.1.x), Float($0.1.y), Float($0.1.z))
             )
         }
+        let batch = meshManager.buildRenderBatch(
+            cameraWorldPos: camPosF,
+            selectedCorners: markedCornersWorld,
+            useBrushSelection: scopingMode == .brush,
+            showSurfaceContours: showSurfaceContours
+        )
         let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-            primitive: activePrimitive,
+            primitive: hasValidSelection ? activePrimitive : nil,
+            fittedShape: hasValidSelection ? activeShape : nil,
+            cameraWorldPosition: camPosF,
+            hiddenLineMode: hiddenLineMode,
+            surfaceReticle: (workflowStage == .scanAndSelect || isBrushPaintingActive) ? surfaceReticle : nil,
+            liveSurfaceEdgeVertices: batch.surfaceEdgeLines,
+            occluderTriangleVertices: hiddenLineMode == .xray ? [] : batch.occluderTriangles,
             sampledWorldPoints: liveSampledWorldPoints,
+            showSampledPoints: showLiDARDebugPoints,
+            showUncertaintyShell: showUncertaintyShell,
             virtualSlotWidthMeters: showVirtualSlotOverlay ? (slotWidthMM / 1000.0) : nil,
             virtualSlotDecision: fitEval?.result.decision,
             gravityLevelRotation: levelRot,
@@ -947,6 +1341,44 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     // MARK: - ARSessionDelegate
+
+    public nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshAnchors.isEmpty else { return }
+        let box = UncheckedMeshAnchorsBox(anchors: meshAnchors)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.meshManager.upsert(meshAnchors: box.anchors)
+            self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
+            if self.hasValidSelection {
+                self.refitSelectedSurfaceFromLiveMesh()
+            }
+        }
+    }
+
+    public nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshAnchors.isEmpty else { return }
+        let box = UncheckedMeshAnchorsBox(anchors: meshAnchors)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.meshManager.upsert(meshAnchors: box.anchors)
+            self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
+            if self.hasValidSelection {
+                self.refitSelectedSurfaceFromLiveMesh()
+            }
+        }
+    }
+
+    public nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        let ids = anchors.compactMap { ($0 as? ARMeshAnchor)?.identifier }
+        guard !ids.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.meshManager.remove(anchorIDs: ids)
+            self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
+        }
+    }
 
     public nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let frameTs = frame.timestamp
@@ -982,8 +1414,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             Float(max(0.0, min(1.0, roiCorners.map(\.y).max() ?? 0.8)))
         )
 
-        // Extract sparse Focus-ROI 3D world points from LiDAR depth on background thread (cheap ~200 pts).
-        let extractedPoints: [SIMD3<Double>]? = (Int(frameTs * 60.0) % 6 == 0) ? Self.extractROWorldPoints(from: frame) : nil
+        // Compute Apple Measure-style center raycast reticle on ARKit planes / LiDAR depth.
+        let centerRaycastHit: (pos: SIMD3<Float>, normal: SIMD3<Float>, isPlane: Bool, label: String, dist: Double)?
+        if Int(frameTs * 60.0) % 2 == 0 {
+            centerRaycastHit = Self.computeCenterReticleHit(session: session, frame: frame)
+        } else {
+            centerRaycastHit = nil
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1008,39 +1445,55 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 }
             }
 
-            if let pts = extractedPoints, !pts.isEmpty {
-                self.latestROIPointsDouble = pts
-                self.liveSampledWorldPoints = pts.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
-
-                // Initialize live geometric wireframe overlay as soon as LiDAR sees an object in Focus-ROI!
-                if self.activePrimitive == nil || !(self.activePrimitive?.initialized ?? false) {
-                    let camPos = SIMD3<Double>(
-                        Double(camTransform.columns.3.x), Double(camTransform.columns.3.y), Double(camTransform.columns.3.z))
-                    self.activePrimitive = self.geometryEngine.ingestDepthPoints(pts, cameraWorldPos: camPos, depthNoiseMeters: 0.025)
-                }
+            if let hit = centerRaycastHit {
+                self.surfaceReticle = SurfaceReticleState(
+                    worldPosition: hit.pos,
+                    worldNormal: hit.normal,
+                    isSnappedToPlane: hit.isPlane,
+                    radiusMeters: self.targetScalePreset.reticleRadiusMeters
+                )
+                self.reticleDistanceMeters = hit.dist
+                self.reticleSurfaceLabel = hit.label
             }
 
-            // Evaluate Auto-Capture state machine every 3rd frame (~20 Hz)
-            if self.frameCounter % 3 == 0 {
-                let (_, _, gyroMag) = self.imuRecorder.snapshot()
-                let camPos = SIMD3<Double>(
-                    Double(camTransform.columns.3.x), Double(camTransform.columns.3.y), Double(camTransform.columns.3.z))
-                let targetCenter = self.activePrimitive?.centerWorld ?? (camPos + SIMD3<Double>(0, 0, -1.2))
-                let eval = self.autoCaptureSM.evaluate(
-                    enabled: self.autoCaptureEnabled,
-                    timestamp: frameTs,
-                    sharpnessScore: self.roiSharpness,
-                    gyroMagnitudeRadPerSec: gyroMag,
-                    cameraPos: camPos,
-                    targetCenter: targetCenter,
-                    hasValidDepthInROI: !self.latestROIPointsDouble.isEmpty
-                )
-                self.autoCapturePhase = eval.phase
-                self.autoCaptureProgress = eval.stabilityProgress
-                self.autoCaptureGuidance = eval.guidanceText
+            // Continuous spray-painting at ~30 Hz while holding the Brush Paint button!
+            if self.isBrushPaintingActive && self.frameCounter % 2 == 0 {
+                self.applyBrushSampleAtCurrentReticle()
+            }
 
-                if eval.shouldTriggerCapture {
-                    self.captureKeyframe(isAuto: true)
+            // Auto-capture keyframes during Step 2 (Refine) once object is scoped.
+            if self.workflowStage == .refine, let prim = self.activePrimitive, prim.initialized {
+                if self.frameCounter % 3 == 0 {
+                    let (_, _, gyroMag) = self.imuRecorder.snapshot()
+                    let camPos = SIMD3<Double>(
+                        Double(camTransform.columns.3.x), Double(camTransform.columns.3.y), Double(camTransform.columns.3.z))
+                    let eval = self.autoCaptureSM.evaluate(
+                        enabled: self.autoCaptureEnabled,
+                        timestamp: frameTs,
+                        sharpnessScore: self.roiSharpness,
+                        gyroMagnitudeRadPerSec: gyroMag,
+                        cameraPos: camPos,
+                        targetCenter: prim.centerWorld,
+                        hasValidDepthInROI: !self.latestROIPointsDouble.isEmpty
+                    )
+                    self.autoCapturePhase = eval.phase
+                    self.autoCaptureProgress = eval.stabilityProgress
+                    self.autoCaptureGuidance = eval.guidanceText
+
+                    if eval.shouldTriggerCapture {
+                        self.captureKeyframe(isAuto: true)
+                    }
+                }
+            } else {
+                self.autoCapturePhase = .searching
+                self.autoCaptureProgress = 0
+                if self.isBrushPaintingActive {
+                    self.autoCaptureGuidance =
+                        self.isBrushEraserMode ? "正在擦除选区..." : "正在涂抹目标表面（已选 \(self.paintedSurfaceCount) 块）..."
+                } else if let dist = self.reticleDistanceMeters {
+                    self.autoCaptureGuidance = String(format: "准星 %.2fm (%@)", dist, self.reticleSurfaceLabel)
+                } else {
+                    self.autoCaptureGuidance = "缓慢移动手机扫出真实表面线条"
                 }
             }
         }
@@ -1055,16 +1508,94 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     private func setupSimulatorDemoScene() {
-        let pts = Self.makeSyntheticCabinetPoints(center: SIMD3<Double>(0, 0, -1.2), size: SIMD3<Double>(0.60, 0.78, 0.42), noiseSeed: 0)
-        liveSampledWorldPoints = pts.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
-        latestROIPointsDouble = pts
-        let initialCam = SIMD3<Double>(0.65, 0.25, 0.0)
-        activePrimitive = geometryEngine.ingestDepthPoints(pts, cameraWorldPos: initialCam, depthNoiseMeters: 0.018)
+        let demoKind: FittedShapeKind = (requestedShapeKind == .auto) ? .cylinder : requestedShapeKind
+        meshManager.loadSimulatorDemoMesh(kind: demoKind)
+        meshManager.paintAllDemoChunks()
+        paintedSurfaceCount = meshManager.paintedVoxelCount
+        canUndoPaintStroke = meshManager.canUndoPaintStroke
+        scannedMeshTriangles = meshManager.scannedTriangleCount
+
+        let seedPos: SIMD3<Float>
+        let seedN: SIMD3<Float>
+        switch demoKind {
+        case .planar:
+            seedPos = SIMD3<Float>(0, 0.05, -1.35)
+            seedN = SIMD3<Float>(0, 0, 1)
+            reticleSurfaceLabel = "门板 / 竖直平面"
+        case .cylinder:
+            seedPos = SIMD3<Float>(0, -0.05, -1.25)
+            seedN = SIMD3<Float>(0, 0, 1)
+            reticleSurfaceLabel = "圆柱 / 圆凳"
+        case .box, .freeform, .auto:
+            seedPos = SIMD3<Float>(0, 0, -1.25)
+            seedN = SIMD3<Float>(0, 0, 1)
+            reticleSurfaceLabel = "鞋柜 / 盒体"
+        }
+
+        selectedSeedWorldPos = seedPos
+        selectedSeedWorldNormal = seedN
+        surfaceReticle = SurfaceReticleState(
+            worldPosition: seedPos,
+            worldNormal: seedN,
+            isSnappedToPlane: true,
+            radiusMeters: 0.045
+        )
+        reticleDistanceMeters = 1.25
+        workflowStage = .scanAndSelect
+        refitSelectedSurfaceFromLiveMesh(cameraOverride: SIMD3<Double>(0.55, 0.28, 0.15))
         fps = 60.0
         roiSharpness = 34.0
         autoCapturePhase = .stabilising
         autoCaptureProgress = 0.65
-        autoCaptureGuidance = "Simulator demo — tap 'Sim Angle' to watch σ shrink"
+        autoCaptureGuidance = "模拟器演示：可直接点「下一步」或「完成」体验闭环"
+    }
+
+    private nonisolated static func computeCenterReticleHit(
+        session: ARSession,
+        frame: ARFrame
+    ) -> (pos: SIMD3<Float>, normal: SIMD3<Float>, isPlane: Bool, label: String, dist: Double)? {
+        let camT = frame.camera.transform
+        let camOrigin = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+        let camForward = simd_normalize(-SIMD3<Float>(camT.columns.2.x, camT.columns.2.y, camT.columns.2.z))
+
+        // 1. Prefer ARKit detected plane geometry (Apple Measure style snap)
+        let planeQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .existingPlaneGeometry, alignment: .any)
+        if let hit = session.raycast(planeQuery).first {
+            let t = hit.worldTransform
+            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
+            let dist = Double(simd_distance(camOrigin, pos))
+            let label = abs(normal.y) > 0.75 ? "Horizontal Plane" : "Vertical Plane"
+            return (pos, normal, true, label, dist)
+        }
+
+        // 2. Fallback to ARKit estimated plane
+        let estQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .estimatedPlane, alignment: .any)
+        if let hit = session.raycast(estQuery).first {
+            let t = hit.worldTransform
+            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
+            let dist = Double(simd_distance(camOrigin, pos))
+            let label = abs(normal.y) > 0.75 ? "Estimated Horizontal" : "Estimated Surface"
+            return (pos, normal, false, label, dist)
+        }
+
+        // 3. Fallback to center LiDAR depth pixel
+        if let depthMap = frame.sceneDepth?.depthMap {
+            CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+            let dW = CVPixelBufferGetWidth(depthMap)
+            let dH = CVPixelBufferGetHeight(depthMap)
+            let dRow = CVPixelBufferGetBytesPerRow(depthMap)
+            if let base = CVPixelBufferGetBaseAddress(depthMap) {
+                let z = base.advanced(by: (dH / 2) * dRow).assumingMemoryBound(to: Float.self)[dW / 2]
+                if z.isFinite && z >= 0.18 && z <= 4.0 {
+                    let pos = camOrigin + camForward * z
+                    return (pos, -camForward, false, "LiDAR Surface", Double(z))
+                }
+            }
+        }
+        return nil
     }
 
     private static func makeSyntheticCabinetPoints(center: SIMD3<Double>, size: SIMD3<Double>, noiseSeed: Int) -> [SIMD3<Double>] {
@@ -1086,9 +1617,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return pts
     }
 
-    /// Unprojects valid LiDAR depth pixels inside the central Focus-ROI [0.22..0.78] to world space,
-    /// filtering around the foreground median depth to separate the target object from distant walls.
-    private nonisolated static func extractROWorldPoints(from frame: ARFrame) -> [SIMD3<Double>]? {
+    /// Unprojects high/medium-confidence LiDAR depth pixels strictly within `radiusMeters` of `anchorWorld`
+    /// (and optionally above a supporting tabletop/floor `minYWorld`) so adjacent desks/walls never bleed in.
+    private nonisolated static func extractWorldPointsNearAnchor(
+        from frame: ARFrame,
+        anchorWorld: SIMD3<Double>,
+        radiusMeters: Double,
+        minYWorld: Double? = nil
+    ) -> [SIMD3<Double>]? {
         guard let depthMap = frame.sceneDepth?.depthMap else { return nil }
         let confMap = frame.sceneDepth?.confidenceMap
 
@@ -1115,47 +1651,34 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let cy = intrinsicsMat.columns.2.y
         guard fx > 1, fy > 1 else { return nil }
 
-        // Sample a grid inside the central Focus-ROI.
-        let xStart = Int(Float(dW) * 0.22), xEnd = Int(Float(dW) * 0.78)
-        let yStart = Int(Float(dH) * 0.22), yEnd = Int(Float(dH) * 0.78)
-        let stepX = max(1, (xEnd - xStart) / 18)
-        let stepY = max(1, (yEnd - yStart) / 14)
+        let xStart = Int(Float(dW) * 0.14), xEnd = Int(Float(dW) * 0.86)
+        let yStart = Int(Float(dH) * 0.14), yEnd = Int(Float(dH) * 0.86)
+        let stepX = max(1, (xEnd - xStart) / 28)
+        let stepY = max(1, (yEnd - yStart) / 22)
 
-        var rawSamples: [(u: Float, v: Float, z: Float)] = []
-        rawSamples.reserveCapacity(260)
-        var depths: [Float] = []
-        depths.reserveCapacity(260)
+        let camToWorld = frame.camera.transform
+        let rSq = radiusMeters * radiusMeters
+        var worldPoints: [SIMD3<Double>] = []
+        worldPoints.reserveCapacity(320)
 
         for y in stride(from: yStart, to: yEnd, by: stepY) {
             let dPtr = dBase.advanced(by: y * dRow).assumingMemoryBound(to: Float.self)
             let cPtr = cBase?.advanced(by: y * cRow).assumingMemoryBound(to: UInt8.self)
             for x in stride(from: xStart, to: xEnd, by: stepX) {
                 let z = dPtr[x]
-                guard z.isFinite, z >= 0.20, z <= 4.0 else { continue }
-                if let cPtr, cPtr[x] < 1 { continue }  // Skip low-confidence LiDAR pixels
-                rawSamples.append((Float(x) * sx, Float(y) * sy, z))
-                depths.append(z)
+                guard z.isFinite, z >= 0.18, z <= 4.0 else { continue }
+                if let cPtr, cPtr[x] < 1 { continue }
+                let u = Float(x) * sx
+                let v = Float(y) * sy
+                let xCam = (u - cx) * z / fx
+                let yCam = -(v - cy) * z / fy
+                let pW4 = camToWorld * SIMD4<Float>(xCam, yCam, -z, 1.0)
+                let pW = SIMD3<Double>(Double(pW4.x), Double(pW4.y), Double(pW4.z))
+                if let minY = minYWorld, pW.y < minY { continue }
+                if simd_distance_squared(pW, anchorWorld) <= rSq {
+                    worldPoints.append(pW)
+                }
             }
-        }
-        guard depths.count >= 16 else { return nil }
-
-        depths.sort()
-        // Focus on the foreground object cluster (around 35th percentile depth, +/- 0.45m)
-        let focusDepth = depths[Int(Double(depths.count - 1) * 0.35)]
-        let minZ = max(0.18, focusDepth - 0.35)
-        let maxZ = focusDepth + 0.45
-
-        let camToWorld = frame.camera.transform
-        var worldPoints: [SIMD3<Double>] = []
-        worldPoints.reserveCapacity(rawSamples.count)
-
-        for s in rawSamples where s.z >= minZ && s.z <= maxZ {
-            // ARKit camera coordinates: +X right (landscape-right sensor), +Y up, -Z forward.
-            let xCam = (s.u - cx) * s.z / fx
-            let yCam = -(s.v - cy) * s.z / fy
-            let zCam = -s.z
-            let pW = camToWorld * SIMD4<Float>(xCam, yCam, zCam, 1.0)
-            worldPoints.append(SIMD3<Double>(Double(pW.x), Double(pW.y), Double(pW.z)))
         }
         return worldPoints.count >= 16 ? worldPoints : nil
     }

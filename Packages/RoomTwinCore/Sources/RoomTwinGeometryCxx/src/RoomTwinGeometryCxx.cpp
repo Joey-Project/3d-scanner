@@ -115,6 +115,7 @@ struct RoomTwinEngineFacade::Impl {
     double appliedScaleFactor = 1.0;
     int32_t scaleProvenanceHash = 0;
     std::set<int32_t> appliedScaleProvenances{};
+    FittedShapeSnapshot activeShape{};
 
     Impl() {
         resetPrimitive();
@@ -129,6 +130,7 @@ struct RoomTwinEngineFacade::Impl {
         appliedScaleFactor = 1.0;
         scaleProvenanceHash = 0;
         appliedScaleProvenances.clear();
+        activeShape = FittedShapeSnapshot{};
         for (int i = 0; i < 6; ++i) {
             faces[i] = FaceAccumulator{};
             faces[i].index = static_cast<FaceIndex>(i);
@@ -712,6 +714,421 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
     out.rmsMeters = (count > 0) ? std::sqrt(sumSq / static_cast<double>(count)) : 0.0;
     out.hasSignificantBump = (count >= 8) && (out.maxProtrusionMeters >= 0.008 || out.maxRecessMeters >= 0.008);
     return out;
+}
+
+namespace {
+
+Vec3d crossVec(Vec3d a, Vec3d b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+double dotVec(Vec3d a, Vec3d b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+// Algebraic Kasa circle fit in 2D (x, z) via closed-form 3x3 normal equations.
+// Returns false if points are collinear or degenerate.
+bool fitCircle2DKasa(const std::vector<double>& xs, const std::vector<double>& zs, double& outCx, double& outCz,
+                     double& outRadius, double& outRms) {
+    const size_t n = xs.size();
+    if (n < 6) {
+        return false;
+    }
+    double mx = 0.0, mz = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        mx += xs[i];
+        mz += zs[i];
+    }
+    mx /= static_cast<double>(n);
+    mz /= static_cast<double>(n);
+
+    // Centered coordinates (u, v) for numerical conditioning:
+    // u^2 + v^2 = 2*uc*u + 2*vc*v + c0
+    double suu = 0.0, suv = 0.0, svv = 0.0, suuu = 0.0, svvv = 0.0, suvv = 0.0, svuu = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double u = xs[i] - mx;
+        const double v = zs[i] - mz;
+        const double uu = u * u;
+        const double vv = v * v;
+        suu += uu;
+        suv += u * v;
+        svv += vv;
+        suuu += uu * u;
+        svvv += vv * v;
+        suvv += u * vv;
+        svuu += v * uu;
+    }
+    const double det = suu * svv - suv * suv;
+    if (std::abs(det) < 1e-10) {
+        return false;
+    }
+    const double rhs1 = 0.5 * (suuu + suvv);
+    const double rhs2 = 0.5 * (svvv + svuu);
+    const double uc = (rhs1 * svv - rhs2 * suv) / det;
+    const double vc = (suu * rhs2 - suv * rhs1) / det;
+
+    double sumR = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double u = xs[i] - mx;
+        const double v = zs[i] - mz;
+        sumR += std::hypot(u - uc, v - vc);
+    }
+    const double radius = sumR / static_cast<double>(n);
+    if (!std::isfinite(radius) || radius < 0.015 || radius > 3.5) {
+        return false;
+    }
+
+    double sumSqErr = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double u = xs[i] - mx;
+        const double v = zs[i] - mz;
+        const double e = std::hypot(u - uc, v - vc) - radius;
+        sumSqErr += e * e;
+    }
+
+    outCx = mx + uc;
+    outCz = mz + vc;
+    outRadius = radius;
+    outRms = std::sqrt(sumSqErr / static_cast<double>(n));
+    return true;
+}
+
+} // namespace
+
+FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints, int32_t pointCount,
+                                                        Vec3d seedWorldPos, Vec3d seedNormalWorld,
+                                                        ShapeKind requestedKind, Vec3d cameraWorldPos,
+                                                        double depthNoiseMeters) {
+    if (!worldPoints || pointCount < 8) {
+        return impl_->activeShape;
+    }
+
+    const double noise = std::clamp(depthNoiseMeters, 0.003, 0.06);
+    const double invN = 1.0 / static_cast<double>(pointCount);
+
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    for (int32_t i = 0; i < pointCount; ++i) {
+        sx += worldPoints[i].x;
+        sy += worldPoints[i].y;
+        sz += worldPoints[i].z;
+    }
+    const Vec3d centroid{sx * invN, sy * invN, sz * invN};
+
+    // --- 1. Planar Fit (using gravity-friendly basis on seed/dominant normal) ---
+    Vec3d planeN = normalizeVec(seedNormalWorld);
+    // Orient plane normal toward the camera.
+    const Vec3d toCam =
+        normalizeVec({cameraWorldPos.x - centroid.x, cameraWorldPos.y - centroid.y, cameraWorldPos.z - centroid.z});
+    if (dotVec(planeN, toCam) < 0.0) {
+        planeN = {-planeN.x, -planeN.y, -planeN.z};
+    }
+
+    Vec3d planeU{}, planeV{};
+    if (std::abs(planeN.y) < 0.70) {
+        // Vertical / tilted surface (e.g. door, wall): lock V to world up so width/height match real door W x H!
+        planeN = normalizeVec({planeN.x, planeN.y, planeN.z});
+        planeU = normalizeVec(crossVec({0.0, 1.0, 0.0}, planeN));
+        planeV = normalizeVec(crossVec(planeN, planeU));
+    } else {
+        // Horizontal surface (e.g. tabletop, floor): align U with principal XZ direction via 2D PCA.
+        double cxx = 0.0, czz = 0.0, cxz = 0.0;
+        for (int32_t i = 0; i < pointCount; ++i) {
+            const double dx = worldPoints[i].x - centroid.x;
+            const double dz = worldPoints[i].z - centroid.z;
+            cxx += dx * dx;
+            czz += dz * dz;
+            cxz += dx * dz;
+        }
+        const double majorAng = 0.5 * std::atan2(2.0 * cxz, cxx - czz);
+        planeU = normalizeVec({std::cos(majorAng), 0.0, std::sin(majorAng)});
+        planeV = normalizeVec(crossVec(planeN, planeU));
+        planeU = normalizeVec(crossVec(planeV, planeN));
+    }
+
+    std::vector<double> us, vs, ns;
+    us.reserve(static_cast<size_t>(pointCount));
+    vs.reserve(static_cast<size_t>(pointCount));
+    ns.reserve(static_cast<size_t>(pointCount));
+    double planeErrSq = 0.0;
+    for (int32_t i = 0; i < pointCount; ++i) {
+        const Vec3d d{worldPoints[i].x - centroid.x, worldPoints[i].y - centroid.y, worldPoints[i].z - centroid.z};
+        const double u = dotVec(d, planeU);
+        const double v = dotVec(d, planeV);
+        const double nn = dotVec(d, planeN);
+        us.push_back(u);
+        vs.push_back(v);
+        ns.push_back(nn);
+        planeErrSq += nn * nn;
+    }
+    std::sort(us.begin(), us.end());
+    std::sort(vs.begin(), vs.end());
+    std::sort(ns.begin(), ns.end());
+
+    const double uMin = quantileSorted(us, 0.02);
+    const double uMax = quantileSorted(us, 0.98);
+    const double vMin = quantileSorted(vs, 0.02);
+    const double vMax = quantileSorted(vs, 0.98);
+    const double nMin = quantileSorted(ns, 0.05);
+    const double nMax = quantileSorted(ns, 0.95);
+    const double planeW = std::max(0.03, uMax - uMin);
+    const double planeH = std::max(0.03, vMax - vMin);
+    const double planeThick = std::max(0.005, nMax - nMin);
+    const double planeRms = std::sqrt(planeErrSq * invN);
+    const double uMid = 0.5 * (uMin + uMax);
+    const double vMid = 0.5 * (vMin + vMax);
+    const double nMid = 0.5 * (nMin + nMax);
+    const Vec3d planeCenterWorld{
+        centroid.x + planeU.x * uMid + planeV.x * vMid + planeN.x * nMid,
+        centroid.y + planeU.y * uMid + planeV.y * vMid + planeN.y * nMid,
+        centroid.z + planeU.z * uMid + planeV.z * vMid + planeN.z * nMid,
+    };
+
+    // --- 2. Oriented 4-DoF Box Fit (XZ PCA) ---
+    double cxx = 0.0, czz = 0.0, cxz = 0.0;
+    std::vector<double> wx, wy, wz;
+    wx.reserve(static_cast<size_t>(pointCount));
+    wy.reserve(static_cast<size_t>(pointCount));
+    wz.reserve(static_cast<size_t>(pointCount));
+    for (int32_t i = 0; i < pointCount; ++i) {
+        wx.push_back(worldPoints[i].x);
+        wy.push_back(worldPoints[i].y);
+        wz.push_back(worldPoints[i].z);
+        const double dx = worldPoints[i].x - centroid.x;
+        const double dz = worldPoints[i].z - centroid.z;
+        cxx += dx * dx;
+        czz += dz * dz;
+        cxz += dx * dz;
+    }
+    const double camDx = cameraWorldPos.x - centroid.x;
+    const double camDz = cameraWorldPos.z - centroid.z;
+    double boxYaw = std::atan2(camDx, camDz);
+    const double aniso = std::hypot(cxx - czz, 2.0 * cxz);
+    if (aniso > 1e-4 * (cxx + czz + 1e-9)) {
+        const double baseYaw = -0.5 * std::atan2(2.0 * cxz, cxx - czz);
+        double bestDot = -2.0;
+        for (int k = 0; k < 4; ++k) {
+            const double cand = baseYaw + k * (0.5 * M_PI);
+            const double d = std::sin(cand) * camDx + std::cos(cand) * camDz;
+            if (d > bestDot) {
+                bestDot = d;
+                boxYaw = cand;
+            }
+        }
+    }
+
+    const double cy = std::cos(-boxYaw);
+    const double syaw = std::sin(-boxYaw);
+    std::vector<double> lxs, lys, lzs;
+    lxs.reserve(static_cast<size_t>(pointCount));
+    lys.reserve(static_cast<size_t>(pointCount));
+    lzs.reserve(static_cast<size_t>(pointCount));
+    for (int32_t i = 0; i < pointCount; ++i) {
+        const double dx = worldPoints[i].x - centroid.x;
+        const double dy = worldPoints[i].y - centroid.y;
+        const double dz = worldPoints[i].z - centroid.z;
+        lxs.push_back(cy * dx + syaw * dz);
+        lys.push_back(dy);
+        lzs.push_back(-syaw * dx + cy * dz);
+    }
+    std::vector<double> sLx = lxs, sLy = lys, sLz = lzs;
+    std::sort(sLx.begin(), sLx.end());
+    std::sort(sLy.begin(), sLy.end());
+    std::sort(sLz.begin(), sLz.end());
+
+    const double lxMin = quantileSorted(sLx, 0.03);
+    const double lxMax = quantileSorted(sLx, 0.97);
+    const double lyMin = quantileSorted(sLy, 0.03);
+    const double lyMax = quantileSorted(sLy, 0.97);
+    const double lzMin = quantileSorted(sLz, 0.03);
+    const double lzMax = quantileSorted(sLz, 0.97);
+    const double boxW = std::max(0.02, lxMax - lxMin);
+    const double boxH = std::max(0.02, lyMax - lyMin);
+    const double boxD = std::max(0.02, lzMax - lzMin);
+
+    // Measure rectangular perimeter RMS in XZ (for side-wall points) to compare Box vs Cylinder objectively.
+    double boxPerimSq = 0.0;
+    int32_t sideCount = 0;
+    for (size_t i = 0; i < lxs.size(); ++i) {
+        // Skip top/bottom cap interior points so caps don't bias side-wall perimeter RMS.
+        if (lys[i] > lyMax - 0.02 || lys[i] < lyMin + 0.02) {
+            continue;
+        }
+        const double distX = std::min(std::abs(lxs[i] - lxMin), std::abs(lxs[i] - lxMax));
+        const double distZ = std::min(std::abs(lzs[i] - lzMin), std::abs(lzs[i] - lzMax));
+        const double dEdge = std::min(distX, distZ);
+        boxPerimSq += dEdge * dEdge;
+        sideCount += 1;
+    }
+    const double boxPerimRms = (sideCount >= 8) ? std::sqrt(boxPerimSq / static_cast<double>(sideCount)) : 0.03;
+
+    const double lcx = 0.5 * (lxMin + lxMax);
+    const double lcy = 0.5 * (lyMin + lyMax);
+    const double lcz = 0.5 * (lzMin + lzMax);
+    const double cPos = std::cos(boxYaw);
+    const double sPos = std::sin(boxYaw);
+    const Vec3d boxCenterWorld{
+        centroid.x + cPos * lcx + sPos * lcz,
+        centroid.y + lcy,
+        centroid.z - sPos * lcx + cPos * lcz,
+    };
+
+    // --- 3. Vertical Cylinder / Round-Edge Fit (Algebraic Circle in XZ on side wall points) ---
+    std::vector<double> cylXs, cylZs;
+    cylXs.reserve(static_cast<size_t>(pointCount));
+    cylZs.reserve(static_cast<size_t>(pointCount));
+    for (int32_t i = 0; i < pointCount; ++i) {
+        if (lys[i] <= lyMax - 0.015 && lys[i] >= lyMin + 0.015) {
+            cylXs.push_back(wx[i]);
+            cylZs.push_back(wz[i]);
+        }
+    }
+    if (cylXs.size() < 8) {
+        cylXs = wx;
+        cylZs = wz;
+    }
+    double cylCx = boxCenterWorld.x;
+    double cylCz = boxCenterWorld.z;
+    double cylRadius = 0.25 * (boxW + boxD);
+    double cylRms = 0.05;
+    const bool cylFitOk = fitCircle2DKasa(cylXs, cylZs, cylCx, cylCz, cylRadius, cylRms);
+
+    // Check angular coverage around the fitted circle so a flat wall arc isn't misclassified as a giant cylinder.
+    double angularSpanRad = 0.0;
+    if (cylFitOk && cylXs.size() >= 8) {
+        std::vector<double> angs;
+        angs.reserve(cylXs.size());
+        for (size_t i = 0; i < cylXs.size(); ++i) {
+            angs.push_back(std::atan2(cylZs[i] - cylCz, cylXs[i] - cylCx));
+        }
+        std::sort(angs.begin(), angs.end());
+        double maxGap = (angs.front() + 2.0 * M_PI) - angs.back();
+        for (size_t i = 1; i < angs.size(); ++i) {
+            maxGap = std::max(maxGap, angs[i] - angs[i - 1]);
+        }
+        angularSpanRad = std::max(0.0, 2.0 * M_PI - maxGap);
+    }
+
+    // --- 4. Model Selection (Auto vs User-Requested) ---
+    ShapeKind chosen = requestedKind;
+    if (requestedKind == ShapeKind::Auto) {
+        const double majorPlanar = std::max(planeW, planeH);
+        const bool isPlanar = (planeThick < 0.095 && planeRms < 0.018 && majorPlanar > 3.2 * planeThick);
+        const double aspectXZ = std::min(boxW, boxD) / std::max(0.02, std::max(boxW, boxD));
+        const bool isCylinder = cylFitOk && (angularSpanRad >= 1.15) && (cylRadius <= 1.2) && (cylRms < 0.020) &&
+                                (cylRms < 0.85 * boxPerimRms) && (aspectXZ > 0.65);
+
+        if (isPlanar) {
+            chosen = ShapeKind::Planar;
+        } else if (isCylinder) {
+            chosen = ShapeKind::Cylinder;
+        } else if (boxPerimRms < 0.032) {
+            chosen = ShapeKind::Box;
+        } else {
+            chosen = ShapeKind::Freeform;
+        }
+    }
+
+    // Keep internal box primitive synchronized so Edit / Face Hypothesis / Ruler / 4-State Fit always stay live!
+    const double effStd = std::max(0.0025, noise / std::sqrt(std::max(1.0, static_cast<double>(pointCount) / 24.0)));
+    if (chosen == ShapeKind::Cylinder) {
+        const double diam = 2.0 * cylRadius;
+        initializeActivePrimitive({cylCx, boxCenterWorld.y, cylCz}, boxYaw, {diam, boxH, diam});
+    } else if (chosen == ShapeKind::Planar) {
+        const double pYaw = std::atan2(planeN.x, planeN.z);
+        initializeActivePrimitive(planeCenterWorld, pYaw, {planeW, planeH, std::max(0.02, planeThick)});
+    } else {
+        initializeActivePrimitive(boxCenterWorld, boxYaw, {boxW, boxH, boxD});
+    }
+    // Propagate realistic observation counts & observability from camera view direction.
+    const Vec3d viewFromBox =
+        normalizeVec({cameraWorldPos.x - impl_->anchorOriginWorld.x, cameraWorldPos.y - impl_->anchorOriginWorld.y,
+                      cameraWorldPos.z - impl_->anchorOriginWorld.z});
+    const std::array<Vec3d, 6> localNormals{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
+    const double cY = std::cos(impl_->yawRadians);
+    const double sY = std::sin(impl_->yawRadians);
+    for (int i = 0; i < 6; ++i) {
+        const Vec3d wn{cY * localNormals[i].x + sY * localNormals[i].z, localNormals[i].y,
+                       -sY * localNormals[i].x + cY * localNormals[i].z};
+        const bool vis = dotVec(wn, viewFromBox) > 0.15;
+        if (vis) {
+            impl_->faces[i].observability = FaceObservabilityCode::Observed;
+            impl_->faces[i].information = 1.0 / (effStd * effStd);
+            impl_->faces[i].observationCount = std::max(1, pointCount / 20);
+        } else {
+            impl_->faces[i].observability = FaceObservabilityCode::Inferred;
+            impl_->faces[i].information = 1.0 / (0.035 * 0.035);
+            impl_->faces[i].observationCount = 0;
+        }
+    }
+    impl_->fusedFrameCount = std::max(1, impl_->fusedFrameCount + 1);
+    (void)seedWorldPos;
+
+    FittedShapeSnapshot snap{};
+    snap.initialized = true;
+    snap.requestedKind = requestedKind;
+    snap.detectedKind = chosen;
+    snap.samplePointCount = pointCount;
+    snap.planeNormalWorld = planeN;
+    snap.planeAxisUWorld = planeU;
+    snap.planeAxisVWorld = planeV;
+    snap.planeWidthMeters = planeW;
+    snap.planeHeightMeters = planeH;
+    snap.planeWidthStdMeters = std::max(0.003, effStd * 1.4);
+    snap.planeHeightStdMeters = std::max(0.003, effStd * 1.4);
+    snap.planeThicknessMeters = planeThick;
+    snap.planeRmsMeters = planeRms;
+
+    snap.cylinderRadiusMeters = cylRadius;
+    snap.cylinderRadiusStdMeters = std::max(0.003, std::max(effStd, cylRms * 0.6));
+    snap.cylinderHeightMeters = boxH;
+    snap.cylinderHeightStdMeters = std::max(0.003, effStd * 1.4);
+    snap.cylinderCircularityRmsMeters = cylRms;
+    snap.boxPerimeterRmsMeters = boxPerimRms;
+
+    snap.boxSnapshot = impl_->buildSnapshot();
+    snap.hasUnboundedUnknownFace = snap.boxSnapshot.hasUnboundedUnknownFace;
+
+    switch (chosen) {
+    case ShapeKind::Planar:
+        snap.centerWorld = planeCenterWorld;
+        snap.yawRadians = std::atan2(planeN.x, planeN.z);
+        snap.widthMeters = planeW;
+        snap.heightMeters = planeH;
+        snap.depthMeters = planeThick;
+        snap.widthStdMeters = snap.planeWidthStdMeters;
+        snap.heightStdMeters = snap.planeHeightStdMeters;
+        snap.depthStdMeters = std::max(0.002, planeRms);
+        break;
+    case ShapeKind::Cylinder:
+        snap.centerWorld = {cylCx, boxCenterWorld.y, cylCz};
+        snap.yawRadians = boxYaw;
+        snap.widthMeters = 2.0 * cylRadius;
+        snap.heightMeters = boxH;
+        snap.depthMeters = 2.0 * cylRadius;
+        snap.widthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
+        snap.heightStdMeters = snap.cylinderHeightStdMeters;
+        snap.depthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
+        break;
+    case ShapeKind::Box:
+    case ShapeKind::Freeform:
+    case ShapeKind::Auto:
+        snap.centerWorld = snap.boxSnapshot.centerWorld;
+        snap.yawRadians = snap.boxSnapshot.yawRadians;
+        snap.widthMeters = snap.boxSnapshot.widthMeters;
+        snap.heightMeters = snap.boxSnapshot.heightMeters;
+        snap.depthMeters = snap.boxSnapshot.depthMeters;
+        snap.widthStdMeters = snap.boxSnapshot.widthStdMeters;
+        snap.heightStdMeters = snap.boxSnapshot.heightStdMeters;
+        snap.depthStdMeters = snap.boxSnapshot.depthStdMeters;
+        break;
+    }
+
+    impl_->activeShape = snap;
+    return snap;
+}
+
+FittedShapeSnapshot RoomTwinEngineFacade::activeShapeSnapshot() const {
+    return impl_->activeShape;
 }
 
 PrimitiveBoxSnapshot RoomTwinEngineFacade::activePrimitiveSnapshot() const {
