@@ -68,7 +68,11 @@ public struct ContentView: View {
             // Center Measure-style aim reticle + touch layer for Ruler 2-point taps & 2D Cut drag
             GeometryReader { geo in
                 ZStack {
-                    if capture.workflowStage == .scanAndSelect || capture.isBrushPaintingActive {
+                    if capture.appScanMode == .fullRoom
+                        || (capture.appScanMode == .arPlacement && !capture.isPlacementAnchored)
+                        || (capture.appScanMode == .singleObject
+                            && (capture.workflowStage == .scanAndSelect || capture.isBrushPaintingActive))
+                    {
                         centerReticleHUD
                             .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5 - 12)
                             .allowsHitTesting(false)
@@ -153,7 +157,7 @@ public struct ContentView: View {
                     tier2RelocalizationBar
                 }
                 Spacer()
-                if capture.hasValidSelection {
+                if capture.appScanMode == .singleObject && capture.hasValidSelection {
                     plannerRecommendationPill
                 }
                 bottomGuidedWizardDeck
@@ -337,32 +341,29 @@ public struct ContentView: View {
     // MARK: - Clean Top Guided HUD
 
     private var topGuidedHUD: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
+            // Top-level 3-mode switcher: Single Object Scan | Full-Room Scan | Interactive AR Placement
+            Picker("工作模式", selection: $capture.appScanMode) {
+                ForEach(AppScanMode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(capture.workflowStage.stepTitle)
+                    Text(topModeHeadline)
                         .font(.subheadline.bold())
                         .foregroundStyle(.white)
-                    if let shape = capture.activeShape, shape.initialized {
-                        Text(shape.summaryReadoutMM)
-                            .font(.caption2.monospaced().bold())
-                            .foregroundStyle(.green)
-                            .lineLimit(1)
-                    } else {
-                        Text(
-                            capture.scannedMeshTriangles > 0
-                                ? "已扫描表面 \(capture.scannedMeshTriangles) 面 · \(Int(capture.fps)) FPS"
-                                : "移动手机扫出真实表面 · \(Int(capture.fps)) FPS"
-                        )
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.cyan)
+                    Text(topModeReadout)
+                        .font(.caption2.monospaced().bold())
+                        .foregroundStyle(topModeReadoutColor)
                         .lineLimit(1)
-                    }
                 }
 
                 Spacer()
 
-                if capture.hasValidSelection {
+                if capture.appScanMode == .singleObject && capture.hasValidSelection {
                     Button(
                         capture.hiddenLineMode == .hidden ? "仅可见" : (capture.hiddenLineMode == .dashed ? "虚线" : "透视")
                     ) {
@@ -385,11 +386,17 @@ public struct ContentView: View {
                 .tint(capture.isTorchEnabled ? .yellow : .gray.opacity(0.65))
 
                 Button {
-                    capture.resetActiveObject()
+                    if capture.appScanMode == .fullRoom {
+                        capture.clearRoomOpenings()
+                    } else if capture.appScanMode == .arPlacement {
+                        capture.isPlacementAnchored = false
+                    } else {
+                        capture.resetActiveObject()
+                    }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                 }
-                .accessibilityLabel("重置扫下一个物体")
+                .accessibilityLabel("重置当前状态")
                 .font(.caption.bold())
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -407,25 +414,75 @@ public struct ContentView: View {
 
             // Compact live guidance status line
             HStack(spacing: 6) {
-                if capture.workflowStage == .refine && capture.autoCaptureEnabled {
+                if capture.appScanMode == .singleObject && capture.workflowStage == .refine && capture.autoCaptureEnabled {
                     ProgressView(value: capture.autoCaptureProgress)
                         .tint(capture.autoCapturePhase == .stabilising ? .green : .cyan)
                         .frame(width: 48)
                 }
-                Text(capture.autoCaptureGuidance)
+                Text(capture.lastStatusMessage.isEmpty ? capture.autoCaptureGuidance : capture.lastStatusMessage)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.88))
                     .lineLimit(1)
                 Spacer()
-                if capture.showVirtualSlotOverlay {
-                    Button("关闭试放框") { capture.showVirtualSlotOverlay = false }
-                        .font(.caption2)
-                        .foregroundStyle(.yellow)
-                }
             }
         }
         .padding(9)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var topModeHeadline: String {
+        switch capture.appScanMode {
+        case .singleObject:
+            return capture.workflowStage.stepTitle
+        case .fullRoom:
+            return "全屋房壳扫描（原地慢转扫四周墙面）"
+        case .arPlacement:
+            return "AR 实尺试放 · \(capture.placementTargetName)"
+        }
+    }
+
+    private var topModeReadout: String {
+        switch capture.appScanMode {
+        case .singleObject:
+            if let shape = capture.activeShape, shape.initialized {
+                return shape.summaryReadoutMM
+            }
+            return capture.scannedMeshTriangles > 0
+                ? "已扫描表面 \(capture.scannedMeshTriangles) 面 · \(Int(capture.fps)) FPS"
+                : "移动手机扫出真实表面 · \(Int(capture.fps)) FPS"
+        case .fullRoom:
+            if let shell = capture.liveRoomShellPreview {
+                return String(
+                    format: "估计房壳 %.2fm × %.2fm × 高 %.2fm · 开口 %d",
+                    shell.widthMeters, shell.depthMeters, shell.heightMeters, capture.markedRoomOpenings.count
+                )
+            }
+            return "已扫网格 \(capture.scannedMeshTriangles) 面 · 请继续慢转扫墙体"
+        case .arPlacement:
+            return String(
+                format: "%.0f×%.0f×%.0fmm · %@",
+                capture.placementWidthMeters * 1000,
+                capture.placementHeightMeters * 1000,
+                capture.placementDepthMeters * 1000,
+                capture.isPlacementAnchored ? "已固定落位" : "跟随准星移动"
+            )
+        }
+    }
+
+    private var topModeReadoutColor: Color {
+        switch capture.appScanMode {
+        case .singleObject:
+            return (capture.activeShape?.initialized == true) ? .green : .cyan
+        case .fullRoom:
+            return (capture.liveRoomShellPreview != nil) ? .green : .cyan
+        case .arPlacement:
+            switch capture.placementCollisionStatus {
+            case .pass: return .green
+            case .marginalNeedsRemeasure: return .orange
+            case .fail: return .red
+            case .blockedByUnknown: return .purple
+            }
+        }
     }
 
     private var deniedPermissionBanner: some View {
@@ -444,18 +501,166 @@ public struct ContentView: View {
         .background(.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Bottom Guided Wizard Deck (Step 1 / Step 2)
+    // MARK: - Bottom Guided Wizard Deck (Single Object | Full-Room | AR Placement)
 
     private var bottomGuidedWizardDeck: some View {
         VStack(spacing: 8) {
-            if capture.workflowStage == .scanAndSelect {
-                step1ScanAndSelectDeck
-            } else {
-                step2RefineDeck
+            switch capture.appScanMode {
+            case .singleObject:
+                if capture.workflowStage == .scanAndSelect {
+                    step1ScanAndSelectDeck
+                } else {
+                    step2RefineDeck
+                }
+            case .fullRoom:
+                fullRoomScanDeck
+            case .arPlacement:
+                arPlacementDeck
             }
         }
         .padding(11)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Full-Room Scanning Guided Deck
+
+    private var fullRoomScanDeck: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    capture.markRoomOpeningAtReticle(label: "门洞")
+                } label: {
+                    Label("标记门洞", systemImage: "door.left.hand.open")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    capture.markRoomOpeningAtReticle(label: "窗户")
+                } label: {
+                    Label("标记窗户", systemImage: "window.vertical.open")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Toggle("同屏家具", isOn: $capture.showRoomContextOverlay)
+                    .toggleStyle(.button)
+            }
+            .font(.caption.bold())
+
+            HStack(spacing: 8) {
+                Button {
+                    capture.refreshLiveRoomShellEstimate()
+                } label: {
+                    Label("刷新房壳估计", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    _ = capture.commitFullRoomShell()
+                    drawerSection = .room
+                    showToolsDrawer = true
+                } label: {
+                    Label("保存房壳并打开 2D 平面", systemImage: "checkmark.seal.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+            }
+            .font(.subheadline.bold())
+        }
+    }
+
+    // MARK: - Interactive AR Placement Deck
+
+    private var arPlacementDeck: some View {
+        let collisionColor: Color = {
+            switch capture.placementCollisionStatus {
+            case .pass: return .green
+            case .marginalNeedsRemeasure: return .orange
+            case .fail: return .red
+            case .blockedByUnknown: return .purple
+            }
+        }()
+
+        return VStack(spacing: 8) {
+            // Select any saved library object OR instant standard furniture presets
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(capture.libraryAssets) { item in
+                        Button(item.name) {
+                            capture.startARPlacement(asset: item)
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(capture.selectedAssetForFitId == item.id ? .blue : .gray.opacity(0.6))
+                    }
+                    Button("鞋柜 120×38") {
+                        capture.selectPlacementPreset(name: "演示鞋柜", width: 1.20, height: 1.05, depth: 0.38, swing: 0.42)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    Button("沙发 200×90") {
+                        capture.selectPlacementPreset(name: "双人沙发", width: 2.00, height: 0.85, depth: 0.90)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    Button("书桌 140×70") {
+                        capture.selectPlacementPreset(name: "书桌", width: 1.40, height: 0.75, depth: 0.70)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            // Live LiDAR Collision & Slot Fit Readout
+            Text(capture.placementCollisionMessage)
+                .font(.caption.bold())
+                .foregroundStyle(collisionColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Primary Drop / Re-aim + Save to Room Layout
+            HStack(spacing: 8) {
+                Button {
+                    capture.togglePlacementAnchor()
+                } label: {
+                    Label(
+                        capture.isPlacementAnchored ? "重新对准移动" : "放到此处（固定）",
+                        systemImage: capture.isPlacementAnchored ? "arrow.up.and.down.and.arrow.left.and.right" : "mappin.and.ellipse"
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(capture.isPlacementAnchored ? .orange : .blue)
+
+                Button {
+                    capture.savePlacedFurnitureToDesignLayout()
+                } label: {
+                    Label("存入房间排布", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+            }
+            .font(.caption.bold())
+
+            // 4-DoF Fine Rotate / Nudge + Door Swing & Virtual Slot Walls
+            HStack(spacing: 5) {
+                Button("↺15°") { capture.rotatePlacement(deltaDegrees: 15) }
+                Button("↻15°") { capture.rotatePlacement(deltaDegrees: -15) }
+                Button("90°") { capture.rotatePlacement(deltaDegrees: 90) }
+                Button("←") { capture.nudgePlacement(dxMeters: -0.05) }
+                Button("→") { capture.nudgePlacement(dxMeters: 0.05) }
+                Button("↑") { capture.nudgePlacement(dzMeters: -0.05) }
+                Button("↓") { capture.nudgePlacement(dzMeters: 0.05) }
+                Toggle("开门", isOn: $capture.placementShowSwing)
+                    .toggleStyle(.button)
+                Toggle("凹槽", isOn: $capture.showVirtualSlotOverlay)
+                    .toggleStyle(.button)
+            }
+            .font(.caption2)
+            .buttonStyle(.bordered)
+        }
     }
 
     // MARK: - Step 1: Sweep Surface + Brush Paint (Default) or 2-Corner / Precision 3-Corner
@@ -959,8 +1164,7 @@ public struct ContentView: View {
                         }
                         Spacer()
                         Button("AR 试放") {
-                            capture.selectedAssetForFitId = item.id
-                            capture.showVirtualSlotOverlay = true
+                            capture.startARPlacement(asset: item)
                             showToolsDrawer = false
                         }
                         .font(.caption2).buttonStyle(.borderedProminent)

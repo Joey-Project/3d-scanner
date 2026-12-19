@@ -399,6 +399,56 @@ public final class LiveSurfaceMeshManager {
         )
     }
 
+    /// Checks whether a placed furniture OBB at `baseCenter` (floor/surface contact center) collides with
+    /// real scanned LiDAR walls or existing objects (ignoring the flat floor slab under the base!).
+    public func checkOBBCollisionWithLiveMesh(
+        baseCenter: SIMD3<Float>,
+        widthMeters: Float,
+        heightMeters: Float,
+        depthMeters: Float,
+        yawRadians: Float,
+        marginMeters: Float = 0.04
+    ) -> (status: FitDecisionStatus, collidingPointCount: Int) {
+        let c = cos(yawRadians)
+        let s = sin(yawRadians)
+        let axX = SIMD3<Float>(c, 0, -s)
+        let axZ = SIMD3<Float>(s, 0, c)
+        let hw = max(0.03, widthMeters * 0.5)
+        let hd = max(0.03, depthMeters * 0.5)
+        let boundRadius = hypot(hw + marginMeters, hd + marginMeters) + heightMeters
+
+        var hardHits = 0
+        var nearHits = 0
+
+        for chunk in chunks.values {
+            let chunkCenter = chunk.boundsCenter
+            if simd_distance(chunkCenter, baseCenter + SIMD3<Float>(0, heightMeters * 0.5, 0)) > boundRadius + chunk.boundsRadius {
+                continue
+            }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let fc = chunk.faceCentroids[tIdx]
+                let dy = fc.y - baseCenter.y
+                if dy < 0.06 || dy > heightMeters - 0.02 { continue }
+                let rel = fc - baseCenter
+                let lx = abs(simd_dot(rel, axX))
+                let lz = abs(simd_dot(rel, axZ))
+                if lx < hw - 0.015 && lz < hd - 0.015 {
+                    hardHits += 1
+                    if hardHits >= 8 { return (.fail, hardHits) }
+                } else if lx < hw + marginMeters && lz < hd + marginMeters {
+                    nearHits += 1
+                }
+            }
+        }
+        if hardHits >= 3 {
+            return (.fail, hardHits)
+        }
+        if nearHits >= 6 {
+            return (.marginalNeedsRemeasure, nearHits)
+        }
+        return (.pass, 0)
+    }
+
     public func upsert(meshAnchors: [ARMeshAnchor]) {
         for anchor in meshAnchors {
             if let chunk = Self.extractChunk(from: anchor) {

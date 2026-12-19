@@ -72,6 +72,18 @@ public enum ScopingMode: String, CaseIterable, Sendable {
     }
 }
 
+public enum AppScanMode: String, CaseIterable, Sendable {
+    case singleObject = "单体扫描"
+    case fullRoom = "全屋扫描"
+    case arPlacement = "AR 试放"
+}
+
+public struct RoomOpeningMarker: Sendable, Identifiable {
+    public let id: String = UUID().uuidString
+    public let label: String
+    public let worldPosition: SIMD3<Float>
+}
+
 public struct CompletedObjectSnapshot: Sendable, Identifiable {
     public let id: String = UUID().uuidString
     public let shape: FittedShapeState
@@ -80,6 +92,7 @@ public struct CompletedObjectSnapshot: Sendable, Identifiable {
     public let keyframeCount: Int
     public let sourceBundleId: String?
     public let surfaceOpticalKind: SurfaceOpticalKind
+    public let bakedTextures: BakedObjectTextures
 }
 
 public enum TargetScalePreset: String, CaseIterable, Sendable {
@@ -143,6 +156,45 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public private(set) var convergenceBanner: String?
     @Published public private(set) var activeBundleURL: URL?
     @Published public private(set) var latestVerificationSummary: String?
+
+    // --- Top-Level Mode: Single Object Scan | Full-Room Scan | Interactive AR Placement ---
+    @Published public var appScanMode: AppScanMode = .singleObject {
+        didSet {
+            if appScanMode != .singleObject {
+                isBrushPaintingActive = false
+                isRulerTapMode = false
+                is2DCutMode = false
+            }
+            if appScanMode == .fullRoom {
+                refreshLiveRoomShellEstimate()
+                lastStatusMessage = "全屋扫描：原地慢转扫过四周墙面与地面，自动生成房壳"
+            } else if appScanMode == .arPlacement {
+                ensurePlacementAssetReady()
+                lastStatusMessage = "AR 试放：将准星对准地面空位，点「放到此处」落位并检查碰撞"
+            }
+        }
+    }
+
+    // --- Full-Room Live Shell State ---
+    @Published public private(set) var liveRoomShellPreview: RoomShellOverlayPreview?
+    @Published public private(set) var markedRoomOpenings: [RoomOpeningMarker] = []
+
+    // --- Interactive AR Placement State (works independently of active scan!) ---
+    @Published public var placementTargetName: String = "演示鞋柜"
+    @Published public var placementWidthMeters: Double = 1.20
+    @Published public var placementHeightMeters: Double = 1.05
+    @Published public var placementDepthMeters: Double = 0.38
+    @Published public var placementWidthStdMeters: Double = 0.012
+    @Published public var placementDepthStdMeters: Double = 0.012
+    @Published public var placementRigidity: ObjectRigidity = .articulated
+    @Published public var placementOpticalKind: SurfaceOpticalKind = .standard
+    @Published public var placementSwingMeters: Double = 0.42
+    @Published public var placementShowSwing: Bool = true
+    @Published public var isPlacementAnchored: Bool = false
+    @Published public var placementBaseCenter: SIMD3<Float> = SIMD3<Float>(0, -0.5, -1.4)
+    @Published public var placementYawRadians: Float = 0
+    @Published public private(set) var placementCollisionStatus: FitDecisionStatus = .pass
+    @Published public private(set) var placementCollisionMessage: String = "对准空地查看实尺虚影"
 
     // --- S1 Guided 3-Step Closed-Loop Workflow, Brush/Corner Scoping & Multi-Shape Fitting ---
     @Published public var workflowStage: ScanWorkflowStage = .scanAndSelect
@@ -285,7 +337,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var frameCounter: Int = 0
     private var currentPixelBuffer: CVPixelBuffer?
     private var latestCameraTransform: simd_float4x4 = matrix_identity_float4x4
+    private var latestCameraIntrinsics: simd_float3x3 = matrix_identity_float3x3
     private var latestPortraitViewMatrix: simd_float4x4 = matrix_identity_float4x4
+    private var textureKeyframes: [CameraTextureKeyframe] = []
     private var latestProjectionMatrix: simd_float4x4 = matrix_identity_float4x4
     private var latestUVCorners: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) = (
         SIMD2<Float>(0, 1), SIMD2<Float>(1, 1), SIMD2<Float>(0, 0), SIMD2<Float>(1, 0)
@@ -591,6 +645,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         sideProfileCheckFace = nil
         latestFlatnessResult = nil
         activeOpticalKind = .standard
+        textureKeyframes.removeAll()
         clearRulerMeasurement()
         clear2DCutLine()
         clearCurrentSelection()
@@ -743,13 +798,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             useBrushSelection: scopingMode == .brush,
             centerWorld: centerF
         )
+        // Capture current live camera frame into the texture keyframe buffer right before baking
+        captureTextureKeyframeNow(force: true)
+        let baked = SurfaceTextureBaker.bakeTextures(
+            shape: shape,
+            primitive: prim,
+            opticalKind: activeOpticalKind,
+            keyframes: textureKeyframes
+        )
         completedSnapshot = CompletedObjectSnapshot(
             shape: shape,
             primitive: prim,
             previewContourSegments: contours,
             keyframeCount: capturedCount,
             sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent,
-            surfaceOpticalKind: activeOpticalKind
+            surfaceOpticalKind: activeOpticalKind,
+            bakedTextures: baked
         )
         workflowStage = .completed
         let haptic = UINotificationFeedbackGenerator()
@@ -1665,6 +1729,254 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return fileURL
     }
 
+    // MARK: - Full-Room Scan, Interactive AR Placement & Camera Texture Keyframe Cache
+
+    public func captureTextureKeyframeNow(force: Bool = false) {
+        guard let pb = currentPixelBuffer else { return }
+        let camPos = SIMD3<Float>(
+            latestCameraTransform.columns.3.x, latestCameraTransform.columns.3.y, latestCameraTransform.columns.3.z)
+        if !force, let last = textureKeyframes.last {
+            let moved = simd_distance(camPos, last.cameraWorldPosition)
+            let fwdA = SIMD3<Float>(
+                -latestCameraTransform.columns.2.x, -latestCameraTransform.columns.2.y, -latestCameraTransform.columns.2.z)
+            let fwdB = SIMD3<Float>(-last.cameraTransform.columns.2.x, -last.cameraTransform.columns.2.y, -last.cameraTransform.columns.2.z)
+            let angleCos = simd_dot(simd_normalize(fwdA), simd_normalize(fwdB))
+            if moved < 0.14 && angleCos > 0.96 { return }
+        }
+        guard
+            let kf = SurfaceTextureBaker.makeKeyframe(
+                pixelBuffer: pb,
+                cameraTransform: latestCameraTransform,
+                intrinsics: latestCameraIntrinsics,
+                timestamp: CACurrentMediaTime()
+            )
+        else { return }
+        textureKeyframes.append(kf)
+        if textureKeyframes.count > 10 {
+            textureKeyframes.removeFirst()
+        }
+    }
+
+    public func refreshLiveRoomShellEstimate() {
+        if let est = meshManager.estimateRoomShellFromMesh() {
+            liveRoomShellPreview = RoomShellOverlayPreview(
+                centerXZ: SIMD2<Float>(Float(est.centerXZ.x), Float(est.centerXZ.y)),
+                floorY: Float(est.floorY),
+                widthMeters: Float(est.width),
+                depthMeters: Float(est.depth),
+                heightMeters: Float(est.height),
+                openingPositionsWorld: markedRoomOpenings.map(\.worldPosition)
+            )
+        } else if isSimulatorDemoMode {
+            liveRoomShellPreview = RoomShellOverlayPreview(
+                centerXZ: SIMD2<Float>(0, -1.2),
+                floorY: -0.5,
+                widthMeters: 3.6,
+                depthMeters: 4.4,
+                heightMeters: 2.6,
+                openingPositionsWorld: markedRoomOpenings.map(\.worldPosition)
+            )
+        }
+    }
+
+    public func markRoomOpeningAtReticle(label: String) {
+        guard let hit = surfaceReticle else {
+            lastStatusMessage = "请先将准星对准门洞或窗户边缘"
+            return
+        }
+        markedRoomOpenings.append(RoomOpeningMarker(label: label, worldPosition: hit.worldPosition))
+        refreshLiveRoomShellEstimate()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        lastStatusMessage = "已标记「\(label)」（共 \(markedRoomOpenings.count) 个开口）"
+    }
+
+    public func clearRoomOpenings() {
+        markedRoomOpenings.removeAll()
+        refreshLiveRoomShellEstimate()
+    }
+
+    @discardableResult
+    public func commitFullRoomShell() -> String {
+        refreshLiveRoomShellEstimate()
+        let msg = autoMeasureRoomShellFromLiDAR()
+        showRoomContextOverlay = true
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        return msg
+    }
+
+    // MARK: - Interactive AR Placement (Works Independently of Active Scan!)
+
+    public func ensurePlacementAssetReady() {
+        if let selId = selectedAssetForFitId, let asset = libraryAssets.first(where: { $0.id == selId }) {
+            loadPlacementTarget(from: asset)
+        } else if let first = libraryAssets.first {
+            selectedAssetForFitId = first.id
+            loadPlacementTarget(from: first)
+        } else if let prim = activePrimitive, prim.initialized {
+            placementTargetName = "当前扫描物体"
+            placementWidthMeters = prim.widthMeters
+            placementHeightMeters = prim.heightMeters
+            placementDepthMeters = max(0.06, prim.depthMeters)
+            placementWidthStdMeters = prim.widthStdMeters
+            placementDepthStdMeters = prim.depthStdMeters
+            placementRigidity = .static
+            placementOpticalKind = activeOpticalKind
+            placementSwingMeters = 0.0
+            placementShowSwing = false
+        }
+        evaluateARPlacementCollision()
+    }
+
+    public func startARPlacement(asset: PersonalObjectAsset) {
+        selectedAssetForFitId = asset.id
+        loadPlacementTarget(from: asset)
+        isPlacementAnchored = false
+        if let hit = surfaceReticle {
+            placementBaseCenter = hit.worldPosition
+        }
+        appScanMode = .arPlacement
+        evaluateARPlacementCollision()
+    }
+
+    public func selectPlacementPreset(name: String, width: Double, height: Double, depth: Double, swing: Double = 0) {
+        selectedAssetForFitId = nil
+        placementTargetName = name
+        placementWidthMeters = width
+        placementHeightMeters = height
+        placementDepthMeters = depth
+        placementWidthStdMeters = 0.012
+        placementDepthStdMeters = 0.012
+        placementRigidity = swing > 0.05 ? .articulated : .static
+        placementOpticalKind = .standard
+        placementSwingMeters = swing
+        placementShowSwing = swing > 0.05
+        isPlacementAnchored = false
+        evaluateARPlacementCollision()
+        lastStatusMessage = "AR 试放已切换为：\(name)"
+    }
+
+    private func loadPlacementTarget(from asset: PersonalObjectAsset) {
+        placementTargetName = asset.name
+        placementWidthMeters = asset.primitive.widthMeters
+        placementHeightMeters = asset.primitive.heightMeters
+        placementDepthMeters = max(0.05, asset.primitive.depthMeters)
+        placementWidthStdMeters = asset.primitive.widthStdMeters
+        placementDepthStdMeters = asset.primitive.depthStdMeters
+        placementRigidity = asset.rigidity
+        placementOpticalKind = asset.surfaceOpticalKind
+        placementSwingMeters = asset.rigidity == .articulated ? max(0.40, asset.articulatedSwingMeters) : asset.articulatedSwingMeters
+        placementShowSwing = asset.rigidity == .articulated
+    }
+
+    public func togglePlacementAnchor() {
+        if !isPlacementAnchored, let hit = surfaceReticle {
+            placementBaseCenter = hit.worldPosition
+        }
+        isPlacementAnchored.toggle()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        evaluateARPlacementCollision()
+        lastStatusMessage = isPlacementAnchored ? "已落位固定「\(placementTargetName)」，可绕行查看或微调旋转" : "已解除固定，虚影恢复跟随准星移动"
+    }
+
+    public func rotatePlacement(deltaDegrees: Float) {
+        placementYawRadians += deltaDegrees * .pi / 180.0
+        evaluateARPlacementCollision()
+    }
+
+    public func nudgePlacement(dxMeters: Float = 0, dzMeters: Float = 0) {
+        let c = cos(placementYawRadians)
+        let s = sin(placementYawRadians)
+        let right = SIMD3<Float>(c, 0, -s)
+        let fwd = SIMD3<Float>(s, 0, c)
+        placementBaseCenter += right * dxMeters + fwd * dzMeters
+        evaluateARPlacementCollision()
+    }
+
+    public func evaluateARPlacementCollision() {
+        let check = meshManager.checkOBBCollisionWithLiveMesh(
+            baseCenter: placementBaseCenter,
+            widthMeters: Float(placementWidthMeters),
+            heightMeters: Float(placementHeightMeters),
+            depthMeters: Float(placementDepthMeters),
+            yawRadians: placementYawRadians
+        )
+
+        var combinedStatus = check.status
+        var message: String
+        switch check.status {
+        case .fail:
+            message = "✕ 会撞到实测墙体/现有家具（\(check.collidingPointCount) 处干涉）"
+        case .marginalNeedsRemeasure:
+            message = "⚠ 紧贴障碍物（余量 < 4cm，建议微调位置）"
+        case .pass, .blockedByUnknown:
+            message = "✓ 空间充足，此处放得下"
+        }
+
+        if showVirtualSlotOverlay {
+            let slotClearanceMM = slotWidthMM - placementWidthMeters * 1000.0 - requiredMarginMM
+            if slotClearanceMM < 0 {
+                combinedStatus = .fail
+                message = String(format: "✕ 超出凹槽宽 %.0fmm", abs(slotClearanceMM))
+            } else if slotClearanceMM < placementWidthStdMeters * 2000.0 && combinedStatus == .pass {
+                combinedStatus = .marginalNeedsRemeasure
+                message = String(format: "⚠ 凹槽临界（余量 %.0fmm 在 ±2σ 内）", slotClearanceMM)
+            }
+        }
+        placementCollisionStatus = combinedStatus
+        placementCollisionMessage = message
+    }
+
+    public func savePlacedFurnitureToDesignLayout() {
+        let roomFromAR = arFromRoomTransform.inverted()
+        let roomPt = roomFromAR.apply(
+            to: SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z)))
+        let yawRoom = Double(placementYawRadians) + roomFromAR.yawRadians
+
+        let inst = RoomObjectInstance(
+            assetId: selectedAssetForFitId ?? UUID().uuidString,
+            name: placementTargetName,
+            roomId: roomDocument.activeRoomId,
+            rigidity: placementRigidity,
+            surfaceOpticalKind: placementOpticalKind,
+            xMeters: roomPt.x,
+            yMeters: 0,
+            zMeters: roomPt.z,
+            yawRadians: yawRoom,
+            widthMeters: placementWidthMeters,
+            heightMeters: placementHeightMeters,
+            depthMeters: placementDepthMeters,
+            widthStdMeters: placementWidthStdMeters,
+            heightStdMeters: placementWidthStdMeters,
+            depthStdMeters: placementDepthStdMeters,
+            swingClearanceMeters: placementSwingMeters,
+            swingOpenEnabled: placementShowSwing
+        )
+        if let idx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) {
+            roomDocument.designLayouts[idx].instances.append(inst)
+            saveRoomDocument()
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+            lastStatusMessage = "已将「\(placementTargetName)」存入虚拟房间排布方案 ✓"
+        }
+    }
+
+    private func buildCurrentARPlacementGhost() -> ARPlacementGhostState? {
+        guard appScanMode == .arPlacement else { return nil }
+        return ARPlacementGhostState(
+            baseCenterWorld: placementBaseCenter,
+            widthMeters: Float(placementWidthMeters),
+            heightMeters: Float(placementHeightMeters),
+            depthMeters: Float(placementDepthMeters),
+            widthStdMeters: Float(placementWidthStdMeters),
+            depthStdMeters: Float(placementDepthStdMeters),
+            yawRadians: placementYawRadians,
+            isAnchored: isPlacementAnchored,
+            collisionStatus: placementCollisionStatus,
+            swingClearanceMeters: Float(placementSwingMeters),
+            showSwingArc: placementShowSwing,
+            slotWidthMeters: showVirtualSlotOverlay ? Float(slotWidthMM / 1000.0) : nil
+        )
+    }
+
     // MARK: - Live Metal Render Snapshot
 
     public func currentRenderSnapshot(viewportSize: CGSize, renderer: MetalOverlayRenderer?) -> (
@@ -1700,17 +2012,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 showSurfaceContours: showSurfaceContours
             )
             let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-                primitive: hasValidSelection ? activePrimitive : nil,
-                fittedShape: hasValidSelection ? activeShape : nil,
+                primitive: (appScanMode == .singleObject && hasValidSelection) ? activePrimitive : nil,
+                fittedShape: (appScanMode == .singleObject && hasValidSelection) ? activeShape : nil,
                 cameraWorldPosition: camPos,
                 hiddenLineMode: hiddenLineMode,
-                surfaceReticle: workflowStage == .scanAndSelect ? surfaceReticle : nil,
+                surfaceReticle: (appScanMode != .singleObject || workflowStage == .scanAndSelect) ? surfaceReticle : nil,
                 liveSurfaceEdgeVertices: batch.surfaceEdgeLines,
                 occluderTriangleVertices: hiddenLineMode == .xray ? [] : batch.occluderTriangles,
                 sampledWorldPoints: liveSampledWorldPoints,
                 showSampledPoints: showLiDARDebugPoints,
                 showUncertaintyShell: showUncertaintyShell,
-                virtualSlotWidthMeters: showVirtualSlotOverlay ? (slotWidthMM / 1000.0) : nil,
+                virtualSlotWidthMeters: (appScanMode == .singleObject && showVirtualSlotOverlay) ? (slotWidthMM / 1000.0) : nil,
                 virtualSlotDecision: fitEval?.result.decision,
                 gravityLevelRotation: levelRot,
                 rulerEndpointsWorld: rulerPair,
@@ -1718,7 +2030,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 translucentRelocalizeTint: is4DoFAlignMode,
                 surfaceOpticalKind: activeOpticalKind,
                 roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
-                arSessionFromRoomTransform: arFromRoomTransform
+                arSessionFromRoomTransform: arFromRoomTransform,
+                roomShellPreview: appScanMode == .fullRoom ? liveRoomShellPreview : nil,
+                arPlacementGhost: buildCurrentARPlacementGhost()
             )
             let config = OverlayRenderConfig(
                 viewProjectionMatrix: vp,
@@ -1760,17 +2074,18 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             showSurfaceContours: showSurfaceContours
         )
         let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-            primitive: hasValidSelection ? activePrimitive : nil,
-            fittedShape: hasValidSelection ? activeShape : nil,
+            primitive: (appScanMode == .singleObject && hasValidSelection) ? activePrimitive : nil,
+            fittedShape: (appScanMode == .singleObject && hasValidSelection) ? activeShape : nil,
             cameraWorldPosition: camPosF,
             hiddenLineMode: hiddenLineMode,
-            surfaceReticle: (workflowStage == .scanAndSelect || isBrushPaintingActive) ? surfaceReticle : nil,
+            surfaceReticle: (appScanMode != .singleObject || workflowStage == .scanAndSelect || isBrushPaintingActive)
+                ? surfaceReticle : nil,
             liveSurfaceEdgeVertices: batch.surfaceEdgeLines,
             occluderTriangleVertices: hiddenLineMode == .xray ? [] : batch.occluderTriangles,
             sampledWorldPoints: liveSampledWorldPoints,
             showSampledPoints: showLiDARDebugPoints,
             showUncertaintyShell: showUncertaintyShell,
-            virtualSlotWidthMeters: showVirtualSlotOverlay ? (slotWidthMM / 1000.0) : nil,
+            virtualSlotWidthMeters: (appScanMode == .singleObject && showVirtualSlotOverlay) ? (slotWidthMM / 1000.0) : nil,
             virtualSlotDecision: fitEval?.result.decision,
             gravityLevelRotation: levelRot,
             rulerEndpointsWorld: rulerPair,
@@ -1778,7 +2093,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             translucentRelocalizeTint: is4DoFAlignMode,
             surfaceOpticalKind: activeOpticalKind,
             roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
-            arSessionFromRoomTransform: arFromRoomTransform
+            arSessionFromRoomTransform: arFromRoomTransform,
+            roomShellPreview: appScanMode == .fullRoom ? liveRoomShellPreview : nil,
+            arPlacementGhost: buildCurrentARPlacementGhost()
         )
 
         let config = OverlayRenderConfig(
@@ -1837,6 +2154,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let frameTs = frame.timestamp
         let pbBox = UncheckedPixelBufferBox(buffer: frame.capturedImage)
         let camTransform = frame.camera.transform
+        let camIntrinsics = frame.camera.intrinsics
         let portraitView = frame.camera.viewMatrix(for: .portrait)
         let defaultSize = CGSize(width: 1179, height: 2556)
         let proj = frame.camera.projectionMatrix(for: .portrait, viewportSize: defaultSize, zNear: 0.05, zFar: 30.0)
@@ -1879,6 +2197,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.currentPixelBuffer = pbBox.buffer
             self.latestCameraTransform = camTransform
+            self.latestCameraIntrinsics = camIntrinsics
             self.latestPortraitViewMatrix = portraitView
             self.latestProjectionMatrix = proj
             self.latestUVCorners = uvs
@@ -1910,8 +2229,28 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
 
             // Continuous spray-painting at ~30 Hz while holding the Brush Paint button!
-            if self.isBrushPaintingActive && self.frameCounter % 2 == 0 {
+            if self.appScanMode == .singleObject && self.isBrushPaintingActive && self.frameCounter % 2 == 0 {
                 self.applyBrushSampleAtCurrentReticle()
+            }
+
+            // Cache diverse multi-view RGB keyframes during scanning for real perspective-corrected textures!
+            if self.appScanMode == .singleObject && (self.isBrushPaintingActive || self.hasValidSelection) && self.frameCounter % 20 == 0 {
+                self.captureTextureKeyframeNow(force: false)
+            }
+
+            // Live Full-Room Shell estimation refresh (~4 Hz)
+            if self.appScanMode == .fullRoom && self.frameCounter % 15 == 0 {
+                self.refreshLiveRoomShellEstimate()
+            }
+
+            // Live AR Placement reticle tracking & real-time LiDAR obstacle collision check (~10 Hz)
+            if self.appScanMode == .arPlacement {
+                if !self.isPlacementAnchored, let hit = self.surfaceReticle {
+                    self.placementBaseCenter = hit.worldPosition
+                }
+                if self.frameCounter % 6 == 0 {
+                    self.evaluateARPlacementCollision()
+                }
             }
 
             // Auto-capture keyframes during Step 2 (Refine) once object is scoped.

@@ -892,5 +892,22 @@ final class RoomTwinCoreTests: XCTestCase {
         let mirrorGeom = PrimitiveOverlayGeometryBuilder.build(
             primitive: fit.boxState, fittedShape: fit, showUncertaintyShell: false, surfaceOpticalKind: .mirror)
         XCTAssertGreaterThan(mirrorGeom.overlayUnoccludedLineVertices.count, stdGeom.overlayUnoccludedLineVertices.count)
+
+        // 4. Full-Room Shell Wireframe & Independent AR Placement Ghost render even when active `primitive` is nil!
+        let shell = RoomShellOverlayPreview(
+            centerXZ: SIMD2<Float>(0, -1.5), floorY: 0, widthMeters: 3.6, depthMeters: 4.4, heightMeters: 2.6,
+            openingPositionsWorld: [SIMD3<Float>(0, 1.0, -3.7)])
+        let ghost = ARPlacementGhostState(
+            baseCenterWorld: SIMD3<Float>(0.2, 0, -1.4),
+            widthMeters: 1.2, heightMeters: 1.05, depthMeters: 0.38,
+            yawRadians: 0.35, isAnchored: true, collisionStatus: .pass,
+            swingClearanceMeters: 0.42, showSwingArc: true, slotWidthMeters: 1.30)
+        let roomAndPlacementGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: nil,
+            roomShellPreview: shell,
+            arPlacementGhost: ghost
+        )
+        XCTAssertGreaterThan(roomAndPlacementGeom.overlayUnoccludedLineVertices.count, 80)
+        XCTAssertEqual(roomAndPlacementGeom.pointVertices.count, 1)  // Opening beacon point
     }
 }

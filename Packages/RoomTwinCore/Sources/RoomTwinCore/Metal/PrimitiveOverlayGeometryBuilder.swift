@@ -70,6 +70,77 @@ public struct LiveOverlayGeometry: Sendable {
     }
 }
 
+/// Live Full-Room AR wireframe shell preview (floor + ceiling + 4 corner vertical edges + marked openings).
+public struct RoomShellOverlayPreview: Sendable, Equatable {
+    public var centerXZ: SIMD2<Float>
+    public var floorY: Float
+    public var widthMeters: Float
+    public var depthMeters: Float
+    public var heightMeters: Float
+    public var openingPositionsWorld: [SIMD3<Float>]
+
+    public init(
+        centerXZ: SIMD2<Float>,
+        floorY: Float,
+        widthMeters: Float,
+        depthMeters: Float,
+        heightMeters: Float,
+        openingPositionsWorld: [SIMD3<Float>] = []
+    ) {
+        self.centerXZ = centerXZ
+        self.floorY = floorY
+        self.widthMeters = widthMeters
+        self.depthMeters = depthMeters
+        self.heightMeters = heightMeters
+        self.openingPositionsWorld = openingPositionsWorld
+    }
+}
+
+/// Dedicated AR Placement interactive ghost rendered in real scale at the reticle or anchored drop location.
+public struct ARPlacementGhostState: Sendable, Equatable {
+    /// Bottom-center of the placed furniture on the floor/table surface in AR world coordinates.
+    public var baseCenterWorld: SIMD3<Float>
+    public var widthMeters: Float
+    public var heightMeters: Float
+    public var depthMeters: Float
+    public var widthStdMeters: Float
+    public var depthStdMeters: Float
+    public var yawRadians: Float
+    public var isAnchored: Bool
+    public var collisionStatus: FitDecisionStatus
+    public var swingClearanceMeters: Float
+    public var showSwingArc: Bool
+    public var slotWidthMeters: Float?
+
+    public init(
+        baseCenterWorld: SIMD3<Float>,
+        widthMeters: Float,
+        heightMeters: Float,
+        depthMeters: Float,
+        widthStdMeters: Float = 0.01,
+        depthStdMeters: Float = 0.01,
+        yawRadians: Float = 0,
+        isAnchored: Bool = false,
+        collisionStatus: FitDecisionStatus = .pass,
+        swingClearanceMeters: Float = 0,
+        showSwingArc: Bool = false,
+        slotWidthMeters: Float? = nil
+    ) {
+        self.baseCenterWorld = baseCenterWorld
+        self.widthMeters = widthMeters
+        self.heightMeters = heightMeters
+        self.depthMeters = depthMeters
+        self.widthStdMeters = widthStdMeters
+        self.depthStdMeters = depthStdMeters
+        self.yawRadians = yawRadians
+        self.isAnchored = isAnchored
+        self.collisionStatus = collisionStatus
+        self.swingClearanceMeters = swingClearanceMeters
+        self.showSwingArc = showSwingArc
+        self.slotWidthMeters = slotWidthMeters
+    }
+}
+
 /// Builds live 3D geometric overlay lines from real growing LiDAR surface meshes + multi-shape fits:
 /// - Real surface growth edges (crease + silhouette + clean contour lines directly on scanned doors/tables/cylinders)
 /// - Hardware depth-tested occlusion via `occluderTriangleVertices`
@@ -95,7 +166,9 @@ public enum PrimitiveOverlayGeometryBuilder {
         translucentRelocalizeTint: Bool = false,
         surfaceOpticalKind: SurfaceOpticalKind = .standard,
         roomContextInstances: [RoomObjectInstance] = [],
-        arSessionFromRoomTransform: Transform4DoF = Transform4DoF()
+        arSessionFromRoomTransform: Transform4DoF = Transform4DoF(),
+        roomShellPreview: RoomShellOverlayPreview? = nil,
+        arPlacementGhost: ARPlacementGhostState? = nil
     ) -> LiveOverlayGeometry {
         var lines: [OverlayColoredVertex] = []
         var unoccludedLines: [OverlayColoredVertex] = []
@@ -112,6 +185,20 @@ public enum PrimitiveOverlayGeometryBuilder {
                 instances: roomContextInstances,
                 arFromRoom: arSessionFromRoomTransform,
                 into: &lines
+            )
+        }
+
+        // 0a2. Full-Room Scan Live Shell Wireframe
+        if let shell = roomShellPreview {
+            appendRoomShellWireframe(shell, into: &unoccludedLines, points: &points)
+        }
+
+        // 0a3. Live AR Placement Interactive Ghost (works independently of active scan selection!)
+        if let ghost = arPlacementGhost {
+            appendARPlacementGhost(
+                ghost,
+                showUncertaintyShell: showUncertaintyShell,
+                into: &unoccludedLines
             )
         }
 
@@ -476,6 +563,139 @@ public enum PrimitiveOverlayGeometryBuilder {
             ]
             for (a, b) in edges {
                 appendDashedSegment(arCorners[a], arCorners[b], color: col, dashCount: 6, into: &out)
+            }
+        }
+    }
+
+    // MARK: - Full-Room Scan Live Shell & AR Placement Ghost
+
+    private static func appendRoomShellWireframe(
+        _ shell: RoomShellOverlayPreview,
+        into out: inout [OverlayColoredVertex],
+        points: inout [OverlayColoredVertex]
+    ) {
+        let hw = shell.widthMeters * 0.5
+        let hd = shell.depthMeters * 0.5
+        let y0 = shell.floorY + 0.005
+        let y1 = shell.floorY + shell.heightMeters
+        let cx = shell.centerXZ.x
+        let cz = shell.centerXZ.y
+
+        let floorPts: [SIMD3<Float>] = [
+            SIMD3(cx - hw, y0, cz - hd),
+            SIMD3(cx + hw, y0, cz - hd),
+            SIMD3(cx + hw, y0, cz + hd),
+            SIMD3(cx - hw, y0, cz + hd),
+        ]
+        let ceilPts = floorPts.map { SIMD3<Float>($0.x, y1, $0.z) }
+
+        let floorCol = SIMD4<Float>(0.20, 0.96, 0.65, 0.95)
+        let wallCol = SIMD4<Float>(0.30, 0.85, 1.0, 0.78)
+        for i in 0..<4 {
+            let next = (i + 1) % 4
+            appendSegment(floorPts[i], floorPts[next], color: floorCol, into: &out)
+            appendDashedSegment(ceilPts[i], ceilPts[next], color: wallCol, dashCount: 10, into: &out)
+            appendSegment(floorPts[i], ceilPts[i], color: wallCol, into: &out)
+        }
+
+        // Marked doorway / window markers (bright amber vertical beacon)
+        let openCol = SIMD4<Float>(1.0, 0.78, 0.15, 0.98)
+        for p in shell.openingPositionsWorld {
+            appendSegment(p - SIMD3(0, 0.25, 0), p + SIMD3(0, 0.25, 0), color: openCol, into: &out)
+            points.append(OverlayColoredVertex(position: p, color: openCol))
+        }
+    }
+
+    private static func appendARPlacementGhost(
+        _ ghost: ARPlacementGhostState,
+        showUncertaintyShell: Bool,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        let c = cos(ghost.yawRadians)
+        let s = sin(ghost.yawRadians)
+        let axX = SIMD3<Float>(c, 0, -s)
+        let axY = SIMD3<Float>(0, 1, 0)
+        let axZ = SIMD3<Float>(s, 0, c)
+
+        let hw = max(0.03, ghost.widthMeters * 0.5)
+        let hh = max(0.03, ghost.heightMeters)
+        let hd = max(0.03, ghost.depthMeters * 0.5)
+        let base = ghost.baseCenterWorld + SIMD3<Float>(0, 0.004, 0)
+
+        func pt(_ lx: Float, _ ly: Float, _ lz: Float) -> SIMD3<Float> {
+            base + axX * lx + axY * ly + axZ * lz
+        }
+
+        let mainCol: SIMD4<Float>
+        switch ghost.collisionStatus {
+        case .pass:
+            mainCol = ghost.isAnchored ? SIMD4<Float>(0.15, 0.98, 0.50, 1.0) : SIMD4<Float>(0.25, 0.92, 1.0, 0.95)
+        case .marginalNeedsRemeasure:
+            mainCol = SIMD4<Float>(1.0, 0.78, 0.15, 1.0)
+        case .fail:
+            mainCol = SIMD4<Float>(1.0, 0.25, 0.25, 1.0)
+        case .blockedByUnknown:
+            mainCol = SIMD4<Float>(0.78, 0.42, 1.0, 1.0)
+        }
+
+        let corners: [SIMD3<Float>] = [
+            pt(-hw, 0, -hd), pt(hw, 0, -hd), pt(hw, 0, hd), pt(-hw, 0, hd),
+            pt(-hw, hh, -hd), pt(hw, hh, -hd), pt(hw, hh, hd), pt(-hw, hh, hd),
+        ]
+        let edges: [(Int, Int)] = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+        for (a, b) in edges {
+            appendSegment(corners[a], corners[b], color: mainCol, into: &out)
+        }
+
+        // Front (+Z) chevron arrow on floor so user immediately knows which side faces forward!
+        let arrowCol = SIMD4<Float>(1.0, 0.95, 0.30, 0.95)
+        appendSegment(pt(-hw * 0.3, 0.01, hd), pt(0, 0.01, hd + 0.14), color: arrowCol, into: &out)
+        appendSegment(pt(hw * 0.3, 0.01, hd), pt(0, 0.01, hd + 0.14), color: arrowCol, into: &out)
+
+        // Optional ±2σ outer uncertainty footprint on floor
+        if showUncertaintyShell {
+            let ow = hw + min(0.08, ghost.widthStdMeters * 2.0)
+            let od = hd + min(0.08, ghost.depthStdMeters * 2.0)
+            let shellCol = SIMD4<Float>(mainCol.x, mainCol.y, mainCol.z, 0.55)
+            let sc = [pt(-ow, 0.006, -od), pt(ow, 0.006, -od), pt(ow, 0.006, od), pt(-ow, 0.006, od)]
+            for i in 0..<4 {
+                appendDashedSegment(sc[i], sc[(i + 1) % 4], color: shellCol, dashCount: 8, into: &out)
+            }
+        }
+
+        // Optional articulated door / drawer swing sweep on floor (+Z)
+        if ghost.showSwingArc && ghost.swingClearanceMeters > 0.04 {
+            let sw = ghost.swingClearanceMeters
+            let swingCol = SIMD4<Float>(1.0, 0.65, 0.15, 0.90)
+            let s0 = pt(-hw, 0.01, hd)
+            let s1 = pt(hw, 0.01, hd)
+            let s2 = pt(hw, 0.01, hd + sw)
+            let s3 = pt(-hw, 0.01, hd + sw)
+            appendDashedSegment(s0, s3, color: swingCol, dashCount: 6, into: &out)
+            appendDashedSegment(s1, s2, color: swingCol, dashCount: 6, into: &out)
+            appendDashedSegment(s3, s2, color: swingCol, dashCount: 8, into: &out)
+        }
+
+        // Optional virtual slot boundary walls flanking left & right
+        if let slotW = ghost.slotWidthMeters, slotW > 0.05 {
+            let sx = slotW * 0.5
+            let wallH = hh + 0.12
+            let wallD = hd + 0.10
+            let slotCol = SIMD4<Float>(mainCol.x, mainCol.y, mainCol.z, 0.78)
+            for sign in [Float(-1.0), Float(1.0)] {
+                let x = sign * sx
+                let w0 = pt(x, 0, -wallD)
+                let w1 = pt(x, 0, wallD)
+                let w2 = pt(x, wallH, wallD)
+                let w3 = pt(x, wallH, -wallD)
+                appendDashedSegment(w0, w1, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w1, w2, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w2, w3, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w3, w0, color: slotCol, dashCount: 6, into: &out)
             }
         }
     }

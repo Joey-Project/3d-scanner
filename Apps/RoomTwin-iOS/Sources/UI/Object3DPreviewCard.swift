@@ -1,4 +1,5 @@
 import RoomTwinCore
+import SceneKit
 import SwiftUI
 import simd
 
@@ -18,45 +19,75 @@ public struct CompletedObjectReviewSheet: View {
     @State private var addToMeasuredRoom: Bool = true
     @State private var yawAngle: Float = 0.55
     @State private var pitchAngle: Float = 0.35
+    @State private var showTexturedPreview: Bool = true
     @State private var savedConfirmation: Bool = false
     @State private var exportedOBJURL: URL?
+    @State private var exportedUSDZURL: URL?
 
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 1. Interactive 3D Orbit Wireframe Viewer
-                    Object3DOrbitPreviewCanvas(
-                        shape: snapshot.shape,
-                        contourSegments: snapshot.previewContourSegments,
-                        yaw: yawAngle,
-                        pitch: pitchAngle
-                    )
-                    .frame(height: 240)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(red: 0.07, green: 0.09, blue: 0.14), Color(red: 0.03, green: 0.04, blue: 0.07)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        in: RoundedRectangle(cornerRadius: 16)
-                    )
-                    .overlay(alignment: .bottomLeading) {
-                        Text("单指拖动 360° 旋转检视 · \(snapshot.shape.detectedKind.displayName)")
-                            .font(.caption2.monospaced())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(8)
-                    }
-                    .gesture(
-                        DragGesture()
-                            .onChanged { value in
-                                yawAngle += Float(value.translation.width) * 0.0008
-                                pitchAngle = min(1.2, max(-0.9, pitchAngle + Float(value.translation.height) * 0.0008))
+                    // 1. Interactive 3D Viewer (Real Camera Baked Textures via SceneKit <-> Wireframe Compare)
+                    VStack(spacing: 6) {
+                        HStack {
+                            Picker("3D 视图", selection: $showTexturedPreview) {
+                                Text("实拍贴图 (3D)").tag(true)
+                                Text("几何线框").tag(false)
                             }
-                    )
+                            .pickerStyle(.segmented)
+                            Spacer()
+                            Text("实拍 \(snapshot.bakedTextures.observedFaces.count) 面")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.cyan)
+                        }
+
+                        ZStack(alignment: .bottomLeading) {
+                            if showTexturedPreview {
+                                SceneKitTexturedObjectView(
+                                    scene: SurfaceTextureBaker.buildTexturedScene(
+                                        shape: snapshot.shape,
+                                        primitive: snapshot.primitive,
+                                        textures: snapshot.bakedTextures,
+                                        opticalKind: surfaceOpticalKind,
+                                        showWireframeEdges: true
+                                    )
+                                )
+                            } else {
+                                Object3DOrbitPreviewCanvas(
+                                    shape: snapshot.shape,
+                                    contourSegments: snapshot.previewContourSegments,
+                                    yaw: yawAngle,
+                                    pitch: pitchAngle
+                                )
+                                .gesture(
+                                    DragGesture()
+                                        .onChanged { value in
+                                            yawAngle += Float(value.translation.width) * 0.0008
+                                            pitchAngle = min(1.2, max(-0.9, pitchAngle + Float(value.translation.height) * 0.0008))
+                                        }
+                                )
+                            }
+
+                            Text("单指拖动 360° 旋转 · 双指缩放 · \(snapshot.shape.detectedKind.displayName)")
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.55), in: Capsule())
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(8)
+                        }
+                        .frame(height: 260)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.07, green: 0.09, blue: 0.14), Color(red: 0.03, green: 0.04, blue: 0.07)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                    }
 
                     // 2. Dimensions & Uncertainty Card
                     VStack(alignment: .leading, spacing: 6) {
@@ -202,13 +233,24 @@ public struct CompletedObjectReviewSheet: View {
                         }
                         .font(.subheadline.bold())
 
-                        if let url = exportedOBJURL {
-                            ShareLink(item: url) {
-                                Label("分享 3D 模型 (.obj，可 AirDrop 到 Mac 预览)", systemImage: "square.and.arrow.up")
-                                    .frame(maxWidth: .infinity)
+                        HStack(spacing: 8) {
+                            if let usdzURL = exportedUSDZURL {
+                                ShareLink(item: usdzURL) {
+                                    Label("带贴图 3D (.usdz)", systemImage: "cube.fill")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.indigo)
+                                .font(.caption.bold())
                             }
-                            .buttonStyle(.bordered)
-                            .font(.caption.bold())
+                            if let url = exportedOBJURL {
+                                ShareLink(item: url) {
+                                    Label("几何 (.obj)", systemImage: "square.and.arrow.up")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.caption.bold())
+                            }
                         }
                     }
                     .padding(12)
@@ -242,10 +284,22 @@ public struct CompletedObjectReviewSheet: View {
                     }
                 }
                 capture.slotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
-                exportedOBJURL = capture.exportSnapshotToOBJFile(
-                    snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+                refreshExports()
             }
         }
+    }
+
+    private func refreshExports() {
+        exportedOBJURL = capture.exportSnapshotToOBJFile(
+            snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+        let scene = SurfaceTextureBaker.buildTexturedScene(
+            shape: snapshot.shape,
+            primitive: snapshot.primitive,
+            textures: snapshot.bakedTextures,
+            opticalKind: surfaceOpticalKind,
+            showWireframeEdges: false
+        )
+        exportedUSDZURL = SurfaceTextureBaker.exportTexturedUSDZ(scene: scene, name: objectName)
     }
 
     private func saveAsset() {
@@ -259,8 +313,7 @@ public struct CompletedObjectReviewSheet: View {
             capture.addSnapshotToMeasuredRoom(
                 snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
         }
-        exportedOBJURL = capture.exportSnapshotToOBJFile(
-            snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+        refreshExports()
         savedConfirmation = true
     }
 
@@ -272,6 +325,25 @@ public struct CompletedObjectReviewSheet: View {
         case .inferred, .userAssumed: return .orange
         case .unknown: return .purple
         }
+    }
+}
+
+/// Native SceneKit interactive 3D textured viewer with smooth orbit & zoom.
+private struct SceneKitTexturedObjectView: UIViewRepresentable {
+    let scene: SCNScene
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.backgroundColor = .clear
+        view.allowsCameraControl = true
+        view.autoenablesDefaultLighting = false
+        view.antialiasingMode = .multisampling4X
+        view.scene = scene
+        return view
+    }
+
+    func updateUIView(_ uiView: SCNView, context: Context) {
+        uiView.scene = scene
     }
 }
 
