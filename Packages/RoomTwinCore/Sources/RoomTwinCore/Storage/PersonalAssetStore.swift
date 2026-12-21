@@ -9,6 +9,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
     public var rigidity: ObjectRigidity
     public var isReferenceItem: Bool
     public var primitive: PrimitiveBoxState
+    public var fittedShape: FittedShapeState?
     public var articulatedSwingMeters: Double
     public var sourceBundleId: String?
     public var notes: String?
@@ -22,6 +23,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         rigidity: ObjectRigidity = .static,
         isReferenceItem: Bool = false,
         primitive: PrimitiveBoxState,
+        fittedShape: FittedShapeState? = nil,
         articulatedSwingMeters: Double = 0.0,
         sourceBundleId: String? = nil,
         notes: String? = nil,
@@ -34,6 +36,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         self.rigidity = rigidity
         self.isReferenceItem = isReferenceItem
         self.primitive = primitive
+        self.fittedShape = fittedShape
         self.articulatedSwingMeters = articulatedSwingMeters
         self.sourceBundleId = sourceBundleId
         self.notes = notes

@@ -236,7 +236,8 @@ public struct CompletedObjectReviewSheet: View {
             name: objectName,
             rigidity: rigidity,
             isReference: isReferenceItem,
-            overridePrimitive: snapshot.primitive
+            overridePrimitive: snapshot.primitive,
+            overrideShape: snapshot.shape
         )
         if ok {
             savedAssetId = targetId

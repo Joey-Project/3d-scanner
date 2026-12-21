@@ -589,6 +589,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func clearCurrentSelection() {
         meshManager.clearPaintSelection()
         markedCornersWorld.removeAll()
+        clear2DCutLine()
         geometryEngine.resetActivePrimitive()
         autoCaptureSM.reset()
         activePrimitive = nil
@@ -927,12 +928,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         rigidity: ObjectRigidity,
         isReference: Bool,
         swingMM: Double = 0,
-        overridePrimitive: PrimitiveBoxState? = nil
+        overridePrimitive: PrimitiveBoxState? = nil,
+        overrideShape: FittedShapeState? = nil
     ) -> Bool {
         guard let prim = overridePrimitive ?? activePrimitive, prim.initialized else {
             lastStatusMessage = "Scan or initialize an object first"
             return false
         }
+        let shapeToPersist = overrideShape ?? activeShape
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = cleanName.isEmpty ? "Object #\(libraryAssets.count + 1)" : cleanName
         let resolvedId = assetId ?? UUID().uuidString
@@ -945,6 +948,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             rigidity: rigidity,
             isReferenceItem: isReference,
             primitive: prim,
+            fittedShape: shapeToPersist,
             articulatedSwingMeters: max(0, swingMM) / 1000.0,
             sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent,
             createdUTC: existingCreatedUTC ?? nowUTC,
@@ -1488,7 +1492,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             let selId = selectedAssetForFitId,
             let asset = libraryAssets.first(where: { $0.id == selId })
         {
-            return (asset.primitive, nil)
+            return (asset.primitive, asset.fittedShape)
         }
         return (hasValidSelection ? activePrimitive : nil, hasValidSelection ? activeShape : nil)
     }

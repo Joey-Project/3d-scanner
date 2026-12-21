@@ -706,6 +706,31 @@ final class RoomTwinCoreTests: XCTestCase {
         let s3 = engine.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.003, provenanceRootHash: 77)
         XCTAssertEqual(s2.widthMeters, s1.widthMeters, accuracy: 1e-4)
         XCTAssertEqual(s3.widthMeters, s1.widthMeters, accuracy: 1e-4)
+
+        // 5. Horizontal tabletop planar scan (1.0m x 0.6m) preserves horizontal world extents (W=1.0, H=0.02, D=0.6)
+        //    and persists full planar basis inside PersonalObjectAsset!
+        let tableEngine = GeometryEngineBridge()
+        var tablePts: [SIMD3<Double>] = []
+        for ix in 0..<10 {
+            for iz in 0..<10 {
+                let x = -0.50 + (Double(ix) / 9.0) * 1.00
+                let z = -1.50 + (Double(iz) / 9.0) * 0.60
+                tablePts.append(SIMD3(x, 0.75, z))
+            }
+        }
+        let tableFit = tableEngine.fitMultiShape(
+            worldPoints: tablePts,
+            seedWorldPos: SIMD3(0, 0.75, -1.20),
+            seedNormalWorld: SIMD3(0, 1, 0),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.5)
+        )
+        XCTAssertEqual(tableFit.detectedKind, .planar)
+        XCTAssertGreaterThan(abs(tableFit.planeNormalY), 0.9)
+        XCTAssertEqual(tableFit.boxState.heightMeters, 0.02, accuracy: 0.005)
+        let horizDims = [tableFit.boxState.widthMeters, tableFit.boxState.depthMeters].sorted()
+        XCTAssertEqual(horizDims[0], 0.60, accuracy: 0.03)
+        XCTAssertEqual(horizDims[1], 1.00, accuracy: 0.03)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

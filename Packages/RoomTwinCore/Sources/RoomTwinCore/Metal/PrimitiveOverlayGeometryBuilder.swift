@@ -152,6 +152,19 @@ public enum PrimitiveOverlayGeometryBuilder {
                     translucentTint: translucentRelocalizeTint,
                     into: &unoccludedLines
                 )
+                if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
+                    let primBox = primitive ?? shape.boxState
+                    appendVirtualSlotWalls(
+                        center: SIMD3<Float>(Float(primBox.centerX), Float(primBox.centerY), Float(primBox.centerZ)),
+                        yaw: Float(primBox.yawRadians),
+                        gravityRot: gravityLevelRotation,
+                        slotW: Float(slotW),
+                        hy: Float(max(0.15, primBox.heightMeters * 0.5)),
+                        hz: Float(max(0.15, primBox.depthMeters * 0.5)),
+                        decision: virtualSlotDecision,
+                        into: &unoccludedLines
+                    )
+                }
                 return LiveOverlayGeometry(
                     lineVertices: lines,
                     overlayUnoccludedLineVertices: unoccludedLines,

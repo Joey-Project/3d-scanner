@@ -1304,14 +1304,45 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
 
     // Keep internal box primitive synchronized so Edit / Face Hypothesis / Ruler / 4-State Fit always stay live!
     const double effStd = std::max(0.0025, noise / std::sqrt(std::max(1.0, static_cast<double>(pointCount) / 24.0)));
+    const bool isHorizontalPlanar = (chosen == ShapeKind::Planar && std::abs(planeN.y) >= 0.5);
     if (chosen == ShapeKind::Cylinder) {
         const double diam = 2.0 * cylRadius;
         initializeActivePrimitive({cylCx, boxCenterWorld.y, cylCz}, boxYaw, {diam, boxH, diam});
     } else if (chosen == ShapeKind::Planar) {
-        const double pYaw = std::atan2(planeN.x, planeN.z);
-        // Planar surface (e.g. closed door): do not fabricate a thickness/depth — back face is Unknown until observed
-        // or entered!
-        initializeActivePrimitive(planeCenterWorld, pYaw, {planeW, planeH, 0.02});
+        if (isHorizontalPlanar) {
+            // Horizontal / steeply tilted plane (e.g. tabletop, shelf, floor): align yaw to planeU in XZ
+            // and project the actual planar rectangle into world-aligned bounding extents rather than
+            // collapsing it into a vertical wall primitive!
+            const double uHorizLen = std::hypot(planeU.x, planeU.z);
+            const double pYaw = (uHorizLen > 1e-6) ? std::atan2(-planeU.z, planeU.x) : std::atan2(-planeV.z, planeV.x);
+            const double cy = std::cos(pYaw);
+            const double sy = std::sin(pYaw);
+            double minLX = 1e9, maxLX = -1e9, minLY = 1e9, maxLY = -1e9, minLZ = 1e9, maxLZ = -1e9;
+            for (double su : {-0.5 * planeW, 0.5 * planeW}) {
+                for (double sv : {-0.5 * planeH, 0.5 * planeH}) {
+                    const Vec3d d{planeU.x * su + planeV.x * sv, planeU.y * su + planeV.y * sv,
+                                  planeU.z * su + planeV.z * sv};
+                    const double lx = cy * d.x - sy * d.z;
+                    const double ly = d.y;
+                    const double lz = sy * d.x + cy * d.z;
+                    minLX = std::min(minLX, lx);
+                    maxLX = std::max(maxLX, lx);
+                    minLY = std::min(minLY, ly);
+                    maxLY = std::max(maxLY, ly);
+                    minLZ = std::min(minLZ, lz);
+                    maxLZ = std::max(maxLZ, lz);
+                }
+            }
+            const double extX = std::max(0.02, maxLX - minLX);
+            const double extY = std::max(0.02, maxLY - minLY);
+            const double extZ = std::max(0.02, maxLZ - minLZ);
+            initializeActivePrimitive(planeCenterWorld, pYaw, {extX, extY, extZ});
+        } else {
+            const double pYaw = std::atan2(planeN.x, planeN.z);
+            // Vertical planar surface (e.g. closed door): do not fabricate a thickness/depth — back face is Unknown
+            // until observed or entered!
+            initializeActivePrimitive(planeCenterWorld, pYaw, {planeW, planeH, 0.02});
+        }
     } else {
         initializeActivePrimitive(boxCenterWorld, boxYaw, {boxW, boxH, boxD});
     }
@@ -1360,9 +1391,10 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         (chosen == ShapeKind::Planar) || (isSinglePlanarSurface && !hasOpposingDepthFaces);
 
     if (isUnobservedSingleSurface) {
-        // Closed door / single-face scan: opposite face depth has zero physical observation!
-        impl_->faces[5].observability = FaceObservabilityCode::Unknown;
-        impl_->faces[5].hypothesis = FaceHypothesisCode::UnboundedUnknown;
+        // Closed door / tabletop single-face scan: opposite face thickness has zero physical observation!
+        const int hiddenFaceIdx = isHorizontalPlanar ? (planeN.y >= 0.0 ? 3 : 2) : 5;
+        impl_->faces[hiddenFaceIdx].observability = FaceObservabilityCode::Unknown;
+        impl_->faces[hiddenFaceIdx].hypothesis = FaceHypothesisCode::UnboundedUnknown;
     }
 
     // Restore authoritative scale calibration, manual dimensions, and user face hypotheses across refits!
@@ -1451,8 +1483,12 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                     finalPlaneW = measuredSpan;
                     finalCylRadius = 0.5 * measuredSpan;
                 } else if (a == 1) {
-                    finalPlaneH = measuredSpan;
+                    if (!isHorizontalPlanar) {
+                        finalPlaneH = measuredSpan;
+                    }
                     finalCylHeight = measuredSpan;
+                } else if (a == 2 && isHorizontalPlanar) {
+                    finalPlaneH = measuredSpan;
                 }
             }
         }
@@ -1479,7 +1515,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.planeWidthMeters = finalPlaneW;
     snap.planeHeightMeters = finalPlaneH;
     snap.planeWidthStdMeters = snap.boxSnapshot.widthStdMeters;
-    snap.planeHeightStdMeters = snap.boxSnapshot.heightStdMeters;
+    snap.planeHeightStdMeters = isHorizontalPlanar ? snap.boxSnapshot.depthStdMeters : snap.boxSnapshot.heightStdMeters;
     snap.planeThicknessMeters = planeThick;
     snap.planeRmsMeters = planeRms;
 
