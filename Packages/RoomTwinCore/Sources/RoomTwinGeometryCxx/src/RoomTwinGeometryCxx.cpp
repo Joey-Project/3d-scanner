@@ -519,15 +519,14 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyManualDimension(int32_t axis, do
     negFace.minStdFloor = std::min(negFace.minStdFloor, stdEach);
     posFace.observability = FaceObservabilityCode::UserMeasured;
     negFace.observability = FaceObservabilityCode::UserMeasured;
-    // Clear any superseded UnboundedUnknown hypothesis on this measured axis (e.g. supplying depth on a closed door).
-    if (posFace.hypothesis == FaceHypothesisCode::UnboundedUnknown) {
-        posFace.hypothesis = FaceHypothesisCode::FlatDefault;
-        posFace.hypothesisOffset = 0.0;
-    }
-    if (negFace.hypothesis == FaceHypothesisCode::UnboundedUnknown) {
-        negFace.hypothesis = FaceHypothesisCode::FlatDefault;
-        negFace.hypothesisOffset = 0.0;
-    }
+    // Clear any superseded face hypothesis/offset on this authoritative measured axis so the physical span equals
+    // measuredMeters.
+    posFace.hypothesis = FaceHypothesisCode::FlatDefault;
+    posFace.hypothesisOffset = 0.0;
+    posFace.userAuthoredHypothesis = false;
+    negFace.hypothesis = FaceHypothesisCode::FlatDefault;
+    negFace.hypothesisOffset = 0.0;
+    negFace.userAuthoredHypothesis = false;
     return impl_->buildSnapshot();
 }
 
