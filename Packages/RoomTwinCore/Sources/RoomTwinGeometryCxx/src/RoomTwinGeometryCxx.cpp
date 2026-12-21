@@ -1346,21 +1346,72 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     } else {
         initializeActivePrimitive(boxCenterWorld, boxYaw, {boxW, boxH, boxD});
     }
-    // Propagate realistic observation counts & observability from camera view direction.
+    // Measure genuine 2D surface evidence on each of the 6 primitive faces so camera motion alone
+    // can NEVER fabricate Observed confidence on unscanned faces (e.g. edge points of an adjacent face).
+    const double cY = std::cos(impl_->yawRadians);
+    const double sY = std::sin(impl_->yawRadians);
+    const double spans[3] = {
+        std::max(0.01, impl_->faces[0].coordinate - impl_->faces[1].coordinate),
+        std::max(0.01, impl_->faces[2].coordinate - impl_->faces[3].coordinate),
+        std::max(0.01, impl_->faces[4].coordinate - impl_->faces[5].coordinate),
+    };
+    int32_t faceSupportCount[6] = {};
+    double faceMinOrth1[6], faceMaxOrth1[6], faceMinOrth2[6], faceMaxOrth2[6];
+    for (int i = 0; i < 6; ++i) {
+        faceMinOrth1[i] = faceMinOrth2[i] = 1e9;
+        faceMaxOrth1[i] = faceMaxOrth2[i] = -1e9;
+    }
+    for (int32_t k = 0; k < pointCount; ++k) {
+        const double dx = worldPoints[k].x - impl_->anchorOriginWorld.x;
+        const double dy = worldPoints[k].y - impl_->anchorOriginWorld.y;
+        const double dz = worldPoints[k].z - impl_->anchorOriginWorld.z;
+        const double loc[3] = {cY * dx - sY * dz, dy, sY * dx + cY * dz};
+        for (int a = 0; a < 3; ++a) {
+            const int b1 = (a + 1) % 3;
+            const int b2 = (a + 2) % 3;
+            const double slabTol = std::min(0.025, std::max(0.008, 0.15 * spans[a]));
+            for (int side = 0; side < 2; ++side) {
+                const int fIdx = a * 2 + side;
+                if (std::abs(loc[a] - impl_->faces[fIdx].coordinate) <= slabTol) {
+                    faceSupportCount[fIdx] += 1;
+                    faceMinOrth1[fIdx] = std::min(faceMinOrth1[fIdx], loc[b1]);
+                    faceMaxOrth1[fIdx] = std::max(faceMaxOrth1[fIdx], loc[b1]);
+                    faceMinOrth2[fIdx] = std::min(faceMinOrth2[fIdx], loc[b2]);
+                    faceMaxOrth2[fIdx] = std::max(faceMaxOrth2[fIdx], loc[b2]);
+                }
+            }
+        }
+    }
+    bool faceHasSurfaceEvidence[6] = {};
+    for (int a = 0; a < 3; ++a) {
+        const int b1 = (a + 1) % 3;
+        const int b2 = (a + 2) % 3;
+        for (int side = 0; side < 2; ++side) {
+            const int fIdx = a * 2 + side;
+            if (faceSupportCount[fIdx] < 4) {
+                continue;
+            }
+            const double span1 = faceMaxOrth1[fIdx] - faceMinOrth1[fIdx];
+            const double span2 = faceMaxOrth2[fIdx] - faceMinOrth2[fIdx];
+            const bool ok1 = (spans[b1] < 0.04) || (span1 >= std::max(0.02, 0.15 * spans[b1]));
+            const bool ok2 = (spans[b2] < 0.04) || (span2 >= std::max(0.02, 0.15 * spans[b2]));
+            faceHasSurfaceEvidence[fIdx] = ok1 && ok2;
+        }
+    }
+
+    // Propagate realistic observation counts & observability ONLY where both visibility AND surface evidence exist!
     const Vec3d viewFromBox =
         normalizeVec({cameraWorldPos.x - impl_->anchorOriginWorld.x, cameraWorldPos.y - impl_->anchorOriginWorld.y,
                       cameraWorldPos.z - impl_->anchorOriginWorld.z});
     const std::array<Vec3d, 6> localNormals{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
-    const double cY = std::cos(impl_->yawRadians);
-    const double sY = std::sin(impl_->yawRadians);
     for (int i = 0; i < 6; ++i) {
         const Vec3d wn{cY * localNormals[i].x + sY * localNormals[i].z, localNormals[i].y,
                        -sY * localNormals[i].x + cY * localNormals[i].z};
         const bool vis = dotVec(wn, viewFromBox) > 0.15;
-        if (vis) {
+        if (vis && faceHasSurfaceEvidence[i]) {
             impl_->faces[i].observability = FaceObservabilityCode::Observed;
             impl_->faces[i].information = 1.0 / (effStd * effStd);
-            impl_->faces[i].observationCount = std::max(1, pointCount / 20);
+            impl_->faces[i].observationCount = std::max(1, faceSupportCount[i]);
         } else if (hadPriorPrimitive && priorFaces[i].observability == FaceObservabilityCode::Observed) {
             // Retain previously observed face evidence as the camera orbits around to the opposite side!
             impl_->faces[i].observability = FaceObservabilityCode::Observed;
@@ -1531,7 +1582,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     switch (chosen) {
     case ShapeKind::Planar:
         snap.centerWorld = planeCenterWorld;
-        snap.yawRadians = std::atan2(planeN.x, planeN.z);
+        snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = finalPlaneW;
         snap.heightMeters = finalPlaneH;
         // Single-sided planar surface (e.g. closed door): depth is unobserved, never fabricated!

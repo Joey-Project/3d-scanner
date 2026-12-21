@@ -508,7 +508,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         overrideDepthStd: Double? = nil
     ) {
         guard var shape = activeShape, shape.initialized, prim.initialized else { return }
-        let oldYaw = shape.yawRadians
+        let oldYaw = shape.boxState.yawRadians
         shape.boxState = prim
         shape.centerX = prim.centerWorld.x
         shape.centerY = prim.centerWorld.y

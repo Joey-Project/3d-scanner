@@ -731,6 +731,38 @@ final class RoomTwinCoreTests: XCTestCase {
         let horizDims = [tableFit.boxState.widthMeters, tableFit.boxState.depthMeters].sorted()
         XCTAssertEqual(horizDims[0], 0.60, accuracy: 0.03)
         XCTAssertEqual(horizDims[1], 1.00, accuracy: 0.03)
+        XCTAssertEqual(tableFit.yawRadians, tableFit.boxState.yawRadians, accuracy: 1e-6)
+
+        // 6. Camera movement alone without real surface points on opposite faces must NEVER fabricate Observed confidence!
+        let partialEngine = GeometryEngineBridge()
+        var partialPts: [SIMD3<Double>] = []
+        for iu in 0..<8 {
+            for iv in 0..<8 {
+                let u = Double(iu) / 7.0
+                let v = Double(iv) / 7.0
+                // Front (+Z) face only
+                partialPts.append(SIMD3(-0.30 + u * 0.60, -0.40 + v * 0.80, -1.00))
+                // Right (+X) face only
+                partialPts.append(SIMD3(0.30, -0.40 + v * 0.80, -1.40 + u * 0.40))
+            }
+        }
+        let fitFrontRight = partialEngine.fitMultiShape(
+            worldPoints: partialPts,
+            seedWorldPos: SIMD3(0, 0, -1.2),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(1.0, 0.1, 0.2)
+        )
+        let fitMovedCam = partialEngine.fitMultiShape(
+            worldPoints: partialPts,
+            seedWorldPos: SIMD3(0, 0, -1.2),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(-1.2, 0.1, -2.6)
+        )
+        // Left (-X) and Back (-Z) have zero real surface points, so width uncertainty must remain high (~35mm), not ~3.5mm!
+        XCTAssertGreaterThan(fitMovedCam.widthStdMeters, 0.025)
+        XCTAssertGreaterThanOrEqual(fitMovedCam.widthStdMeters, fitFrontRight.widthStdMeters - 0.005)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {
