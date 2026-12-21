@@ -270,6 +270,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var selectedSeedWorldNormal: SIMD3<Float>?
     private var supportPlaneYWorld: Double?
     private var active2DCutPredicate: ((SIMD3<Double>) -> Bool)?
+    private var rulerFirstEndpointWorld: SIMD3<Double>?
     private var simOrbitPhase: Float = 0.35
     private var simViewStepIndex: Int = 0
 
@@ -802,7 +803,18 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
 
         guard points.count >= 8 else {
-            if scopingMode == .brush && paintedSurfaceCount > 0 {
+            if scopingMode == .brush && paintedSurfaceCount == 0 {
+                // User erased the entire brush selection: invalidate fitted shape/primitive & reset engine constraints!
+                geometryEngine.resetActivePrimitive()
+                activePrimitive = nil
+                activeShape = nil
+                selectedSeedWorldPos = nil
+                selectedSeedWorldNormal = nil
+                liveSampledWorldPoints.removeAll()
+                latestROIPointsDouble.removeAll()
+                convergenceBanner = nil
+                lastStatusMessage = "已清空选区 — 按住按钮涂抹目标表面"
+            } else if scopingMode == .brush && paintedSurfaceCount > 0 {
                 lastStatusMessage = "继续移动手机扫出更多表面并涂抹..."
             }
             return
@@ -873,10 +885,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         lastStatusMessage = "Applied manual ruler constraint (\(label))"
     }
 
-    /// Saves the currently scanned single object directly into the user's lightweight personal library.
+    /// Saves a scanned object (explicit reviewed snapshot primitive or live activePrimitive) into the personal library.
     @discardableResult
-    public func saveActiveObjectToLibrary(name: String, rigidity: ObjectRigidity, isReference: Bool, swingMM: Double = 0) -> Bool {
-        guard let prim = activePrimitive, prim.initialized else {
+    public func saveActiveObjectToLibrary(
+        name: String,
+        rigidity: ObjectRigidity,
+        isReference: Bool,
+        swingMM: Double = 0,
+        overridePrimitive: PrimitiveBoxState? = nil
+    ) -> Bool {
+        guard let prim = overridePrimitive ?? activePrimitive, prim.initialized else {
             lastStatusMessage = "Scan or initialize an object first"
             return false
         }
@@ -976,30 +994,36 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func clearRulerMeasurement() {
         rulerTapScreenPoints.removeAll()
+        rulerFirstEndpointWorld = nil
         rulerEndpointsWorld = nil
         latestRulerSolution = nil
     }
 
     /// Handles a normalized screen tap (0..1, 0..1) in Ruler Calibration mode:
-    /// unprojects via LiDAR depth (or active object front plane fallback) and solves thickness-compensated scale.
+    /// unprojects each endpoint IMMEDIATELY on its own tap frame so camera motion between tap A and tap B cannot corrupt A!
     public func handleRulerScreenTap(normalizedPoint: CGPoint) {
         guard let tool = selectedCalibrationTool else { return }
         if rulerTapScreenPoints.count >= 2 {
             clearRulerMeasurement()
         }
+
+        guard let worldPt = unprojectNormalizedScreenPoint(normalizedPoint) else {
+            lastStatusMessage = "Could not unproject ruler endpoint — move closer"
+            return
+        }
         rulerTapScreenPoints.append(normalizedPoint)
 
         if rulerTapScreenPoints.count == 1 {
+            rulerFirstEndpointWorld = worldPt
             lastStatusMessage = "Ruler point A set — tap opposite end of \(tool.name)"
             return
         }
 
-        let pA = unprojectNormalizedScreenPoint(rulerTapScreenPoints[0])
-        let pB = unprojectNormalizedScreenPoint(rulerTapScreenPoints[1])
-        guard let pA, let pB else {
-            lastStatusMessage = "Could not unproject ruler endpoints — move closer"
+        guard let pA = rulerFirstEndpointWorld else {
+            clearRulerMeasurement()
             return
         }
+        let pB = worldPt
         rulerEndpointsWorld = (pA, pB)
         let camPos = currentCameraWorldPosition()
         if let sol = RulerCalibrationSolver.solve(
@@ -1545,7 +1569,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.meshManager.upsert(meshAnchors: box.anchors)
             self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
-            if self.hasValidSelection {
+            if self.hasValidSelection && self.workflowStage != .completed {
                 self.refitSelectedSurfaceFromLiveMesh()
             }
         }
@@ -1559,7 +1583,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.meshManager.upsert(meshAnchors: box.anchors)
             self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
-            if self.hasValidSelection {
+            if self.hasValidSelection && self.workflowStage != .completed {
                 self.refitSelectedSurfaceFromLiveMesh()
             }
         }

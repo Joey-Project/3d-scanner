@@ -223,7 +223,8 @@ public struct CompletedObjectReviewSheet: View {
         let ok = capture.saveActiveObjectToLibrary(
             name: objectName,
             rigidity: rigidity,
-            isReference: isReferenceItem
+            isReference: isReferenceItem,
+            overridePrimitive: snapshot.primitive
         )
         savedConfirmation = ok
         saveErrorMessage = ok ? nil : "保存失败，请检查设备存储空间后重试（当前成品已保留）"

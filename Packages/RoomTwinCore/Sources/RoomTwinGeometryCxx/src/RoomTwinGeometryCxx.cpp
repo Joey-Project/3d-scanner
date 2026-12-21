@@ -82,6 +82,7 @@ struct FaceAccumulator {
     double hypothesisOffset = 0.0;
     int32_t observationCount = 0;
     double minStdFloor = 0.0015; // LiDAR+RGB single-object floor without ruler
+    bool userAuthoredHypothesis = false;
 
     double stdDev() const {
         const double raw = 1.0 / std::sqrt(std::max(information, 1e-6));
@@ -538,6 +539,7 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::setFaceHypothesis(FaceIndex face, Fac
     const int idx = std::clamp(static_cast<int>(face), 0, 5);
     auto& f = impl_->faces[idx];
     f.hypothesis = hypothesis;
+    f.userAuthoredHypothesis = true;
     switch (hypothesis) {
     case FaceHypothesisCode::FlatDefault:
         f.hypothesisOffset = 0.0;
@@ -1111,13 +1113,27 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     const double aniso = std::hypot(cxx - czz, 2.0 * cxz);
     if (aniso > 1e-4 * (cxx + czz + 1e-9)) {
         const double baseYaw = -0.5 * std::atan2(2.0 * cxz, cxx - czz);
-        double bestDot = -2.0;
-        for (int k = 0; k < 4; ++k) {
-            const double cand = baseYaw + k * (0.5 * M_PI);
-            const double d = std::sin(cand) * camDx + std::cos(cand) * camDz;
-            if (d > bestDot) {
-                bestDot = d;
-                boxYaw = cand;
+        if (impl_->primitiveInitialized) {
+            // Preserve the established physical X/Z axes across keyframes when the camera orbits around the object!
+            const double priorYaw = impl_->yawRadians;
+            double bestCos = -2.0;
+            for (int k = 0; k < 4; ++k) {
+                const double cand = baseYaw + k * (0.5 * M_PI);
+                const double align = std::cos(cand - priorYaw);
+                if (align > bestCos) {
+                    bestCos = align;
+                    boxYaw = cand;
+                }
+            }
+        } else {
+            double bestDot = -2.0;
+            for (int k = 0; k < 4; ++k) {
+                const double cand = baseYaw + k * (0.5 * M_PI);
+                const double d = std::sin(cand) * camDx + std::cos(cand) * camDz;
+                if (d > bestDot) {
+                    bestDot = d;
+                    boxYaw = cand;
+                }
             }
         }
     }
@@ -1311,13 +1327,13 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             finalCylRadius *= priorScaleFactor;
             finalCylHeight *= priorScaleFactor;
         }
-        // Restore explicit user face hypotheses (e.g. UnboundedUnknown / Protruding / Recessed / UserAssumed)
+        // Restore ONLY explicit user-authored face hypotheses; automatic missing-evidence unknown markers
+        // are allowed to resolve naturally as new surfaces are observed!
         for (int i = 0; i < 6; ++i) {
-            if (priorFaces[i].observability == FaceObservabilityCode::UserAssumed ||
-                priorFaces[i].hypothesis != FaceHypothesisCode::FlatDefault ||
-                std::abs(priorFaces[i].hypothesisOffset) > 1e-6) {
+            if (priorFaces[i].userAuthoredHypothesis) {
                 impl_->faces[i].hypothesis = priorFaces[i].hypothesis;
                 impl_->faces[i].hypothesisOffset = priorFaces[i].hypothesisOffset;
+                impl_->faces[i].userAuthoredHypothesis = true;
                 if (priorFaces[i].observability == FaceObservabilityCode::UserAssumed ||
                     priorFaces[i].observability == FaceObservabilityCode::Unknown) {
                     impl_->faces[i].observability = priorFaces[i].observability;
@@ -1706,18 +1722,20 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
     }
 
-    // Write refined scaled coordinates & marginal face precisions back into the active primitive.
+    // Write refined scaled coordinates & full propagated dimensional variance (including scale uncertainty
+    // and cross-face covariance from dimCov) back into the active primitive so downstream slot fit matches report!
     for (int a = 0; a < 3; ++a) {
         const double mid = 0.5 * (x[a * 2] + x[a * 2 + 1]);
         const double scaledHalf = std::max(0.01, 0.5 * x[6] * (x[a * 2] - x[a * 2 + 1]));
         impl_->faces[a * 2].coordinate = mid + scaledHalf;
         impl_->faces[a * 2 + 1].coordinate = mid - scaledHalf;
-        const double varPos = std::max(1e-8, cov[a * 2][a * 2]);
-        const double varNeg = std::max(1e-8, cov[a * 2 + 1][a * 2 + 1]);
-        impl_->faces[a * 2].information = 1.0 / varPos;
-        impl_->faces[a * 2 + 1].information = 1.0 / varNeg;
-        impl_->faces[a * 2].minStdFloor = std::min(impl_->faces[a * 2].minStdFloor, std::sqrt(varPos));
-        impl_->faces[a * 2 + 1].minStdFloor = std::min(impl_->faces[a * 2 + 1].minStdFloor, std::sqrt(varNeg));
+        // buildSnapshot computes axisStd = hypot(posStd, negStd); set each face's variance to 0.5 * dimCov[a][a]!
+        const double perFaceVar = std::max(1e-8, 0.5 * dimCov[a][a]);
+        const double perFaceStd = std::sqrt(perFaceVar);
+        impl_->faces[a * 2].information = 1.0 / perFaceVar;
+        impl_->faces[a * 2 + 1].information = 1.0 / perFaceVar;
+        impl_->faces[a * 2].minStdFloor = perFaceStd;
+        impl_->faces[a * 2 + 1].minStdFloor = perFaceStd;
     }
     impl_->appliedScaleFactor *= x[6];
     for (const auto& s : uniqueScales) {

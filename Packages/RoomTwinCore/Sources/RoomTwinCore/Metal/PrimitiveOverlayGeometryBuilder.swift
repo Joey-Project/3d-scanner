@@ -316,10 +316,11 @@ public enum PrimitiveOverlayGeometryBuilder {
                     break
                 case .dashed:
                     let backCol = SIMD4<Float>(color.x, color.y, color.z, 0.42)
-                    appendDashedSegment(c[iA], c[iB], color: backCol, dashCount: 7, into: &lines)
+                    // Route dashed rear box edges through unoccludedLines so foreground LiDAR mesh depth doesn't hide them!
+                    appendDashedSegment(c[iA], c[iB], color: backCol, dashCount: 7, into: &unoccludedLines)
                 case .xray:
                     let backCol = SIMD4<Float>(color.x, color.y, color.z, 0.32)
-                    appendSegment(c[iA], c[iB], color: backCol, into: &lines)
+                    appendSegment(c[iA], c[iB], color: backCol, into: &unoccludedLines)
                 }
             }
         }
