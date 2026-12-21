@@ -69,8 +69,8 @@ public enum VisualReferenceDetector {
         guard let results = request.results, !results.isEmpty else { return nil }
         guard let depthMap = frame.sceneDepth?.depthMap else { return nil }
 
-        // Portrait UI display transform inverse maps portrait screen points -> landscape sensor buffer coords.
-        let dispInv = frame.displayTransform(for: .portrait, viewportSize: viewportSize).inverted()
+        // Forward displayTransform maps landscape-right sensor normalized coords -> portrait viewport UI normalized coords.
+        let dispForward = frame.displayTransform(for: .portrait, viewportSize: viewportSize)
         let intrinsics = frame.camera.intrinsics
         let imgRes = frame.camera.imageResolution
 
@@ -81,8 +81,13 @@ public enum VisualReferenceDetector {
         let dH = CVPixelBufferGetHeight(depthMap)
         let dRow = CVPixelBufferGetBytesPerRow(depthMap)
 
-        func unprojectPortraitNorm(_ uiPt: CGPoint) -> SIMD3<Double>? {
-            let sensorPt = uiPt.applying(dispInv)
+        // Vision runs with `.right` orientation (90° CW from landscape-right sensor image) and bottom-left origin:
+        // Portrait top-left (px, py) = (vx, 1 - vy); inverse 90° CW into landscape sensor top-left is (sx = py, sy = 1 - px) = (1 - vy, 1 - vx).
+        func visionPointToSensor(_ vPt: CGPoint) -> CGPoint {
+            CGPoint(x: 1.0 - vPt.y, y: 1.0 - vPt.x)
+        }
+
+        func unprojectSensorNorm(_ sensorPt: CGPoint) -> SIMD3<Double>? {
             guard sensorPt.x >= 0, sensorPt.x <= 1, sensorPt.y >= 0, sensorPt.y <= 1 else { return nil }
             let px = min(dW - 1, max(0, Int(sensorPt.x * CGFloat(dW))))
             let py = min(dH - 1, max(0, Int(sensorPt.y * CGFloat(dH))))
@@ -97,16 +102,15 @@ public enum VisualReferenceDetector {
         }
 
         for obs in results.sorted(by: { $0.confidence > $1.confidence }) {
-            // Vision coordinates have origin at bottom-left; flip Y to UI top-left.
-            let tl = CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y)
-            let tr = CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y)
-            let br = CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y)
-            let bl = CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y)
+            let sTL = visionPointToSensor(obs.topLeft)
+            let sTR = visionPointToSensor(obs.topRight)
+            let sBR = visionPointToSensor(obs.bottomRight)
+            let sBL = visionPointToSensor(obs.bottomLeft)
 
-            guard let wTL = unprojectPortraitNorm(tl),
-                let wTR = unprojectPortraitNorm(tr),
-                let wBR = unprojectPortraitNorm(br),
-                let wBL = unprojectPortraitNorm(bl)
+            guard let wTL = unprojectSensorNorm(sTL),
+                let wTR = unprojectSensorNorm(sTR),
+                let wBR = unprojectSensorNorm(sBR),
+                let wBL = unprojectSensorNorm(sBL)
             else {
                 continue
             }
@@ -121,8 +125,10 @@ public enum VisualReferenceDetector {
 
             let aspect = min(avgHoriz, avgVert) / max(avgHoriz, avgVert)
             let (endA, endB) = avgHoriz >= avgVert ? (wTL, wTR) : (wTL, wBL)
+            // Apply ARKit's displayTransform so UI corner pins accurately match viewport cropping!
+            let uiCorners = [sTL, sTR, sBR, sBL].map { $0.applying(dispForward) }
             return DetectedReferenceQuad(
-                cornersNormalizedUI: [tl, tr, br, bl],
+                cornersNormalizedUI: uiCorners,
                 longEdgeWorldA: endA,
                 longEdgeWorldB: endB,
                 confidence: obs.confidence,

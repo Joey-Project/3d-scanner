@@ -648,6 +648,57 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
     if (!impl_->primitiveInitialized || !worldPoints || pointCount <= 0) {
         return out;
     }
+
+    // For a planar single-surface fit (e.g. closed door or wall), evaluate flatness directly against
+    // the fitted surface plane rather than the placeholder 30 mm bounding-box front face!
+    if (impl_->activeShape.initialized &&
+        (impl_->activeShape.detectedKind == ShapeKind::Planar || !impl_->activeShape.depthObserved) &&
+        (face == FaceIndex::FrontPosZ || face == FaceIndex::BackNegZ)) {
+        const Vec3d& c = impl_->activeShape.centerWorld;
+        const Vec3d& n = impl_->activeShape.planeNormalWorld;
+        const Vec3d& u = impl_->activeShape.planeAxisUWorld;
+        const Vec3d& v = impl_->activeShape.planeAxisVWorld;
+        const double halfW = 0.5 * impl_->activeShape.planeWidthMeters + 0.04;
+        const double halfH = 0.5 * impl_->activeShape.planeHeightMeters + 0.04;
+        constexpr double kSlab = 0.08;
+
+        double sumSq = 0.0;
+        double maxProtrusion = 0.0;
+        double maxRecess = 0.0;
+        int32_t count = 0;
+        const double sign = (face == FaceIndex::BackNegZ) ? -1.0 : 1.0;
+
+        for (int32_t i = 0; i < pointCount; ++i) {
+            const Vec3d d{worldPoints[i].x - c.x, worldPoints[i].y - c.y, worldPoints[i].z - c.z};
+            const double pu = d.x * u.x + d.y * u.y + d.z * u.z;
+            const double pv = d.x * v.x + d.y * v.y + d.z * v.z;
+            if (std::abs(pu) > halfW || std::abs(pv) > halfH) {
+                continue;
+            }
+            const double residual = sign * (d.x * n.x + d.y * n.y + d.z * n.z);
+            if (std::abs(residual) > kSlab) {
+                continue;
+            }
+            if (residual > maxProtrusion) {
+                maxProtrusion = residual;
+            }
+            if (residual < maxRecess) {
+                maxRecess = residual;
+            }
+            sumSq += residual * residual;
+            count += 1;
+        }
+        out.sampleCount = count;
+        if (count > 0) {
+            out.maxProtrusionMeters = maxProtrusion;
+            out.maxRecessMeters = std::abs(maxRecess);
+            out.rmsMeters = std::sqrt(sumSq / static_cast<double>(count));
+            out.hasSignificantBump =
+                (out.maxProtrusionMeters >= 0.006 || out.maxRecessMeters >= 0.006 || out.rmsMeters >= 0.004);
+        }
+        return out;
+    }
+
     const int idx = std::clamp(static_cast<int>(face), 0, 5);
     const double xMax = impl_->faces[0].coordinate;
     const double xMin = impl_->faces[1].coordinate;
@@ -1173,6 +1224,16 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         }
     }
 
+    // Snapshot authoritative user refinements (manual ruler dimensions, scale calibration, face hypotheses)
+    // BEFORE re-fitting from updated mesh points so auto/manual keyframes NEVER wipe user refinements!
+    const bool hadPriorPrimitive = impl_->primitiveInitialized;
+    const std::array<FaceAccumulator, 6> priorFaces = impl_->faces;
+    const double priorScaleFactor = impl_->appliedScaleFactor;
+    const std::set<int32_t> priorScaleProvenances = impl_->appliedScaleProvenances;
+    const int32_t priorScaleHash = impl_->scaleProvenanceHash;
+    const int32_t priorFusedFrames = impl_->fusedFrameCount;
+    const std::set<int32_t> priorViewBins = impl_->visitedViewBins;
+
     // Keep internal box primitive synchronized so Edit / Face Hypothesis / Ruler / 4-State Fit always stay live!
     const double effStd = std::max(0.0025, noise / std::sqrt(std::max(1.0, static_cast<double>(pointCount) / 24.0)));
     if (chosen == ShapeKind::Cylinder) {
@@ -1212,7 +1273,70 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         impl_->faces[5].observability = FaceObservabilityCode::Unknown;
         impl_->faces[5].hypothesis = FaceHypothesisCode::UnboundedUnknown;
     }
-    impl_->fusedFrameCount = std::max(1, impl_->fusedFrameCount + 1);
+
+    // Restore authoritative scale calibration, manual dimensions, and user face hypotheses across refits!
+    double finalPlaneW = planeW;
+    double finalPlaneH = planeH;
+    double finalCylRadius = cylRadius;
+    double finalCylHeight = boxH;
+    if (hadPriorPrimitive) {
+        impl_->appliedScaleFactor = priorScaleFactor;
+        impl_->appliedScaleProvenances = priorScaleProvenances;
+        impl_->scaleProvenanceHash = priorScaleHash;
+        impl_->visitedViewBins = priorViewBins;
+        if (std::abs(priorScaleFactor - 1.0) > 1e-6) {
+            for (int a = 0; a < 3; ++a) {
+                const double mid = 0.5 * (impl_->faces[a * 2].coordinate + impl_->faces[a * 2 + 1].coordinate);
+                const double half =
+                    0.5 * (impl_->faces[a * 2].coordinate - impl_->faces[a * 2 + 1].coordinate) * priorScaleFactor;
+                impl_->faces[a * 2].coordinate = mid + half;
+                impl_->faces[a * 2 + 1].coordinate = mid - half;
+            }
+            finalPlaneW *= priorScaleFactor;
+            finalPlaneH *= priorScaleFactor;
+            finalCylRadius *= priorScaleFactor;
+            finalCylHeight *= priorScaleFactor;
+        }
+        // Restore explicit user face hypotheses (e.g. UnboundedUnknown / Protruding / Recessed / UserAssumed)
+        for (int i = 0; i < 6; ++i) {
+            if (priorFaces[i].observability == FaceObservabilityCode::UserAssumed ||
+                priorFaces[i].hypothesis != FaceHypothesisCode::FlatDefault ||
+                std::abs(priorFaces[i].hypothesisOffset) > 1e-6) {
+                impl_->faces[i].hypothesis = priorFaces[i].hypothesis;
+                impl_->faces[i].hypothesisOffset = priorFaces[i].hypothesisOffset;
+                if (priorFaces[i].observability == FaceObservabilityCode::UserAssumed ||
+                    priorFaces[i].observability == FaceObservabilityCode::Unknown) {
+                    impl_->faces[i].observability = priorFaces[i].observability;
+                }
+            }
+        }
+        // Restore authoritative UserMeasured per-axis spans & precision
+        for (int a = 0; a < 3; ++a) {
+            const int pIdx = a * 2;
+            const int nIdx = a * 2 + 1;
+            if (priorFaces[pIdx].observability == FaceObservabilityCode::UserMeasured ||
+                priorFaces[nIdx].observability == FaceObservabilityCode::UserMeasured) {
+                const double measuredSpan = std::max(0.01, priorFaces[pIdx].coordinate - priorFaces[nIdx].coordinate);
+                const double mid = 0.5 * (impl_->faces[pIdx].coordinate + impl_->faces[nIdx].coordinate);
+                impl_->faces[pIdx].coordinate = mid + 0.5 * measuredSpan;
+                impl_->faces[nIdx].coordinate = mid - 0.5 * measuredSpan;
+                impl_->faces[pIdx].observability = FaceObservabilityCode::UserMeasured;
+                impl_->faces[nIdx].observability = FaceObservabilityCode::UserMeasured;
+                impl_->faces[pIdx].information = std::max(impl_->faces[pIdx].information, priorFaces[pIdx].information);
+                impl_->faces[nIdx].information = std::max(impl_->faces[nIdx].information, priorFaces[nIdx].information);
+                impl_->faces[pIdx].minStdFloor = std::min(impl_->faces[pIdx].minStdFloor, priorFaces[pIdx].minStdFloor);
+                impl_->faces[nIdx].minStdFloor = std::min(impl_->faces[nIdx].minStdFloor, priorFaces[nIdx].minStdFloor);
+                if (a == 0) {
+                    finalPlaneW = measuredSpan;
+                    finalCylRadius = 0.5 * measuredSpan;
+                } else if (a == 1) {
+                    finalPlaneH = measuredSpan;
+                    finalCylHeight = measuredSpan;
+                }
+            }
+        }
+    }
+    impl_->fusedFrameCount = std::max(1, priorFusedFrames + 1);
     (void)seedWorldPos;
 
     FittedShapeSnapshot snap{};
@@ -1223,17 +1347,17 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.planeNormalWorld = planeN;
     snap.planeAxisUWorld = planeU;
     snap.planeAxisVWorld = planeV;
-    snap.planeWidthMeters = planeW;
-    snap.planeHeightMeters = planeH;
-    snap.planeWidthStdMeters = std::max(0.003, effStd * 1.4);
-    snap.planeHeightStdMeters = std::max(0.003, effStd * 1.4);
+    snap.planeWidthMeters = finalPlaneW;
+    snap.planeHeightMeters = finalPlaneH;
+    snap.planeWidthStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[0].stdDev() * 1.414);
+    snap.planeHeightStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[2].stdDev() * 1.414);
     snap.planeThicknessMeters = planeThick;
     snap.planeRmsMeters = planeRms;
 
-    snap.cylinderRadiusMeters = cylRadius;
+    snap.cylinderRadiusMeters = finalCylRadius;
     snap.cylinderRadiusStdMeters = std::max(0.003, std::max(effStd, cylRms * 0.6));
-    snap.cylinderHeightMeters = boxH;
-    snap.cylinderHeightStdMeters = std::max(0.003, effStd * 1.4);
+    snap.cylinderHeightMeters = finalCylHeight;
+    snap.cylinderHeightStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[2].stdDev() * 1.414);
     snap.cylinderCircularityRmsMeters = cylRms;
     snap.boxPerimeterRmsMeters = boxPerimRms;
 
@@ -1244,8 +1368,8 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     case ShapeKind::Planar:
         snap.centerWorld = planeCenterWorld;
         snap.yawRadians = std::atan2(planeN.x, planeN.z);
-        snap.widthMeters = planeW;
-        snap.heightMeters = planeH;
+        snap.widthMeters = finalPlaneW;
+        snap.heightMeters = finalPlaneH;
         // Single-sided planar surface (e.g. closed door): depth is unobserved, never fabricated!
         snap.depthMeters = 0.0;
         snap.depthObserved = false;
@@ -1256,8 +1380,8 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     case ShapeKind::Cylinder:
         snap.centerWorld = {cylCx, boxCenterWorld.y, cylCz};
         snap.yawRadians = boxYaw;
-        snap.widthMeters = 2.0 * cylRadius;
-        snap.heightMeters = boxH;
+        snap.widthMeters = 2.0 * finalCylRadius;
+        snap.heightMeters = finalCylHeight;
         snap.depthMeters = 2.0 * cylRadius;
         snap.depthObserved = true;
         snap.widthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
@@ -1363,7 +1487,11 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         return report;
     }
 
-    // State x = [f0(+X), f1(-X), f2(+Y), f3(-Y), f4(+Z), f5(-Z), scale] in FP64.
+    // State x = [f0(+X), f1(-X), f2(+Y), f3(-Y), f4(+Z), f5(-Z), deltaScale] in FP64.
+    // `impl_->faces` already incorporate `priorAppliedScale`; solving for incremental `deltaScale`
+    // relative to `priorAppliedScale` ensures repeated refinements with the same scale observation
+    // are strictly idempotent and NEVER compound scale!
+    const double priorAppliedScale = std::clamp(impl_->appliedScaleFactor, 0.5, 2.0);
     double x[7] = {
         impl_->faces[0].coordinate,
         impl_->faces[1].coordinate,
@@ -1454,12 +1582,13 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
         }
 
-        // 4. Calibrated ruler / visual quad global scale factors (provenance-deduplicated).
+        // 4. Calibrated ruler / visual quad global scale factors (incremental relative to already-applied scale!).
         for (const auto& s : uniqueScales) {
-            const double sigma = std::max(0.0005, s.relativeStdDev);
+            const double targetDeltaScale = s.measuredScale / priorAppliedScale;
+            const double sigma = std::max(0.0005, s.relativeStdDev / priorAppliedScale);
             double J[7] = {};
             J[6] = 1.0;
-            addFactor(J, state[6] - s.measuredScale, 1.0 / (sigma * sigma), 0.08);
+            addFactor(J, state[6] - targetDeltaScale, 1.0 / (sigma * sigma), 0.08);
         }
 
         // Symmetrize H
@@ -1577,11 +1706,16 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         impl_->faces[a * 2 + 1].minStdFloor = std::min(impl_->faces[a * 2 + 1].minStdFloor, std::sqrt(varNeg));
     }
     impl_->appliedScaleFactor *= x[6];
+    for (const auto& s : uniqueScales) {
+        if (s.provenanceRootHash != 0) {
+            impl_->appliedScaleProvenances.insert(s.provenanceRootHash);
+        }
+    }
 
     report.iterations = iters;
     report.finalCost = cost;
-    report.estimatedScale = x[6];
-    report.scaleStdDev = std::sqrt(std::max(0.0, cov[6][6]));
+    report.estimatedScale = impl_->appliedScaleFactor;
+    report.scaleStdDev = std::sqrt(std::max(0.0, cov[6][6])) * priorAppliedScale;
     report.widthMeters = std::max(0.02, x[6] * (x[0] - x[1]));
     report.heightMeters = std::max(0.02, x[6] * (x[2] - x[3]));
     report.depthMeters = std::max(0.02, x[6] * (x[4] - x[5]));

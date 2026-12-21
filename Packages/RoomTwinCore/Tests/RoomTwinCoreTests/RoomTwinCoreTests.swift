@@ -630,6 +630,53 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertLessThan(report.widthStdMeters, 0.015)
         // Shared scale induces positive analytical cross-covariance between Width and Height!
         XCTAssertGreaterThan(report.covWidthHeightMetersSq, 0.0)
+
+        // Repeated refinement with the exact same 1.04 scale observation must be idempotent (must NOT compound!).
+        let report2 = engine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: scaleObs)
+        let report3 = engine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: scaleObs)
+        XCTAssertEqual(report2.widthMeters, report.widthMeters, accuracy: 0.004)
+        XCTAssertEqual(report3.widthMeters, report.widthMeters, accuracy: 0.004)
+        XCTAssertEqual(report3.estimatedScale, 1.04, accuracy: 0.008)
+    }
+
+    func testS1RefitPreservesManualConstraintsAndPlanarFlatnessUsesFittedPlane() {
+        let engine = GeometryEngineBridge()
+        let cam = SIMD3<Double>(0.0, 0.0, 0.6)
+        var planePts: [SIMD3<Double>] = []
+        for ix in 0..<10 {
+            for iy in 0..<10 {
+                let x = -0.30 + (Double(ix) / 9.0) * 0.60
+                let y = -0.50 + (Double(iy) / 9.0) * 1.00
+                planePts.append(SIMD3(x, y, -1.20))
+            }
+        }
+        let fit1 = engine.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(fit1.detectedKind, .planar)
+
+        // 1. Planar flatness on perfectly coplanar points must report ~0mm RMS & no bump (NOT 30mm bounding offset!).
+        let flat = engine.evaluateFaceFlatness(face: .frontPosZ, worldPoints: planePts)
+        XCTAssertEqual(flat.sampleCount, 100)
+        XCTAssertLessThan(flat.rmsMeters, 0.002)
+        XCTAssertFalse(flat.hasSignificantBump)
+
+        // 2. Manual dimension override (0.75m width) must survive subsequent refits from incoming keyframes!
+        _ = engine.applyManualDimension(axis: 0, measuredMeters: 0.75, instrumentStdMeters: 0.001)
+        let fit2 = engine.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .auto,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(fit2.widthMeters, 0.75, accuracy: 0.003)
+        XCTAssertEqual(fit2.planeWidthMeters, 0.75, accuracy: 0.003)
+        XCTAssertEqual(fit2.boxState.widthMeters, 0.75, accuracy: 0.003)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

@@ -485,24 +485,57 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             scaleObservations: scaleInputs
         )
         latestFactorGraphReport = report
-        activePrimitive = geometryEngine.activePrimitiveState()
-        if var shape = activeShape, shape.initialized {
-            shape.widthMeters = report.widthMeters
-            shape.heightMeters = report.heightMeters
-            if shape.depthObserved {
-                shape.depthMeters = report.depthMeters
-                shape.depthStdMeters = report.depthStdMeters
-            }
-            shape.widthStdMeters = report.widthStdMeters
-            shape.heightStdMeters = report.heightStdMeters
-            shape.boxState = geometryEngine.activePrimitiveState()
-            activeShape = shape
-        }
+        let updatedPrim = geometryEngine.activePrimitiveState()
+        activePrimitive = updatedPrim
+        syncActiveShape(
+            with: updatedPrim, overrideWidthStd: report.widthStdMeters, overrideHeightStd: report.heightStdMeters,
+            overrideDepthStd: report.depthStdMeters)
         convergenceBanner = String(
             format: "FP64 收敛(%d次) · 尺度×%.4f · W±%.1fmm",
             report.iterations, report.estimatedScale, report.widthStdMeters * 1000.0
         )
         lastStatusMessage = "FP64 Factor Graph 精算与协方差更新完成"
+    }
+
+    /// Keeps `activeShape` (HUD readout, planar/cylinder overlays, and completed snapshot) strictly synchronized
+    /// whenever `activePrimitive` is modified by ruler calibration, manual dimension, face hypothesis, trim, 4-DoF shift, or FP64 refine!
+    private func syncActiveShape(
+        with prim: PrimitiveBoxState,
+        overrideWidthStd: Double? = nil,
+        overrideHeightStd: Double? = nil,
+        overrideDepthStd: Double? = nil
+    ) {
+        guard var shape = activeShape, shape.initialized, prim.initialized else { return }
+        shape.boxState = prim
+        shape.centerX = prim.centerWorld.x
+        shape.centerY = prim.centerWorld.y
+        shape.centerZ = prim.centerWorld.z
+        shape.yawRadians = prim.yawRadians
+        shape.hasUnboundedUnknownFace = prim.hasUnboundedUnknownFace
+
+        shape.widthMeters = prim.widthMeters
+        shape.heightMeters = prim.heightMeters
+        shape.widthStdMeters = overrideWidthStd ?? prim.widthStdMeters
+        shape.heightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+        if shape.depthObserved {
+            shape.depthMeters = prim.depthMeters
+            shape.depthStdMeters = overrideDepthStd ?? prim.depthStdMeters
+        }
+
+        switch shape.detectedKind {
+        case .planar:
+            shape.planeWidthMeters = prim.widthMeters
+            shape.planeHeightMeters = prim.heightMeters
+            shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
+            shape.planeHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+        case .cylinder:
+            shape.cylinderRadiusMeters = max(0.01, 0.25 * (prim.widthMeters + prim.depthMeters))
+            shape.cylinderHeightMeters = prim.heightMeters
+            shape.cylinderHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+        case .box, .freeform, .auto:
+            break
+        }
+        activeShape = shape
     }
 
     public func bumpPlacementEpoch() {
@@ -547,8 +580,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             : "已清空角点 — 对准物体边角点选"
     }
 
-    /// Resets the current object scan completely and returns to Step 1 for the next object.
+    /// Resets the current object scan completely, rotates to a fresh evidence bundle, and returns to Step 1 for the next object.
     public func resetActiveObject() {
+        if capturedCount > 0 {
+            _ = ensureBundleCommitted()
+        }
+        writer = nil
+        activeBundleURL = nil
+        sessionId = UUID().uuidString
+        currentEpochIndex = 1
+
         completedSnapshot = nil
         workflowStage = .scanAndSelect
         supportPlaneYWorld = nil
@@ -795,12 +836,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func setFaceHypothesis(_ face: PrimitiveFace, hypothesis: FaceHypothesisKind, offsetMM: Double = 0) {
         let updated = geometryEngine.setFaceHypothesis(face: face, hypothesis: hypothesis, offsetMeters: offsetMM / 1000.0)
         activePrimitive = updated
+        syncActiveShape(with: updated)
         lastStatusMessage = "\(face.displayName) → \(hypothesis.displayName)"
     }
 
     public func trimFace(_ face: PrimitiveFace, deltaMM: Double) {
         let updated = geometryEngine.trimFace(face, deltaMeters: deltaMM / 1000.0)
         activePrimitive = updated
+        syncActiveShape(with: updated)
         lastStatusMessage = String(format: "Trimmed %@ by %+.0fmm", face.displayName, deltaMM)
     }
 
@@ -812,6 +855,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             instrumentStdMeters: max(0.2, stdMM) / 1000.0
         )
         activePrimitive = updated
+        syncActiveShape(with: updated)
         let label = axis == 0 ? "W" : (axis == 1 ? "H" : "D")
         if let prev {
             let oldStd = (axis == 0 ? prev.widthStdMeters : (axis == 1 ? prev.heightStdMeters : prev.depthStdMeters)) * 1000.0
@@ -979,6 +1023,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             provenanceRootHash: sol.provenanceRootHash
         )
         activePrimitive = updated
+        syncActiveShape(with: updated)
         if let prev, prev.initialized {
             convergenceBanner = String(
                 format: "Scale ×%.4f (%@) · W σ %.1f → %.1fmm",
@@ -1019,7 +1064,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         latestROIPointsDouble = filtered
         liveSampledWorldPoints = filtered.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
         geometryEngine.resetActivePrimitive()
-        activePrimitive = geometryEngine.ingestDepthPoints(filtered, cameraWorldPos: currentCameraWorldPosition(), depthNoiseMeters: 0.015)
+        let updatedCut = geometryEngine.ingestDepthPoints(filtered, cameraWorldPos: currentCameraWorldPosition(), depthNoiseMeters: 0.015)
+        activePrimitive = updatedCut
+        syncActiveShape(with: updatedCut)
         lastStatusMessage = "2D Cut applied — kept \(filtered.count) object points"
     }
 
@@ -1035,6 +1082,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             deltaYawRadians: dYawDeg * .pi / 180.0
         )
         activePrimitive = updated
+        syncActiveShape(with: updated)
         lastStatusMessage = String(format: "4-DoF Align (ΔX%+.0f ΔZ%+.0f ΔY%+.0fmm, ΔYaw%+.0f°)", dxMM, dzMM, dyMM, dYawDeg)
     }
 
@@ -1043,11 +1091,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = "No live ROI points to snap-refine"
             return
         }
-        activePrimitive = geometryEngine.ingestDepthPoints(
+        let snapped = geometryEngine.ingestDepthPoints(
             latestROIPointsDouble,
             cameraWorldPos: currentCameraWorldPosition(),
             depthNoiseMeters: 0.014
         )
+        activePrimitive = snapped
+        syncActiveShape(with: snapped)
         is4DoFAlignMode = false
         lastStatusMessage = "Snap-refined aligned wireframe against live depth"
     }
@@ -1538,12 +1588,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         )
 
         // Compute Apple Measure-style center raycast reticle on ARKit planes / LiDAR depth.
-        let centerRaycastHit: (pos: SIMD3<Float>, normal: SIMD3<Float>, isPlane: Bool, label: String, dist: Double)?
-        if Int(frameTs * 60.0) % 2 == 0 {
-            centerRaycastHit = Self.computeCenterReticleHit(session: session, frame: frame)
-        } else {
-            centerRaycastHit = nil
-        }
+        let didRunReticleLookup = (Int(frameTs * 60.0) % 2 == 0)
+        let centerRaycastHit: (pos: SIMD3<Float>, normal: SIMD3<Float>, isPlane: Bool, label: String, dist: Double)? =
+            didRunReticleLookup ? Self.computeCenterReticleHit(session: session, frame: frame) : nil
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1568,15 +1615,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 }
             }
 
-            if let hit = centerRaycastHit {
-                self.surfaceReticle = SurfaceReticleState(
-                    worldPosition: hit.pos,
-                    worldNormal: hit.normal,
-                    isSnappedToPlane: hit.isPlane,
-                    radiusMeters: self.targetScalePreset.reticleRadiusMeters
-                )
-                self.reticleDistanceMeters = hit.dist
-                self.reticleSurfaceLabel = hit.label
+            if didRunReticleLookup {
+                if let hit = centerRaycastHit {
+                    self.surfaceReticle = SurfaceReticleState(
+                        worldPosition: hit.pos,
+                        worldNormal: hit.normal,
+                        isSnappedToPlane: hit.isPlane,
+                        radiusMeters: self.targetScalePreset.reticleRadiusMeters
+                    )
+                    self.reticleDistanceMeters = hit.dist
+                    self.reticleSurfaceLabel = hit.label
+                } else {
+                    // Invalidate stale surface hit when an actual lookup misses so brush/corners never use old coords.
+                    self.surfaceReticle = nil
+                    self.reticleDistanceMeters = nil
+                    self.reticleSurfaceLabel = "寻找真实表面..."
+                }
             }
 
             // Continuous spray-painting at ~30 Hz while holding the Brush Paint button!
