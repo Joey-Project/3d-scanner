@@ -83,6 +83,7 @@ struct FaceAccumulator {
     int32_t observationCount = 0;
     double minStdFloor = 0.0015; // LiDAR+RGB single-object floor without ruler
     bool userAuthoredHypothesis = false;
+    double userTrimOffset = 0.0;
 
     double stdDev() const {
         const double raw = 1.0 / std::sqrt(std::max(information, 1e-6));
@@ -513,20 +514,22 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyManualDimension(int32_t axis, do
 
     const double stdEach = std::max(0.0002, instrumentStdMeters / std::sqrt(2.0));
     const double infoEach = 1.0 / (stdEach * stdEach);
-    posFace.information = std::max(posFace.information, infoEach);
-    negFace.information = std::max(negFace.information, infoEach);
-    posFace.minStdFloor = std::min(posFace.minStdFloor, stdEach);
-    negFace.minStdFloor = std::min(negFace.minStdFloor, stdEach);
+    // Replace precision alongside the value so a less-precise replacement never inherits an earlier tighter floor.
+    posFace.information = infoEach;
+    negFace.information = infoEach;
+    posFace.minStdFloor = stdEach;
+    negFace.minStdFloor = stdEach;
     posFace.observability = FaceObservabilityCode::UserMeasured;
     negFace.observability = FaceObservabilityCode::UserMeasured;
-    // Clear any superseded face hypothesis/offset on this authoritative measured axis so the physical span equals
-    // measuredMeters.
+    // Clear any superseded face hypothesis/offset or prior trim on this authoritative measured axis.
     posFace.hypothesis = FaceHypothesisCode::FlatDefault;
     posFace.hypothesisOffset = 0.0;
     posFace.userAuthoredHypothesis = false;
+    posFace.userTrimOffset = 0.0;
     negFace.hypothesis = FaceHypothesisCode::FlatDefault;
     negFace.hypothesisOffset = 0.0;
     negFace.userAuthoredHypothesis = false;
+    negFace.userTrimOffset = 0.0;
     return impl_->buildSnapshot();
 }
 
@@ -572,14 +575,16 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::trimFace(FaceIndex face, double delta
     auto& f = impl_->faces[idx];
     const auto& opp = impl_->faces[pairIdx];
 
-    // Positive delta expands outward; negative delta trims inward while preserving >= 3cm thickness.
+    // Positive delta expands outward; negative delta trims inward while preserving >= 1cm thickness.
     const double sign = (idx % 2 == 0) ? 1.0 : -1.0;
-    const double proposed = f.coordinate + sign * deltaMeters;
+    const double before = f.coordinate;
+    const double proposed = before + sign * deltaMeters;
     if (idx % 2 == 0) {
-        f.coordinate = std::max(opp.coordinate + 0.03, proposed);
+        f.coordinate = std::max(opp.coordinate + 0.01, proposed);
     } else {
-        f.coordinate = std::min(opp.coordinate - 0.03, proposed);
+        f.coordinate = std::min(opp.coordinate - 0.01, proposed);
     }
+    f.userTrimOffset += (f.coordinate - before);
     return impl_->buildSnapshot();
 }
 
@@ -1302,7 +1307,24 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             impl_->faces[i].observationCount = 0;
         }
     }
-    if (chosen == ShapeKind::Planar || isSinglePlanarSurface) {
+    // Check for genuine opposing-surface evidence (front AND back faces observed) so thin 3D solids
+    // (e.g. a 40 mm box with all 6 sides scanned) are never confused with single-surface unobserved-depth scans!
+    int32_t nearFrontZCount = 0;
+    int32_t nearBackZCount = 0;
+    if (boxD >= 0.020) {
+        const double band = std::min(0.012, 0.30 * boxD);
+        for (double zVal : lzs) {
+            if (std::abs(zVal - lzMax) <= band)
+                nearFrontZCount += 1;
+            if (std::abs(zVal - lzMin) <= band)
+                nearBackZCount += 1;
+        }
+    }
+    const bool hasOpposingDepthFaces = (boxD >= 0.020 && nearFrontZCount >= 6 && nearBackZCount >= 6);
+    const bool isUnobservedSingleSurface =
+        (chosen == ShapeKind::Planar) || (isSinglePlanarSurface && !hasOpposingDepthFaces);
+
+    if (isUnobservedSingleSurface) {
         // Closed door / single-face scan: opposite face depth has zero physical observation!
         impl_->faces[5].observability = FaceObservabilityCode::Unknown;
         impl_->faces[5].hypothesis = FaceHypothesisCode::UnboundedUnknown;
@@ -1344,6 +1366,19 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                 }
             }
         }
+        // Restore manual face trims across refits (preserving >= 1cm thickness per axis)
+        for (int i = 0; i < 6; ++i) {
+            if (std::abs(priorFaces[i].userTrimOffset) > 1e-6) {
+                const int pairIdx = (i % 2 == 0) ? (i + 1) : (i - 1);
+                const double proposed = impl_->faces[i].coordinate + priorFaces[i].userTrimOffset;
+                if (i % 2 == 0) {
+                    impl_->faces[i].coordinate = std::max(impl_->faces[pairIdx].coordinate + 0.01, proposed);
+                } else {
+                    impl_->faces[i].coordinate = std::min(impl_->faces[pairIdx].coordinate - 0.01, proposed);
+                }
+                impl_->faces[i].userTrimOffset = priorFaces[i].userTrimOffset;
+            }
+        }
         // Restore authoritative UserMeasured per-axis spans & precision
         for (int a = 0; a < 3; ++a) {
             const int pIdx = a * 2;
@@ -1356,10 +1391,10 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                 impl_->faces[nIdx].coordinate = mid - 0.5 * measuredSpan;
                 impl_->faces[pIdx].observability = FaceObservabilityCode::UserMeasured;
                 impl_->faces[nIdx].observability = FaceObservabilityCode::UserMeasured;
-                impl_->faces[pIdx].information = std::max(impl_->faces[pIdx].information, priorFaces[pIdx].information);
-                impl_->faces[nIdx].information = std::max(impl_->faces[nIdx].information, priorFaces[nIdx].information);
-                impl_->faces[pIdx].minStdFloor = std::min(impl_->faces[pIdx].minStdFloor, priorFaces[pIdx].minStdFloor);
-                impl_->faces[nIdx].minStdFloor = std::min(impl_->faces[nIdx].minStdFloor, priorFaces[nIdx].minStdFloor);
+                impl_->faces[pIdx].information = priorFaces[pIdx].information;
+                impl_->faces[nIdx].information = priorFaces[nIdx].information;
+                impl_->faces[pIdx].minStdFloor = priorFaces[pIdx].minStdFloor;
+                impl_->faces[nIdx].minStdFloor = priorFaces[nIdx].minStdFloor;
                 if (a == 0) {
                     finalPlaneW = measuredSpan;
                     finalCylRadius = 0.5 * measuredSpan;
@@ -1416,7 +1451,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.yawRadians = boxYaw;
         snap.widthMeters = 2.0 * finalCylRadius;
         snap.heightMeters = finalCylHeight;
-        snap.depthMeters = 2.0 * cylRadius;
+        snap.depthMeters = 2.0 * finalCylRadius;
         snap.depthObserved = true;
         snap.widthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
         snap.heightStdMeters = snap.cylinderHeightStdMeters;
@@ -1429,7 +1464,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = snap.boxSnapshot.widthMeters;
         snap.heightMeters = snap.boxSnapshot.heightMeters;
-        snap.depthObserved = !isSinglePlanarSurface;
+        snap.depthObserved = !isUnobservedSingleSurface;
         snap.depthMeters = snap.depthObserved ? snap.boxSnapshot.depthMeters : 0.0;
         snap.widthStdMeters = snap.boxSnapshot.widthStdMeters;
         snap.heightStdMeters = snap.boxSnapshot.heightStdMeters;

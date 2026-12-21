@@ -156,7 +156,14 @@ public struct ContentView: View {
             }
         }
         // Step 3: Finished Single-Object Closed-Loop 3D Review Sheet
-        .sheet(item: $capture.completedSnapshot) { snap in
+        .sheet(
+            item: $capture.completedSnapshot,
+            onDismiss: {
+                if capture.workflowStage == .completed {
+                    capture.workflowStage = .refine
+                }
+            }
+        ) { snap in
             CompletedObjectReviewSheet(
                 snapshot: snap,
                 capture: capture,
