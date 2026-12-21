@@ -73,7 +73,7 @@ public final class PersonalAssetStore: @unchecked Sendable {
     public func upsert(_ asset: PersonalObjectAsset) throws -> [PersonalObjectAsset] {
         lock.lock()
         defer { lock.unlock() }
-        var items = (try? loadUnlocked()) ?? []
+        var items = try loadUnlocked()
         if let idx = items.firstIndex(where: { $0.id == asset.id }) {
             items[idx] = asset
         } else {
@@ -87,7 +87,7 @@ public final class PersonalAssetStore: @unchecked Sendable {
     public func delete(id: String) throws -> [PersonalObjectAsset] {
         lock.lock()
         defer { lock.unlock() }
-        var items = (try? loadUnlocked()) ?? []
+        var items = try loadUnlocked()
         items.removeAll { $0.id == id }
         try saveUnlocked(items)
         return items

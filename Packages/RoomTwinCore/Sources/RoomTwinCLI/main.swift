@@ -124,9 +124,29 @@ struct RoomTwinCLI {
         var validDepthFrames = 0
 
         for obs in manifest.observations {
+            guard let pose = obs.initialPoseWorldFromCamera else { continue }
+            let camPos = SIMD3<Double>(pose.tx, pose.ty, pose.tz)
+
+            // Prefer the persisted scoped object selection points when present so offline refinement matches the exact scanned target!
+            if let selId = obs.selectedPointsBlobId {
+                let rawSel = try reader.readBlob(id: selId, manifest: manifest, verify: true)
+                let mat = try AlignedBinaryBlock.decodeFloat32Depth(rawSel)
+                if mat.width == 3, mat.height >= 8 {
+                    var pts: [SIMD3<Double>] = []
+                    pts.reserveCapacity(mat.height)
+                    for i in 0..<mat.height {
+                        let base = i * 3
+                        pts.append(
+                            SIMD3<Double>(Double(mat.values[base]), Double(mat.values[base + 1]), Double(mat.values[base + 2])))
+                    }
+                    _ = engine.ingestDepthPoints(pts, cameraWorldPos: camPos, depthNoiseMeters: 0.015)
+                    validDepthFrames += 1
+                    continue
+                }
+            }
+
             guard let depthId = obs.depthBlobId,
                 let intrinsics = obs.intrinsics,
-                let pose = obs.initialPoseWorldFromCamera,
                 intrinsics.fx > 1, intrinsics.fy > 1
             else {
                 continue
@@ -137,7 +157,6 @@ struct RoomTwinCLI {
             let sy = Double(intrinsics.height) / Double(max(1, depth.height))
 
             let q = simd_quatd(ix: pose.qx, iy: pose.qy, iz: pose.qz, r: pose.qw)
-            let camPos = SIMD3<Double>(pose.tx, pose.ty, pose.tz)
 
             let x0 = depth.width / 4, x1 = (depth.width * 3) / 4
             let y0 = depth.height / 4, y1 = (depth.height * 3) / 4

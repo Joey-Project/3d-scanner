@@ -265,12 +265,27 @@ private struct Object3DOrbitPreviewCanvas: View {
                 return CGPoint(x: CGFloat(sx), y: CGFloat(sy))
             }
 
-            // 1. Real scanned contour segments (subtle teal)
+            // 1. Real scanned contour segments transformed into the exact same local fitted frame as the wireframe!
             if !contourSegments.isEmpty {
+                let toFittedLocal: (SIMD3<Float>) -> SIMD3<Float>
+                if shape.detectedKind == .planar {
+                    let u = shape.planeAxisUWorld
+                    let v = shape.planeAxisVWorld
+                    let n = shape.planeNormalWorld
+                    toFittedLocal = { p in
+                        SIMD3<Float>(simd_dot(p, u), simd_dot(p, v), simd_dot(p, n))
+                    }
+                } else {
+                    let c = Float(cos(-shape.yawRadians))
+                    let s = Float(sin(-shape.yawRadians))
+                    toFittedLocal = { p in
+                        SIMD3<Float>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z)
+                    }
+                }
                 var contourPath = Path()
                 for (a, b) in contourSegments {
-                    contourPath.move(to: project(a))
-                    contourPath.addLine(to: project(b))
+                    contourPath.move(to: project(toFittedLocal(a)))
+                    contourPath.addLine(to: project(toFittedLocal(b)))
                 }
                 ctx.stroke(contourPath, with: .color(.cyan.opacity(0.35)), lineWidth: 1.0)
             }

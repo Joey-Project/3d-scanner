@@ -1007,8 +1007,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             clearRulerMeasurement()
         }
 
-        guard let worldPt = unprojectNormalizedScreenPoint(normalizedPoint) else {
-            lastStatusMessage = "Could not unproject ruler endpoint — move closer"
+        guard let worldPt = unprojectNormalizedScreenPoint(normalizedPoint, allowFallbackDepth: false) else {
+            lastStatusMessage = "未检测到真实深度表面 — 请靠近标尺重新点选端点"
             return
         }
         rulerTapScreenPoints.append(normalizedPoint)
@@ -1181,7 +1181,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return latestProjectionMatrix * latestPortraitViewMatrix
     }
 
-    private func unprojectNormalizedScreenPoint(_ norm: CGPoint) -> SIMD3<Double>? {
+    private func unprojectNormalizedScreenPoint(_ norm: CGPoint, allowFallbackDepth: Bool = true) -> SIMD3<Double>? {
         if isSimulatorDemoMode {
             // Intersect onto the synthetic front cabinet plane (z = -0.99m) for Simulator testing.
             let x = (Double(norm.x) - 0.5) * 0.72
@@ -1216,6 +1216,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 }
             }
         }
+
+        // Reject taps lacking real measured depth/surface geometry when strict metrology is requested (e.g. Ruler Calibration)!
+        guard allowFallbackDepth else { return nil }
 
         // Fallback: intersect ray at nominal target depth (1.0m ahead).
         let vpInv = simd_inverse(currentViewProjectionMatrix())
@@ -2019,6 +2022,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 qw: Double(q.real)
             )
 
+            var selectedPointsBlobId: String?
+            if latestROIPointsDouble.count >= 8 {
+                var flatXYZ: [Float] = []
+                flatXYZ.reserveCapacity(latestROIPointsDouble.count * 3)
+                for p in latestROIPointsDouble {
+                    flatXYZ.append(Float(p.x))
+                    flatXYZ.append(Float(p.y))
+                    flatXYZ.append(Float(p.z))
+                }
+                let selBlock = AlignedBinaryBlock.encodeFloat32Depth(
+                    width: 3, height: latestROIPointsDouble.count, values: flatXYZ)
+                let selBlob = try writer.appendBlob(
+                    data: selBlock, mediaType: "application/x-roomtwin-selected-points-f32", retention: .e0CoreEvidence)
+                selectedPointsBlobId = selBlob.id
+            }
+
             let obs = ObservationRecord(
                 id: "kf-\(capturedCount + 1)",
                 sessionId: captureSessionId,
@@ -2034,7 +2053,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 sharpnessScore: roiSharpness,
                 imageBlobId: imageBlob.id,
                 depthBlobId: depthBlobId,
-                imuBlobId: imuBlobId
+                imuBlobId: imuBlobId,
+                selectedPointsBlobId: selectedPointsBlobId
             )
             writer.appendObservation(obs)
             _ = try writer.commit()

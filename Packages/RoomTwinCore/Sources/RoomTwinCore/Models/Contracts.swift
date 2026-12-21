@@ -277,6 +277,7 @@ public struct ObservationRecord: Codable, Sendable, Equatable {
     public var depthBlobId: String?
     public var confidenceBlobId: String?
     public var imuBlobId: String?
+    public var selectedPointsBlobId: String?
     public var notes: String?
 
     public init(
@@ -298,6 +299,7 @@ public struct ObservationRecord: Codable, Sendable, Equatable {
         depthBlobId: String? = nil,
         confidenceBlobId: String? = nil,
         imuBlobId: String? = nil,
+        selectedPointsBlobId: String? = nil,
         notes: String? = nil
     ) {
         self.id = id
@@ -318,6 +320,7 @@ public struct ObservationRecord: Codable, Sendable, Equatable {
         self.depthBlobId = depthBlobId
         self.confidenceBlobId = confidenceBlobId
         self.imuBlobId = imuBlobId
+        self.selectedPointsBlobId = selectedPointsBlobId
         self.notes = notes
     }
 }

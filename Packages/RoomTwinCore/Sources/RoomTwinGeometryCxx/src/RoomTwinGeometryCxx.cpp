@@ -595,11 +595,16 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
     // Apply only the incremental ratio relative to already-applied scale so repeated taps are strictly idempotent!
     const double deltaScale = std::clamp(targetScale / priorScale, 0.5, 2.0);
 
-    // Scale all three axes around the current local box center.
+    // Scale only sensor-derived axes around the current local box center; NEVER overwrite authoritative UserMeasured
+    // lengths!
     if (std::abs(deltaScale - 1.0) > 1e-6) {
         for (int axis = 0; axis < 3; ++axis) {
             auto& posF = impl_->faces[axis * 2];
             auto& negF = impl_->faces[axis * 2 + 1];
+            if (posF.observability == FaceObservabilityCode::UserMeasured ||
+                negF.observability == FaceObservabilityCode::UserMeasured) {
+                continue;
+            }
             const double center = 0.5 * (posF.coordinate + negF.coordinate);
             const double half = std::max(0.015, 0.5 * (posF.coordinate - negF.coordinate) * deltaScale);
             posF.coordinate = center + half;
