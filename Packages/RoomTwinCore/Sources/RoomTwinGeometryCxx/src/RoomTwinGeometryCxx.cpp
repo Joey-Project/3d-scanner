@@ -1301,6 +1301,12 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             impl_->faces[i].observability = FaceObservabilityCode::Observed;
             impl_->faces[i].information = 1.0 / (effStd * effStd);
             impl_->faces[i].observationCount = std::max(1, pointCount / 20);
+        } else if (hadPriorPrimitive && priorFaces[i].observability == FaceObservabilityCode::Observed) {
+            // Retain previously observed face evidence as the camera orbits around to the opposite side!
+            impl_->faces[i].observability = FaceObservabilityCode::Observed;
+            impl_->faces[i].information = std::max(1.0 / (effStd * effStd), priorFaces[i].information);
+            impl_->faces[i].observationCount = std::max(1, priorFaces[i].observationCount);
+            impl_->faces[i].minStdFloor = std::min(impl_->faces[i].minStdFloor, priorFaces[i].minStdFloor);
         } else {
             impl_->faces[i].observability = FaceObservabilityCode::Inferred;
             impl_->faces[i].information = 1.0 / (0.035 * 0.035);

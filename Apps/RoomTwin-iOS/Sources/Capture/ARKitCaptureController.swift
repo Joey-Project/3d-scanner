@@ -508,6 +508,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         overrideDepthStd: Double? = nil
     ) {
         guard var shape = activeShape, shape.initialized, prim.initialized else { return }
+        let oldYaw = shape.yawRadians
         shape.boxState = prim
         shape.centerX = prim.centerWorld.x
         shape.centerY = prim.centerWorld.y
@@ -526,6 +527,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         switch shape.detectedKind {
         case .planar:
+            let dYaw = Float(prim.yawRadians - oldYaw)
+            if abs(dYaw) > 1e-5 {
+                let qY = simd_quatf(angle: dYaw, axis: SIMD3<Float>(0, 1, 0))
+                let rotU = simd_normalize(qY.act(shape.planeAxisUWorld))
+                let rotV = simd_normalize(qY.act(shape.planeAxisVWorld))
+                let rotN = simd_normalize(qY.act(shape.planeNormalWorld))
+                shape.planeAxisUX = Double(rotU.x)
+                shape.planeAxisUY = Double(rotU.y)
+                shape.planeAxisUZ = Double(rotU.z)
+                shape.planeAxisVX = Double(rotV.x)
+                shape.planeAxisVY = Double(rotV.y)
+                shape.planeAxisVZ = Double(rotV.z)
+                shape.planeNormalX = Double(rotN.x)
+                shape.planeNormalY = Double(rotN.y)
+                shape.planeNormalZ = Double(rotN.z)
+            }
             shape.planeWidthMeters = prim.widthMeters
             shape.planeHeightMeters = prim.heightMeters
             shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
@@ -1117,10 +1134,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         active2DCutPredicate = predicate
         latestROIPointsDouble = filtered
         liveSampledWorldPoints = filtered.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
-        geometryEngine.resetActivePrimitive()
-        let updatedCut = geometryEngine.ingestDepthPoints(filtered, cameraWorldPos: currentCameraWorldPosition(), depthNoiseMeters: 0.015)
-        activePrimitive = updatedCut
-        syncActiveShape(with: updatedCut)
+        // Refit through the multi-shape path so planar unknown-face constraints and manual refinements stay intact!
+        refitSelectedSurfaceFromLiveMesh()
         lastStatusMessage = "2D Cut applied — kept \(filtered.count) object points"
     }
 
