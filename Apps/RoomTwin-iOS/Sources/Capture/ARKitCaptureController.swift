@@ -543,10 +543,20 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 shape.planeNormalY = Double(rotN.y)
                 shape.planeNormalZ = Double(rotN.z)
             }
-            shape.planeWidthMeters = prim.widthMeters
-            shape.planeHeightMeters = prim.heightMeters
-            shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
-            shape.planeHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+            if abs(shape.planeNormalY) >= 0.5 {
+                // Horizontal / steeply tilted plane: primitive depth holds the second in-plane span (while height holds thickness).
+                shape.planeWidthMeters = prim.widthMeters
+                shape.planeHeightMeters = prim.depthMeters
+                shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
+                shape.planeHeightStdMeters = overrideDepthStd ?? prim.depthStdMeters
+                shape.heightMeters = prim.depthMeters
+                shape.heightStdMeters = shape.planeHeightStdMeters
+            } else {
+                shape.planeWidthMeters = prim.widthMeters
+                shape.planeHeightMeters = prim.heightMeters
+                shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
+                shape.planeHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+            }
         case .cylinder:
             let diam = prim.widthMeters
             let diamStd = overrideWidthStd ?? prim.widthStdMeters
@@ -702,7 +712,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func markCornerAtReticle() {
         let maxCorners = (scopingMode == .precisionThreePoint) ? 3 : 2
         if markedCornersWorld.count >= maxCorners {
-            markedCornersWorld.removeAll()
+            clearCurrentSelection()
         }
 
         let pos: SIMD3<Float>
@@ -733,7 +743,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         if markedCornersWorld.count >= maxCorners {
             refitSelectedSurfaceFromLiveMesh()
-            lastStatusMessage = "已完成 \(maxCorners) 点框定 — 可进入下一步精校"
+            if activeShape?.initialized == true {
+                lastStatusMessage = "已完成 \(maxCorners) 点框定 — 可进入下一步精校"
+            } else {
+                lastStatusMessage = "框选区域深度点不足，请稍靠近表面后重新标记角点"
+            }
         } else {
             lastStatusMessage = "已定第 \(markedCornersWorld.count)/\(maxCorners) 点，继续对准下一角点"
         }
