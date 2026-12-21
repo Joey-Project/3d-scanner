@@ -269,6 +269,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var selectedSeedWorldPos: SIMD3<Float>?
     private var selectedSeedWorldNormal: SIMD3<Float>?
     private var supportPlaneYWorld: Double?
+    private var active2DCutPredicate: ((SIMD3<Double>) -> Bool)?
     private var simOrbitPhase: Float = 0.35
     private var simViewStepIndex: Int = 0
 
@@ -792,6 +793,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 requestedKind: requestedShapeKind
             )
         }
+        // Reapply any persisted 2D screen cut constraint so incoming ARMeshAnchor updates never reintroduce trimmed points!
+        if let cutPred = active2DCutPredicate {
+            let clipped = points.filter(cutPred)
+            if clipped.count >= 8 {
+                points = clipped
+            }
+        }
 
         guard points.count >= 8 else {
             if scopingMode == .brush && paintedSurfaceCount > 0 {
@@ -866,10 +874,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     /// Saves the currently scanned single object directly into the user's lightweight personal library.
-    public func saveActiveObjectToLibrary(name: String, rigidity: ObjectRigidity, isReference: Bool, swingMM: Double = 0) {
+    @discardableResult
+    public func saveActiveObjectToLibrary(name: String, rigidity: ObjectRigidity, isReference: Bool, swingMM: Double = 0) -> Bool {
         guard let prim = activePrimitive, prim.initialized else {
             lastStatusMessage = "Scan or initialize an object first"
-            return
+            return false
         }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = cleanName.isEmpty ? "Object #\(libraryAssets.count + 1)" : cleanName
@@ -886,8 +895,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             libraryAssets = try assetStore.upsert(asset)
             selectedAssetForFitId = asset.id
             lastStatusMessage = "Saved '\(finalName)' to Personal Library"
+            return true
         } catch {
             lastStatusMessage = "Library save error: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -1048,7 +1059,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let keepSign: Double = centerCross >= 0 ? 1.0 : -1.0
 
         let vp = currentViewProjectionMatrix()
-        let filtered = latestROIPointsDouble.filter { wp in
+        let predicate: (SIMD3<Double>) -> Bool = { wp in
             let clip = vp * SIMD4<Float>(Float(wp.x), Float(wp.y), Float(wp.z), 1.0)
             guard clip.w > 0.001 else { return false }
             let nx = Double((clip.x / clip.w) * 0.5 + 0.5)
@@ -1056,11 +1067,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             let side = dx * (ny - Double(startNormalized.y)) - dy * (nx - Double(startNormalized.x))
             return side * keepSign >= 0
         }
+        let filtered = latestROIPointsDouble.filter(predicate)
 
         guard filtered.count >= 16 else {
             lastStatusMessage = "2D cut left too few points — draw closer to object edge"
             return
         }
+        active2DCutPredicate = predicate
         latestROIPointsDouble = filtered
         liveSampledWorldPoints = filtered.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
         geometryEngine.resetActivePrimitive()
@@ -1072,6 +1085,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func clear2DCutLine() {
         cutLineNormalized = nil
+        active2DCutPredicate = nil
         lastStatusMessage = "2D Cut cleared"
     }
 
@@ -1193,6 +1207,28 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return p0 + dir * max(0.3, min(3.0, targetDist))
     }
 
+    /// Evaluates the 4-state virtual slot fit explicitly against a given primitive (used by Step 3 review sheet).
+    public func evaluateSlotFit(
+        for primitive: PrimitiveBoxState,
+        targetName: String
+    ) -> (targetName: String, objectWidthMM: Double, objectStdMM: Double, result: FitAssessmentResult)? {
+        guard primitive.initialized else { return nil }
+        let slotStdM = max(0.0005, slotStdMM / 1000.0)
+        let objStdM = max(0.0005, primitive.widthStdMeters)
+        let cov = sharedScaleCorrelation ? (0.65 * slotStdM * objStdM) : 0.0
+        let res = geometryEngine.evaluateClearance1D(
+            slotWidthMeters: slotWidthMM / 1000.0,
+            slotStdMeters: slotStdM,
+            objectWidthMeters: primitive.widthMeters,
+            objectStdMeters: objStdM,
+            covarianceMetersSq: cov,
+            requiredMarginMeters: requiredMarginMM / 1000.0,
+            hasUnboundedUnknownSurface: primitive.hasUnboundedUnknownFace,
+            passThresholdProbability: 0.99
+        )
+        return (targetName, primitive.widthMeters * 1000.0, objStdM * 1000.0, res)
+    }
+
     /// Evaluates the 4-state virtual slot fit for either a selected library asset or the live scanned object.
     public func currentFitEvaluation() -> (targetName: String, objectWidthMM: Double, objectStdMM: Double, result: FitAssessmentResult)? {
         let targetPrimitive: PrimitiveBoxState?
@@ -1204,22 +1240,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             targetPrimitive = activePrimitive
             targetName = "Live Scanned Object"
         }
-        guard let prim = targetPrimitive, prim.initialized else { return nil }
-
-        let slotStdM = max(0.0005, slotStdMM / 1000.0)
-        let objStdM = max(0.0005, prim.widthStdMeters)
-        let cov = sharedScaleCorrelation ? (0.65 * slotStdM * objStdM) : 0.0
-        let res = geometryEngine.evaluateClearance1D(
-            slotWidthMeters: slotWidthMM / 1000.0,
-            slotStdMeters: slotStdM,
-            objectWidthMeters: prim.widthMeters,
-            objectStdMeters: objStdM,
-            covarianceMetersSq: cov,
-            requiredMarginMeters: requiredMarginMM / 1000.0,
-            hasUnboundedUnknownSurface: prim.hasUnboundedUnknownFace,
-            passThresholdProbability: 0.99
-        )
-        return (targetName, prim.widthMeters * 1000.0, objStdM * 1000.0, res)
+        guard let prim = targetPrimitive else { return nil }
+        return evaluateSlotFit(for: prim, targetName: targetName)
     }
 
     /// Simulates moving to a new camera angle and auto-fusing in Simulator Demo Mode.

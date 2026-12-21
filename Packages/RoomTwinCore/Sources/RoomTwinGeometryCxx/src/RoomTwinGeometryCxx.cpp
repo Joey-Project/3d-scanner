@@ -518,6 +518,15 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyManualDimension(int32_t axis, do
     negFace.minStdFloor = std::min(negFace.minStdFloor, stdEach);
     posFace.observability = FaceObservabilityCode::UserMeasured;
     negFace.observability = FaceObservabilityCode::UserMeasured;
+    // Clear any superseded UnboundedUnknown hypothesis on this measured axis (e.g. supplying depth on a closed door).
+    if (posFace.hypothesis == FaceHypothesisCode::UnboundedUnknown) {
+        posFace.hypothesis = FaceHypothesisCode::FlatDefault;
+        posFace.hypothesisOffset = 0.0;
+    }
+    if (negFace.hypothesis == FaceHypothesisCode::UnboundedUnknown) {
+        negFace.hypothesis = FaceHypothesisCode::FlatDefault;
+        negFace.hypothesisOffset = 0.0;
+    }
     return impl_->buildSnapshot();
 }
 
@@ -578,20 +587,25 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
     if (!impl_->primitiveInitialized) {
         return impl_->buildSnapshot();
     }
-    const double s = std::clamp(scaleFactor, 0.70, 1.40);
+    const double targetScale = std::clamp(scaleFactor, 0.70, 1.40);
     const double relStd = std::clamp(relativeScaleStd, 0.0005, 0.05);
+    const double priorScale = std::clamp(impl_->appliedScaleFactor, 0.5, 2.0);
+    // Apply only the incremental ratio relative to already-applied scale so repeated taps are strictly idempotent!
+    const double deltaScale = std::clamp(targetScale / priorScale, 0.5, 2.0);
 
     // Scale all three axes around the current local box center.
-    for (int axis = 0; axis < 3; ++axis) {
-        auto& posF = impl_->faces[axis * 2];
-        auto& negF = impl_->faces[axis * 2 + 1];
-        const double center = 0.5 * (posF.coordinate + negF.coordinate);
-        const double half = std::max(0.015, 0.5 * (posF.coordinate - negF.coordinate) * s);
-        posF.coordinate = center + half;
-        negF.coordinate = center - half;
+    if (std::abs(deltaScale - 1.0) > 1e-6) {
+        for (int axis = 0; axis < 3; ++axis) {
+            auto& posF = impl_->faces[axis * 2];
+            auto& negF = impl_->faces[axis * 2 + 1];
+            const double center = 0.5 * (posF.coordinate + negF.coordinate);
+            const double half = std::max(0.015, 0.5 * (posF.coordinate - negF.coordinate) * deltaScale);
+            posF.coordinate = center + half;
+            negF.coordinate = center - half;
+        }
     }
 
-    impl_->appliedScaleFactor *= s;
+    impl_->appliedScaleFactor = targetScale;
     impl_->scaleProvenanceHash = provenanceRootHash;
 
     // Provenance check: only tighten global scale information once per independent physical reference root.

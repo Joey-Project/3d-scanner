@@ -677,6 +677,19 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(fit2.widthMeters, 0.75, accuracy: 0.003)
         XCTAssertEqual(fit2.planeWidthMeters, 0.75, accuracy: 0.003)
         XCTAssertEqual(fit2.boxState.widthMeters, 0.75, accuracy: 0.003)
+
+        // 3. Entering an authoritative manual depth on a planar fit clears the UnboundedUnknown block!
+        XCTAssertTrue(fit2.hasUnboundedUnknownFace)
+        let afterDepth = engine.applyManualDimension(axis: 2, measuredMeters: 0.25, instrumentStdMeters: 0.001)
+        XCTAssertEqual(afterDepth.depthMeters, 0.25, accuracy: 1e-4)
+        XCTAssertFalse(afterDepth.hasUnboundedUnknownFace)
+
+        // 4. Repeated applyScaleCalibration with the same absolute scale factor is strictly idempotent!
+        let s1 = engine.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.003, provenanceRootHash: 77)
+        let s2 = engine.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.003, provenanceRootHash: 77)
+        let s3 = engine.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.003, provenanceRootHash: 77)
+        XCTAssertEqual(s2.widthMeters, s1.widthMeters, accuracy: 1e-4)
+        XCTAssertEqual(s3.widthMeters, s1.widthMeters, accuracy: 1e-4)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

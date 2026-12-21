@@ -17,6 +17,7 @@ public struct CompletedObjectReviewSheet: View {
     @State private var yawAngle: Float = 0.55
     @State private var pitchAngle: Float = 0.35
     @State private var savedConfirmation: Bool = false
+    @State private var saveErrorMessage: String?
 
     public var body: some View {
         NavigationStack {
@@ -118,7 +119,9 @@ public struct CompletedObjectReviewSheet: View {
                                 .font(.caption.monospaced())
                             Slider(value: $capture.slotWidthMM, in: 150...2200, step: 5)
                         }
-                        if let eval = capture.currentFitEvaluation() {
+                        if let eval = capture.evaluateSlotFit(
+                            for: snapshot.primitive, targetName: objectName.isEmpty ? "当前扫描成品" : objectName)
+                        {
                             let d = eval.result.decision
                             let c: Color = (d == .pass ? .green : (d == .fail ? .red : (d == .blockedByUnknown ? .purple : .orange)))
                             Text(
@@ -156,7 +159,7 @@ public struct CompletedObjectReviewSheet: View {
 
                         HStack(spacing: 10) {
                             Button {
-                                saveAsset()
+                                _ = saveAsset()
                             } label: {
                                 Label(
                                     savedConfirmation ? "已保存入库" : "仅保存入库",
@@ -168,10 +171,10 @@ public struct CompletedObjectReviewSheet: View {
                             .tint(savedConfirmation ? .green : .blue)
 
                             Button {
-                                if !savedConfirmation {
-                                    saveAsset()
+                                let ok = savedConfirmation || saveAsset()
+                                if ok {
+                                    onStartNextObject()
                                 }
-                                onStartNextObject()
                             } label: {
                                 Label("保存并扫下一件", systemImage: "arrow.right.circle.fill")
                                     .frame(maxWidth: .infinity)
@@ -180,6 +183,12 @@ public struct CompletedObjectReviewSheet: View {
                             .tint(.green)
                         }
                         .font(.subheadline.bold())
+
+                        if let err = saveErrorMessage {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
                     }
                     .padding(12)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
@@ -209,13 +218,16 @@ public struct CompletedObjectReviewSheet: View {
         }
     }
 
-    private func saveAsset() {
-        capture.saveActiveObjectToLibrary(
+    @discardableResult
+    private func saveAsset() -> Bool {
+        let ok = capture.saveActiveObjectToLibrary(
             name: objectName,
             rigidity: rigidity,
             isReference: isReferenceItem
         )
-        savedConfirmation = true
+        savedConfirmation = ok
+        saveErrorMessage = ok ? nil : "保存失败，请检查设备存储空间后重试（当前成品已保留）"
+        return ok
     }
 
     private func faceColor(_ obs: ObservabilitySource) -> Color {
