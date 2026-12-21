@@ -467,7 +467,9 @@ final class RoomTwinCoreTests: XCTestCase {
             relativeScaleStd: solDerived.relativeScaleStd,
             provenanceRootHash: solDerived.provenanceRootHash
         )
-        XCTAssertEqual(s2.widthStdMeters, s1.widthStdMeters, accuracy: 1e-9)
+        // Applying a correlated derived tool sharing the same provenance root must NEVER tighten uncertainty
+        // beyond the master reference (and relaxes if the replacement calibration is less precise).
+        XCTAssertGreaterThanOrEqual(s2.widthStdMeters, s1.widthStdMeters - 1e-9)
 
         // 3. 4-DoF manual relocalization shift
         let shifted = engine.shiftPrimitive4DoF(deltaWorld: SIMD3(0.10, 0.0, -0.05), deltaYawRadians: 0.25)

@@ -612,7 +612,7 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
                 continue;
             }
             const double center = 0.5 * (posF.coordinate + negF.coordinate);
-            const double half = std::max(0.015, 0.5 * (posF.coordinate - negF.coordinate) * deltaScale);
+            const double half = std::max(0.005, 0.5 * (posF.coordinate - negF.coordinate) * deltaScale);
             posF.coordinate = center + half;
             negF.coordinate = center - half;
         }
@@ -622,24 +622,35 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
     impl_->appliedScaleRelStd = relStd;
     impl_->scaleProvenanceHash = provenanceRootHash;
 
-    // Provenance check: only tighten global scale information once per independent physical reference root.
+    // Provenance check: only tighten global scale information once per independent physical reference root,
+    // while ALWAYS ensuring a replacement calibration with larger uncertainty raises the variance floor.
     const bool isIndependentSource =
         (provenanceRootHash == 0) || impl_->appliedScaleProvenances.insert(provenanceRootHash).second;
-    if (isIndependentSource) {
-        for (int axis = 0; axis < 3; ++axis) {
-            auto& posF = impl_->faces[axis * 2];
-            auto& negF = impl_->faces[axis * 2 + 1];
-            const double span = std::max(0.03, posF.coordinate - negF.coordinate);
-            const double rulerAxisStd = std::max(0.001, span * relStd);
-            const double faceScaleInfo = 1.0 / ((rulerAxisStd / std::sqrt(2.0)) * (rulerAxisStd / std::sqrt(2.0)));
-            // Blend into observed faces without erasing unobserved/unknown face uncertainty.
-            if (posF.observability == FaceObservabilityCode::Observed) {
-                posF.information = std::min(faceScaleInfo, posF.information * 2.2 + 0.35 * faceScaleInfo);
-                posF.minStdFloor = std::min(posF.minStdFloor, std::max(0.0008, rulerAxisStd * 0.5));
+    for (int axis = 0; axis < 3; ++axis) {
+        auto& posF = impl_->faces[axis * 2];
+        auto& negF = impl_->faces[axis * 2 + 1];
+        if (posF.observability == FaceObservabilityCode::UserMeasured ||
+            negF.observability == FaceObservabilityCode::UserMeasured) {
+            continue;
+        }
+        const double span = std::max(0.01, posF.coordinate - negF.coordinate);
+        const double rulerAxisStd = std::max(0.001, span * relStd);
+        const double scalePerFaceStd = rulerAxisStd / std::sqrt(2.0);
+        const double faceScaleInfo = 1.0 / (scalePerFaceStd * scalePerFaceStd);
+
+        for (FaceAccumulator* f : {&posF, &negF}) {
+            if (f->observability != FaceObservabilityCode::Observed) {
+                continue;
             }
-            if (negF.observability == FaceObservabilityCode::Observed) {
-                negF.information = std::min(faceScaleInfo, negF.information * 2.2 + 0.35 * faceScaleInfo);
-                negF.minStdFloor = std::min(negF.minStdFloor, std::max(0.0008, rulerAxisStd * 0.5));
+            if (isIndependentSource) {
+                f->information = std::min(faceScaleInfo, f->information * 2.2 + 0.35 * faceScaleInfo);
+                f->minStdFloor =
+                    std::max(scalePerFaceStd, std::min(f->minStdFloor, std::max(0.0008, rulerAxisStd * 0.5)));
+            } else {
+                // Same provenance root replaced with new scale/uncertainty: never tighten further,
+                // but relax variance & floor if the new calibration is less precise!
+                f->information = std::min(f->information, faceScaleInfo);
+                f->minStdFloor = std::max(f->minStdFloor, scalePerFaceStd);
             }
         }
     }
