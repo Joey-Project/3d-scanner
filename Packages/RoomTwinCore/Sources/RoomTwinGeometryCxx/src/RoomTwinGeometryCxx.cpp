@@ -325,9 +325,9 @@ void RoomTwinEngineFacade::initializeActivePrimitive(Vec3d centerWorld, double y
     impl_->anchorOriginWorld = centerWorld;
     impl_->yawRadians = yawRadians;
 
-    const double hx = std::max(0.03, 0.5 * initialExtentsMeters.x);
-    const double hy = std::max(0.03, 0.5 * initialExtentsMeters.y);
-    const double hz = std::max(0.03, 0.5 * initialExtentsMeters.z);
+    const double hx = std::max(0.005, 0.5 * initialExtentsMeters.x);
+    const double hy = std::max(0.005, 0.5 * initialExtentsMeters.y);
+    const double hz = std::max(0.005, 0.5 * initialExtentsMeters.z);
 
     impl_->faces[0].coordinate = hx;
     impl_->faces[1].coordinate = -hx;
@@ -1603,8 +1603,10 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
 
         // 3. Authoritative manual ruler / tape / laser length factors: r = s * (f_pos - f_neg) - L_meas.
+        bool explicitAxisConstrained[3] = {false, false, false};
         for (int32_t k = 0; k < lengthObsCount; ++k) {
             const int axis = std::clamp(lengthObs[k].axis, 0, 2);
+            explicitAxisConstrained[axis] = true;
             const int posIdx = axis * 2;
             const int negIdx = axis * 2 + 1;
             const double sigma = std::max(0.0003, lengthObs[k].stdDevMeters);
@@ -1615,6 +1617,29 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             J[negIdx] = -state[6];
             J[6] = span;
             addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
+        }
+        // Automatically enforce retained UserMeasured axes as authoritative physical length constraints
+        // so global scale calibration NEVER overwrites an already-entered manual tape/ruler measurement!
+        for (int axis = 0; axis < 3; ++axis) {
+            if (explicitAxisConstrained[axis]) {
+                continue;
+            }
+            const int posIdx = axis * 2;
+            const int negIdx = axis * 2 + 1;
+            if (impl_->faces[posIdx].observability == FaceObservabilityCode::UserMeasured ||
+                impl_->faces[negIdx].observability == FaceObservabilityCode::UserMeasured) {
+                const double measuredLen =
+                    std::max(0.01, impl_->faces[posIdx].coordinate - impl_->faces[negIdx].coordinate);
+                const double sigma =
+                    std::max(0.0005, std::hypot(impl_->faces[posIdx].stdDev(), impl_->faces[negIdx].stdDev()));
+                const double span = state[posIdx] - state[negIdx];
+                const double r = state[6] * span - measuredLen;
+                double J[7] = {};
+                J[posIdx] = state[6];
+                J[negIdx] = -state[6];
+                J[6] = span;
+                addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
+            }
         }
 
         // 4. Calibrated ruler / visual quad global scale factors (incremental relative to already-applied scale!).

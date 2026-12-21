@@ -73,8 +73,9 @@ struct DepthOnlyVertexIn {
 // Depth-only prepass for real LiDAR scene mesh so occluded wireframe lines behind physical walls/objects are hidden.
 vertex float4 depthOnlyVertex(DepthOnlyVertexIn in [[stage_in]], constant OverlayUniforms& u [[buffer(1)]]) {
     float4 clip = u.viewProjection * u.modelMatrix * float4(in.position, 1.0);
-    // Tiny positive depth bias pushes occluder slightly back so lines sitting right on the scanned surface stay crisp!
-    clip.z += 0.0018 * clip.w;
+    // Distance-bounded physical depth bias (~12 mm behind the scanned surface for zNear=0.05m projection):
+    // d(z_ndc)/dz ≈ zNear / w^2 -> Δz_clip = (Δz_phys * zNear) / w ≈ 0.0006 / w.
+    clip.z += 0.0006 / max(clip.w, 0.15);
     return clip;
 }
 

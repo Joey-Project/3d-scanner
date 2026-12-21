@@ -1784,29 +1784,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let camOrigin = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
         let camForward = simd_normalize(-SIMD3<Float>(camT.columns.2.x, camT.columns.2.y, camT.columns.2.z))
 
-        // 1. Prefer ARKit detected plane geometry (Apple Measure style snap)
-        let planeQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .existingPlaneGeometry, alignment: .any)
-        if let hit = session.raycast(planeQuery).first {
-            let t = hit.worldTransform
-            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
-            let dist = Double(simd_distance(camOrigin, pos))
-            let label = abs(normal.y) > 0.75 ? "Horizontal Plane" : "Vertical Plane"
-            return (pos, normal, true, label, dist)
-        }
-
-        // 2. Fallback to ARKit estimated plane
-        let estQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .estimatedPlane, alignment: .any)
-        if let hit = session.raycast(estQuery).first {
-            let t = hit.worldTransform
-            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
-            let dist = Double(simd_distance(camOrigin, pos))
-            let label = abs(normal.y) > 0.75 ? "Estimated Horizontal" : "Estimated Surface"
-            return (pos, normal, false, label, dist)
-        }
-
-        // 3. Fallback to center LiDAR depth pixel
+        // 0. Measure foreground center LiDAR depth first so background walls NEVER override a nearer foreground object!
+        var lidarHit: (pos: SIMD3<Float>, normal: SIMD3<Float>, dist: Double)?
         if let depthMap = frame.sceneDepth?.depthMap {
             CVPixelBufferLockBaseAddress(depthMap, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
@@ -1816,10 +1795,40 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             if let base = CVPixelBufferGetBaseAddress(depthMap) {
                 let z = base.advanced(by: (dH / 2) * dRow).assumingMemoryBound(to: Float.self)[dW / 2]
                 if z.isFinite && z >= 0.18 && z <= 4.0 {
-                    let pos = camOrigin + camForward * z
-                    return (pos, -camForward, false, "LiDAR Surface", Double(z))
+                    lidarHit = (camOrigin + camForward * z, -camForward, Double(z))
                 }
             }
+        }
+
+        // 1. Prefer ARKit detected plane geometry ONLY when it agrees with (or is no farther than +8cm behind) nearest LiDAR depth
+        let planeQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .existingPlaneGeometry, alignment: .any)
+        if let hit = session.raycast(planeQuery).first {
+            let t = hit.worldTransform
+            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let dist = Double(simd_distance(camOrigin, pos))
+            if lidarHit == nil || dist <= lidarHit!.dist + 0.08 {
+                let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
+                let label = abs(normal.y) > 0.75 ? "Horizontal Plane" : "Vertical Plane"
+                return (pos, normal, true, label, dist)
+            }
+        }
+
+        // 2. Fallback to ARKit estimated plane (only if not behind nearer foreground LiDAR surface)
+        let estQuery = ARRaycastQuery(origin: camOrigin, direction: camForward, allowing: .estimatedPlane, alignment: .any)
+        if let hit = session.raycast(estQuery).first {
+            let t = hit.worldTransform
+            let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let dist = Double(simd_distance(camOrigin, pos))
+            if lidarHit == nil || dist <= lidarHit!.dist + 0.08 {
+                let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
+                let label = abs(normal.y) > 0.75 ? "Estimated Horizontal" : "Estimated Surface"
+                return (pos, normal, false, label, dist)
+            }
+        }
+
+        // 3. Return nearest measured foreground LiDAR surface
+        if let lidarHit {
+            return (lidarHit.pos, lidarHit.normal, false, "LiDAR Surface", lidarHit.dist)
         }
         return nil
     }

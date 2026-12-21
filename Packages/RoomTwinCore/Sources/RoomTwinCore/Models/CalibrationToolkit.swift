@@ -260,7 +260,7 @@ public final class CalibrationToolkitStore: @unchecked Sendable {
     public func upsert(_ target: CalibrationTargetRecord) throws -> [CalibrationTargetRecord] {
         lock.lock()
         defer { lock.unlock() }
-        var list = (try? loadUnlocked()) ?? CalibrationTargetRecord.defaultEverydayPresets()
+        var list = try loadUnlocked()
         if let idx = list.firstIndex(where: { $0.id == target.id }) {
             list[idx] = target
         } else {
