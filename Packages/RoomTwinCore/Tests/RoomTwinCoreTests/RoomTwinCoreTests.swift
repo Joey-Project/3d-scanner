@@ -763,6 +763,41 @@ final class RoomTwinCoreTests: XCTestCase {
         // Left (-X) and Back (-Z) have zero real surface points, so width uncertainty must remain high (~35mm), not ~3.5mm!
         XCTAssertGreaterThan(fitMovedCam.widthStdMeters, 0.025)
         XCTAssertGreaterThanOrEqual(fitMovedCam.widthStdMeters, fitFrontRight.widthStdMeters - 0.005)
+
+        // 7. Trimming a planar face (-10mm on Right) must propagate to BOTH boxState and planar shape after refit!
+        let trimPlaneEngine = GeometryEngineBridge()
+        _ = trimPlaneEngine.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        _ = trimPlaneEngine.trimFace(.rightPosX, deltaMeters: -0.010)
+        let afterTrimRefit = trimPlaneEngine.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(afterTrimRefit.planeWidthMeters, afterTrimRefit.boxState.widthMeters, accuracy: 1e-6)
+        XCTAssertEqual(afterTrimRefit.planeWidthMeters, 0.590, accuracy: 0.003)
+        XCTAssertEqual(afterTrimRefit.centerX, afterTrimRefit.boxState.centerX, accuracy: 1e-6)
+        XCTAssertEqual(afterTrimRefit.centerX, -0.005, accuracy: 0.003)
+
+        // 8. Authoritative manual measurement (750 ± 1mm) must remain strictly untouched during repeated FP64 scale refinement!
+        let manualScaleEngine = GeometryEngineBridge()
+        manualScaleEngine.initializeActivePrimitive(
+            centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        _ = manualScaleEngine.applyManualDimension(axis: 0, measuredMeters: 0.750, instrumentStdMeters: 0.001)
+        let tightScale = [FactorGraphScaleInput(measuredScale: 1.04, relativeStdDev: 0.001, provenanceRootHash: 888)]
+        let mr1 = manualScaleEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: tightScale)
+        let mr2 = manualScaleEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: tightScale)
+        XCTAssertEqual(mr1.widthMeters, 0.750, accuracy: 1e-6)
+        XCTAssertEqual(mr1.widthStdMeters, 0.001, accuracy: 1e-5)
+        XCTAssertEqual(mr2.widthMeters, 0.750, accuracy: 1e-6)
+        XCTAssertEqual(mr2.widthStdMeters, 0.001, accuracy: 1e-5)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

@@ -1563,28 +1563,28 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.planeNormalWorld = planeN;
     snap.planeAxisUWorld = planeU;
     snap.planeAxisVWorld = planeV;
-    snap.planeWidthMeters = finalPlaneW;
-    snap.planeHeightMeters = finalPlaneH;
+    snap.planeWidthMeters = snap.boxSnapshot.widthMeters;
+    snap.planeHeightMeters = isHorizontalPlanar ? snap.boxSnapshot.depthMeters : snap.boxSnapshot.heightMeters;
     snap.planeWidthStdMeters = snap.boxSnapshot.widthStdMeters;
     snap.planeHeightStdMeters = isHorizontalPlanar ? snap.boxSnapshot.depthStdMeters : snap.boxSnapshot.heightStdMeters;
     snap.planeThicknessMeters = planeThick;
     snap.planeRmsMeters = planeRms;
 
-    snap.cylinderRadiusMeters = finalCylRadius;
+    snap.cylinderRadiusMeters = 0.5 * snap.boxSnapshot.widthMeters;
     const double boxRadiusStd = 0.5 * snap.boxSnapshot.widthStdMeters;
     snap.cylinderRadiusStdMeters =
         hasAuthoritativeWidth ? boxRadiusStd : std::max(boxRadiusStd, std::max(0.003, cylRms * 0.6));
-    snap.cylinderHeightMeters = finalCylHeight;
+    snap.cylinderHeightMeters = snap.boxSnapshot.heightMeters;
     snap.cylinderHeightStdMeters = snap.boxSnapshot.heightStdMeters;
     snap.cylinderCircularityRmsMeters = cylRms;
     snap.boxPerimeterRmsMeters = boxPerimRms;
 
     switch (chosen) {
     case ShapeKind::Planar:
-        snap.centerWorld = planeCenterWorld;
+        snap.centerWorld = snap.boxSnapshot.centerWorld;
         snap.yawRadians = snap.boxSnapshot.yawRadians;
-        snap.widthMeters = finalPlaneW;
-        snap.heightMeters = finalPlaneH;
+        snap.widthMeters = snap.planeWidthMeters;
+        snap.heightMeters = snap.planeHeightMeters;
         // Single-sided planar surface (e.g. closed door): depth is unobserved, never fabricated!
         snap.depthMeters = 0.0;
         snap.depthObserved = false;
@@ -1593,11 +1593,11 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.depthStdMeters = 0.0;
         break;
     case ShapeKind::Cylinder:
-        snap.centerWorld = {cylCx, boxCenterWorld.y, cylCz};
-        snap.yawRadians = boxYaw;
-        snap.widthMeters = 2.0 * finalCylRadius;
-        snap.heightMeters = finalCylHeight;
-        snap.depthMeters = 2.0 * finalCylRadius;
+        snap.centerWorld = snap.boxSnapshot.centerWorld;
+        snap.yawRadians = snap.boxSnapshot.yawRadians;
+        snap.widthMeters = 2.0 * snap.cylinderRadiusMeters;
+        snap.heightMeters = snap.cylinderHeightMeters;
+        snap.depthMeters = 2.0 * snap.cylinderRadiusMeters;
         snap.depthObserved = true;
         snap.widthStdMeters = 2.0 * snap.cylinderRadiusStdMeters;
         snap.heightStdMeters = snap.cylinderHeightStdMeters;
@@ -1727,6 +1727,38 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
     }
 
+    // Identify retained UserMeasured axes (when no explicit replacement lengthObs is passed for that axis)
+    // so global LiDAR scale refinement NEVER distorts or overwrites an authoritative tape/laser dimension!
+    bool explicitLengthAxis[3] = {false, false, false};
+    for (int32_t k = 0; k < lengthObsCount; ++k) {
+        explicitLengthAxis[std::clamp(lengthObs[k].axis, 0, 2)] = true;
+    }
+    bool retainedManualAxis[3] = {false, false, false};
+    double retainedPosCoord[3] = {};
+    double retainedNegCoord[3] = {};
+    double retainedPosInfo[3] = {};
+    double retainedNegInfo[3] = {};
+    double retainedPosFloor[3] = {};
+    double retainedNegFloor[3] = {};
+    double retainedSpanVar[3] = {};
+    for (int a = 0; a < 3; ++a) {
+        const int pIdx = a * 2;
+        const int nIdx = a * 2 + 1;
+        if (!explicitLengthAxis[a] && (impl_->faces[pIdx].observability == FaceObservabilityCode::UserMeasured ||
+                                       impl_->faces[nIdx].observability == FaceObservabilityCode::UserMeasured)) {
+            retainedManualAxis[a] = true;
+            retainedPosCoord[a] = impl_->faces[pIdx].coordinate;
+            retainedNegCoord[a] = impl_->faces[nIdx].coordinate;
+            retainedPosInfo[a] = impl_->faces[pIdx].information;
+            retainedNegInfo[a] = impl_->faces[nIdx].information;
+            retainedPosFloor[a] = impl_->faces[pIdx].minStdFloor;
+            retainedNegFloor[a] = impl_->faces[nIdx].minStdFloor;
+            const double pStd = impl_->faces[pIdx].stdDev();
+            const double nStd = impl_->faces[nIdx].stdDev();
+            retainedSpanVar[a] = pStd * pStd + nStd * nStd;
+        }
+    }
+
     auto assemble = [&](const double state[7], double H[7][7], double g[7], double& totalCost, int32_t& outliers) {
         for (int i = 0; i < 7; ++i) {
             g[i] = 0.0;
@@ -1787,10 +1819,8 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
 
         // 3. Authoritative manual ruler / tape / laser length factors: r = s * (f_pos - f_neg) - L_meas.
-        bool explicitAxisConstrained[3] = {false, false, false};
         for (int32_t k = 0; k < lengthObsCount; ++k) {
             const int axis = std::clamp(lengthObs[k].axis, 0, 2);
-            explicitAxisConstrained[axis] = true;
             const int posIdx = axis * 2;
             const int negIdx = axis * 2 + 1;
             const double sigma = std::max(0.0003, lengthObs[k].stdDevMeters);
@@ -1801,29 +1831,6 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             J[negIdx] = -state[6];
             J[6] = span;
             addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
-        }
-        // Automatically enforce retained UserMeasured axes as authoritative physical length constraints
-        // so global scale calibration NEVER overwrites an already-entered manual tape/ruler measurement!
-        for (int axis = 0; axis < 3; ++axis) {
-            if (explicitAxisConstrained[axis]) {
-                continue;
-            }
-            const int posIdx = axis * 2;
-            const int negIdx = axis * 2 + 1;
-            if (impl_->faces[posIdx].observability == FaceObservabilityCode::UserMeasured ||
-                impl_->faces[negIdx].observability == FaceObservabilityCode::UserMeasured) {
-                const double measuredLen =
-                    std::max(0.01, impl_->faces[posIdx].coordinate - impl_->faces[negIdx].coordinate);
-                const double sigma =
-                    std::max(0.0005, std::hypot(impl_->faces[posIdx].stdDev(), impl_->faces[negIdx].stdDev()));
-                const double span = state[posIdx] - state[negIdx];
-                const double r = state[6] * span - measuredLen;
-                double J[7] = {};
-                J[posIdx] = state[6];
-                J[negIdx] = -state[6];
-                J[6] = span;
-                addFactor(J, r, 1.0 / (sigma * sigma), 0.04);
-            }
         }
 
         // 4. Calibrated ruler / visual quad global scale factors (incremental relative to already-applied scale!).
@@ -1939,8 +1946,22 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
     // Write refined scaled coordinates & full propagated dimensional variance (including scale uncertainty
     // and cross-face covariance from dimCov) back into the active primitive so downstream slot fit matches report!
     for (int a = 0; a < 3; ++a) {
+        if (retainedManualAxis[a]) {
+            // Preserve authoritative physical tape/laser measurement & uncertainty unchanged by global LiDAR scaling.
+            impl_->faces[a * 2].coordinate = retainedPosCoord[a];
+            impl_->faces[a * 2 + 1].coordinate = retainedNegCoord[a];
+            impl_->faces[a * 2].information = retainedPosInfo[a];
+            impl_->faces[a * 2 + 1].information = retainedNegInfo[a];
+            impl_->faces[a * 2].minStdFloor = retainedPosFloor[a];
+            impl_->faces[a * 2 + 1].minStdFloor = retainedNegFloor[a];
+            for (int other = 0; other < 3; ++other) {
+                dimCov[a][other] = (other == a) ? retainedSpanVar[a] : 0.0;
+                dimCov[other][a] = (other == a) ? retainedSpanVar[a] : 0.0;
+            }
+            continue;
+        }
         const double mid = 0.5 * (x[a * 2] + x[a * 2 + 1]);
-        const double scaledHalf = std::max(0.01, 0.5 * x[6] * (x[a * 2] - x[a * 2 + 1]));
+        const double scaledHalf = std::max(0.005, 0.5 * x[6] * (x[a * 2] - x[a * 2 + 1]));
         impl_->faces[a * 2].coordinate = mid + scaledHalf;
         impl_->faces[a * 2 + 1].coordinate = mid - scaledHalf;
         // buildSnapshot computes axisStd = hypot(posStd, negStd); set each face's variance to 0.5 * dimCov[a][a]!
@@ -1963,9 +1984,9 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
     report.estimatedScale = impl_->appliedScaleFactor;
     report.scaleStdDev = std::sqrt(std::max(0.0, cov[6][6])) * priorAppliedScale;
     impl_->appliedScaleRelStd = report.scaleStdDev / std::max(0.5, impl_->appliedScaleFactor);
-    report.widthMeters = std::max(0.02, x[6] * (x[0] - x[1]));
-    report.heightMeters = std::max(0.02, x[6] * (x[2] - x[3]));
-    report.depthMeters = std::max(0.02, x[6] * (x[4] - x[5]));
+    report.widthMeters = std::max(0.01, impl_->faces[0].coordinate - impl_->faces[1].coordinate);
+    report.heightMeters = std::max(0.01, impl_->faces[2].coordinate - impl_->faces[3].coordinate);
+    report.depthMeters = std::max(0.01, impl_->faces[4].coordinate - impl_->faces[5].coordinate);
     report.widthStdMeters = std::sqrt(std::max(0.0, dimCov[0][0]));
     report.heightStdMeters = std::sqrt(std::max(0.0, dimCov[1][1]));
     report.depthStdMeters = std::sqrt(std::max(0.0, dimCov[2][2]));
