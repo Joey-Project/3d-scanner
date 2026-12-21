@@ -531,9 +531,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
             shape.planeHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
         case .cylinder:
-            shape.cylinderRadiusMeters = max(0.01, 0.25 * (prim.widthMeters + prim.depthMeters))
+            let diam = prim.widthMeters
+            let diamStd = overrideWidthStd ?? prim.widthStdMeters
+            shape.cylinderRadiusMeters = max(0.01, 0.5 * diam)
+            shape.cylinderRadiusStdMeters = max(0.0005, 0.5 * diamStd)
             shape.cylinderHeightMeters = prim.heightMeters
             shape.cylinderHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+            shape.widthMeters = diam
+            shape.depthMeters = diam
+            shape.widthStdMeters = diamStd
+            shape.depthStdMeters = diamStd
         case .box, .freeform, .auto:
             break
         }
@@ -869,11 +876,21 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func applyManualDimension(axis: Int, measuredMM: Double, stdMM: Double = 1.0) {
         let prev = activePrimitive
-        let updated = geometryEngine.applyManualDimension(
+        let stdM = max(0.2, stdMM) / 1000.0
+        var updated = geometryEngine.applyManualDimension(
             axis: axis,
             measuredMeters: measuredMM / 1000.0,
-            instrumentStdMeters: max(0.2, stdMM) / 1000.0
+            instrumentStdMeters: stdM
         )
+        // For cylinders, X (width) and Z (depth) are coupled diameter axes — keep both synchronized!
+        if activeShape?.detectedKind == .cylinder && (axis == 0 || axis == 2) {
+            let coupledAxis = (axis == 0) ? 2 : 0
+            updated = geometryEngine.applyManualDimension(
+                axis: coupledAxis,
+                measuredMeters: measuredMM / 1000.0,
+                instrumentStdMeters: stdM
+            )
+        }
         activePrimitive = updated
         syncActiveShape(with: updated)
         let label = axis == 0 ? "W" : (axis == 1 ? "H" : "D")
@@ -1345,12 +1362,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
 
             // Refresh the multi-shape fit from the latest live growing LiDAR surface mesh (Plane / Cylinder / Box / Freeform).
-            let fCam = SIMD3<Double>(
-                Double(chosenFrame.camera.transform.columns.3.x),
-                Double(chosenFrame.camera.transform.columns.3.y),
-                Double(chosenFrame.camera.transform.columns.3.z)
-            )
-            self.refitSelectedSurfaceFromLiveMesh(cameraOverride: fCam)
+            if !self.is4DoFAlignMode {
+                let fCam = SIMD3<Double>(
+                    Double(chosenFrame.camera.transform.columns.3.x),
+                    Double(chosenFrame.camera.transform.columns.3.y),
+                    Double(chosenFrame.camera.transform.columns.3.z)
+                )
+                self.refitSelectedSurfaceFromLiveMesh(cameraOverride: fCam)
+            }
             if let shape = self.activeShape, shape.initialized {
                 self.convergenceBanner = "\(isAuto ? "Auto " : "")KF #\(self.capturedCount + 1) · \(shape.summaryReadoutMM)"
             }
@@ -1572,7 +1591,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.meshManager.upsert(meshAnchors: box.anchors)
             self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
-            if self.hasValidSelection && self.workflowStage != .completed {
+            if self.hasValidSelection && self.workflowStage != .completed && !self.is4DoFAlignMode {
                 self.refitSelectedSurfaceFromLiveMesh()
             }
         }
@@ -1586,7 +1605,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             guard let self else { return }
             self.meshManager.upsert(meshAnchors: box.anchors)
             self.scannedMeshTriangles = self.meshManager.scannedTriangleCount
-            if self.hasValidSelection && self.workflowStage != .completed {
+            if self.hasValidSelection && self.workflowStage != .completed && !self.is4DoFAlignMode {
                 self.refitSelectedSurfaceFromLiveMesh()
             }
         }
@@ -1687,12 +1706,20 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 self.applyBrushSampleAtCurrentReticle()
             }
 
-            // Auto-capture keyframes during Step 2 (Refine) once object is scoped.
-            if self.workflowStage == .refine, let prim = self.activePrimitive, prim.initialized {
+            // Auto-capture keyframes during Step 2 (Refine) ONLY when the selected target projects inside
+            // the live camera ROI and has valid current-frame surface depth!
+            if self.workflowStage == .refine, !self.is4DoFAlignMode, let prim = self.activePrimitive, prim.initialized {
                 if self.frameCounter % 3 == 0 {
                     let (_, _, gyroMag) = self.imuRecorder.snapshot()
                     let camPos = SIMD3<Double>(
                         Double(camTransform.columns.3.x), Double(camTransform.columns.3.y), Double(camTransform.columns.3.z))
+                    let clip =
+                        (proj * portraitView)
+                        * SIMD4<Float>(
+                            Float(prim.centerWorld.x), Float(prim.centerWorld.y), Float(prim.centerWorld.z), 1.0)
+                    let targetInROI =
+                        clip.w > 0.18 && abs(clip.x / clip.w) <= 0.72 && abs(clip.y / clip.w) <= 0.72
+                    let hasLiveTargetDepth = targetInROI && (self.reticleDistanceMeters != nil)
                     let eval = self.autoCaptureSM.evaluate(
                         enabled: self.autoCaptureEnabled,
                         timestamp: frameTs,
@@ -1700,7 +1727,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                         gyroMagnitudeRadPerSec: gyroMag,
                         cameraPos: camPos,
                         targetCenter: prim.centerWorld,
-                        hasValidDepthInROI: !self.latestROIPointsDouble.isEmpty
+                        hasValidDepthInROI: hasLiveTargetDepth
                     )
                     self.autoCapturePhase = eval.phase
                     self.autoCaptureProgress = eval.stabilityProgress
