@@ -639,6 +639,18 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(report2.widthMeters, report.widthMeters, accuracy: 0.004)
         XCTAssertEqual(report3.widthMeters, report.widthMeters, accuracy: 0.004)
         XCTAssertEqual(report3.estimatedScale, 1.04, accuracy: 0.008)
+
+        // Repeated refinement with a noisy (2%) scale observation must anchor the LiDAR baseline prior to 1.0
+        // rather than recentering it each call (strictly idempotent widths without new evidence).
+        let noisyEngine = GeometryEngineBridge()
+        noisyEngine.initializeActivePrimitive(
+            centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        let noisyScale = [FactorGraphScaleInput(measuredScale: 1.04, relativeStdDev: 0.02, provenanceRootHash: 777)]
+        let rA = noisyEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: noisyScale)
+        let rB = noisyEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: noisyScale)
+        let rC = noisyEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: noisyScale)
+        XCTAssertEqual(rB.widthMeters, rA.widthMeters, accuracy: 1e-6)
+        XCTAssertEqual(rC.widthMeters, rA.widthMeters, accuracy: 1e-6)
     }
 
     func testS1RefitPreservesManualConstraintsAndPlanarFlatnessUsesFittedPlane() {

@@ -1671,11 +1671,15 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             const double priorInfo = std::max(1.0 / (0.045 * 0.045), impl_->faces[f].information * 0.5);
             addFactor(J, state[f] - impl_->faces[f].coordinate, priorInfo, 1e6);
         }
-        // LiDAR baseline scale prior: ~1.5% relative std around 1.0.
+        // LiDAR baseline scale prior: ~1.5% relative std anchored to original sensor scale 1.0
+        // (transformed into incremental coordinates relative to priorAppliedScale so repeated
+        // refinement runs without new evidence remain strictly idempotent).
         {
+            const double targetBaselineDelta = 1.0 / priorAppliedScale;
+            const double baselineSigma = 0.015 / priorAppliedScale;
             double J[7] = {};
             J[6] = 1.0;
-            addFactor(J, state[6] - 1.0, 1.0 / (0.015 * 0.015), 1e6);
+            addFactor(J, state[6] - targetBaselineDelta, 1.0 / (baselineSigma * baselineSigma), 1e6);
         }
 
         // 2. Multi-view face observation factors (Huber robust loss down-weights shadow & edge-bleed outliers!).

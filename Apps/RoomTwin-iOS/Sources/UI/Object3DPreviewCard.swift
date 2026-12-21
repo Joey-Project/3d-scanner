@@ -16,8 +16,18 @@ public struct CompletedObjectReviewSheet: View {
     @State private var isReferenceItem: Bool = false
     @State private var yawAngle: Float = 0.55
     @State private var pitchAngle: Float = 0.35
-    @State private var savedConfirmation: Bool = false
+    @State private var savedAssetId: String?
+    @State private var savedName: String = ""
+    @State private var savedRigidity: ObjectRigidity = .static
+    @State private var savedIsReferenceItem: Bool = false
     @State private var saveErrorMessage: String?
+
+    private var isSavedUpToDate: Bool {
+        savedAssetId != nil
+            && savedName == objectName
+            && savedRigidity == rigidity
+            && savedIsReferenceItem == isReferenceItem
+    }
 
     public var body: some View {
         NavigationStack {
@@ -162,16 +172,16 @@ public struct CompletedObjectReviewSheet: View {
                                 _ = saveAsset()
                             } label: {
                                 Label(
-                                    savedConfirmation ? "已保存入库" : "仅保存入库",
-                                    systemImage: savedConfirmation ? "checkmark.circle.fill" : "square.and.arrow.down"
+                                    isSavedUpToDate ? "已保存入库" : (savedAssetId != nil ? "更新已存记录" : "仅保存入库"),
+                                    systemImage: isSavedUpToDate ? "checkmark.circle.fill" : "square.and.arrow.down"
                                 )
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .tint(savedConfirmation ? .green : .blue)
+                            .tint(isSavedUpToDate ? .green : .blue)
 
                             Button {
-                                let ok = savedConfirmation || saveAsset()
+                                let ok = isSavedUpToDate || saveAsset()
                                 if ok {
                                     onStartNextObject()
                                 }
@@ -220,14 +230,23 @@ public struct CompletedObjectReviewSheet: View {
 
     @discardableResult
     private func saveAsset() -> Bool {
+        let targetId = savedAssetId ?? UUID().uuidString
         let ok = capture.saveActiveObjectToLibrary(
+            assetId: targetId,
             name: objectName,
             rigidity: rigidity,
             isReference: isReferenceItem,
             overridePrimitive: snapshot.primitive
         )
-        savedConfirmation = ok
-        saveErrorMessage = ok ? nil : "保存失败，请检查设备存储空间后重试（当前成品已保留）"
+        if ok {
+            savedAssetId = targetId
+            savedName = objectName
+            savedRigidity = rigidity
+            savedIsReferenceItem = isReferenceItem
+            saveErrorMessage = nil
+        } else {
+            saveErrorMessage = "保存失败，请检查设备存储空间后重试（当前成品已保留）"
+        }
         return ok
     }
 

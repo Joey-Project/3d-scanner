@@ -920,8 +920,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     /// Saves a scanned object (explicit reviewed snapshot primitive or live activePrimitive) into the personal library.
+    /// Pass an existing `assetId` to update that saved record in place instead of creating a duplicate.
     @discardableResult
     public func saveActiveObjectToLibrary(
+        assetId: String? = nil,
         name: String,
         rigidity: ObjectRigidity,
         isReference: Bool,
@@ -934,14 +936,20 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = cleanName.isEmpty ? "Object #\(libraryAssets.count + 1)" : cleanName
+        let resolvedId = assetId ?? UUID().uuidString
+        let existingCreatedUTC = libraryAssets.first(where: { $0.id == resolvedId })?.createdUTC
+        let nowUTC = ISO8601DateFormatter().string(from: Date())
         let asset = PersonalObjectAsset(
+            id: resolvedId,
             name: finalName,
             category: isReference ? "reference" : "furniture",
             rigidity: rigidity,
             isReferenceItem: isReference,
             primitive: prim,
             articulatedSwingMeters: max(0, swingMM) / 1000.0,
-            sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent
+            sourceBundleId: activeBundleURL?.deletingPathExtension().lastPathComponent,
+            createdUTC: existingCreatedUTC ?? nowUTC,
+            updatedUTC: nowUTC
         )
         do {
             libraryAssets = try assetStore.upsert(asset)
@@ -1476,6 +1484,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     // MARK: - Live Metal Render Snapshot
 
+    private func resolvedRenderTarget() -> (primitive: PrimitiveBoxState?, shape: FittedShapeState?) {
+        if showVirtualSlotOverlay,
+            let selId = selectedAssetForFitId,
+            let asset = libraryAssets.first(where: { $0.id == selId })
+        {
+            return (asset.primitive, nil)
+        }
+        return (hasValidSelection ? activePrimitive : nil, hasValidSelection ? activeShape : nil)
+    }
+
     public func currentRenderSnapshot(viewportSize: CGSize, renderer: MetalOverlayRenderer?) -> (
         CVPixelBuffer?, OverlayRenderConfig, LiveOverlayGeometry
     ) {
@@ -1508,9 +1526,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 useBrushSelection: scopingMode == .brush,
                 showSurfaceContours: showSurfaceContours
             )
+            let renderTarget = resolvedRenderTarget()
             let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-                primitive: hasValidSelection ? activePrimitive : nil,
-                fittedShape: hasValidSelection ? activeShape : nil,
+                primitive: renderTarget.primitive,
+                fittedShape: renderTarget.shape,
                 cameraWorldPosition: camPos,
                 hiddenLineMode: hiddenLineMode,
                 surfaceReticle: workflowStage == .scanAndSelect ? surfaceReticle : nil,
@@ -1565,9 +1584,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             useBrushSelection: scopingMode == .brush,
             showSurfaceContours: showSurfaceContours
         )
+        let renderTarget = resolvedRenderTarget()
         let liveGeom = PrimitiveOverlayGeometryBuilder.build(
-            primitive: hasValidSelection ? activePrimitive : nil,
-            fittedShape: hasValidSelection ? activeShape : nil,
+            primitive: renderTarget.primitive,
+            fittedShape: renderTarget.shape,
             cameraWorldPosition: camPosF,
             hiddenLineMode: hiddenLineMode,
             surfaceReticle: (workflowStage == .scanAndSelect || isBrushPaintingActive) ? surfaceReticle : nil,
