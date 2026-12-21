@@ -1465,25 +1465,32 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.requestedKind = requestedKind;
     snap.detectedKind = chosen;
     snap.samplePointCount = pointCount;
+    snap.boxSnapshot = impl_->buildSnapshot();
+    snap.hasUnboundedUnknownFace = snap.boxSnapshot.hasUnboundedUnknownFace;
+
+    const bool hasAuthoritativeWidth = impl_->faces[0].observability == FaceObservabilityCode::UserMeasured ||
+                                       impl_->faces[1].observability == FaceObservabilityCode::UserMeasured ||
+                                       std::abs(impl_->appliedScaleFactor - 1.0) > 1e-6 ||
+                                       !impl_->appliedScaleProvenances.empty();
+
     snap.planeNormalWorld = planeN;
     snap.planeAxisUWorld = planeU;
     snap.planeAxisVWorld = planeV;
     snap.planeWidthMeters = finalPlaneW;
     snap.planeHeightMeters = finalPlaneH;
-    snap.planeWidthStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[0].stdDev() * 1.414);
-    snap.planeHeightStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[2].stdDev() * 1.414);
+    snap.planeWidthStdMeters = snap.boxSnapshot.widthStdMeters;
+    snap.planeHeightStdMeters = snap.boxSnapshot.heightStdMeters;
     snap.planeThicknessMeters = planeThick;
     snap.planeRmsMeters = planeRms;
 
     snap.cylinderRadiusMeters = finalCylRadius;
-    snap.cylinderRadiusStdMeters = std::max(0.003, std::max(effStd, cylRms * 0.6));
+    const double boxRadiusStd = 0.5 * snap.boxSnapshot.widthStdMeters;
+    snap.cylinderRadiusStdMeters =
+        hasAuthoritativeWidth ? boxRadiusStd : std::max(boxRadiusStd, std::max(0.003, cylRms * 0.6));
     snap.cylinderHeightMeters = finalCylHeight;
-    snap.cylinderHeightStdMeters = std::min(std::max(0.003, effStd * 1.4), impl_->faces[2].stdDev() * 1.414);
+    snap.cylinderHeightStdMeters = snap.boxSnapshot.heightStdMeters;
     snap.cylinderCircularityRmsMeters = cylRms;
     snap.boxPerimeterRmsMeters = boxPerimRms;
-
-    snap.boxSnapshot = impl_->buildSnapshot();
-    snap.hasUnboundedUnknownFace = snap.boxSnapshot.hasUnboundedUnknownFace;
 
     switch (chosen) {
     case ShapeKind::Planar:

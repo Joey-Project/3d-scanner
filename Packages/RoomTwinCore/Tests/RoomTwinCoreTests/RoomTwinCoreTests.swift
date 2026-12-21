@@ -679,8 +679,8 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertLessThan(flat.rmsMeters, 0.002)
         XCTAssertFalse(flat.hasSignificantBump)
 
-        // 2. Manual dimension override (0.75m width) must survive subsequent refits from incoming keyframes!
-        _ = engine.applyManualDimension(axis: 0, measuredMeters: 0.75, instrumentStdMeters: 0.001)
+        // 2. Manual dimension override (0.75m ± 10mm width) must survive subsequent refits with authoritative std preserved!
+        _ = engine.applyManualDimension(axis: 0, measuredMeters: 0.75, instrumentStdMeters: 0.010)
         let fit2 = engine.fitMultiShape(
             worldPoints: planePts,
             seedWorldPos: SIMD3(0, 0, -1.20),
@@ -691,6 +691,8 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(fit2.widthMeters, 0.75, accuracy: 0.003)
         XCTAssertEqual(fit2.planeWidthMeters, 0.75, accuracy: 0.003)
         XCTAssertEqual(fit2.boxState.widthMeters, 0.75, accuracy: 0.003)
+        XCTAssertEqual(fit2.widthStdMeters, fit2.boxState.widthStdMeters, accuracy: 1e-6)
+        XCTAssertEqual(fit2.widthStdMeters, 0.010, accuracy: 0.0005)
 
         // 3. Entering an authoritative manual depth on a planar fit clears the UnboundedUnknown block!
         XCTAssertTrue(fit2.hasUnboundedUnknownFace)

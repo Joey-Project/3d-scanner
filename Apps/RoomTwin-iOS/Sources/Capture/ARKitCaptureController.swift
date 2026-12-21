@@ -663,8 +663,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         paintedSurfaceCount = meshManager.paintedVoxelCount
         canUndoPaintStroke = meshManager.canUndoPaintStroke
         if paintedSurfaceCount == 0 {
-            activeShape = nil
-            activePrimitive = nil
+            clearCurrentSelection()
         } else {
             refitSelectedSurfaceFromLiveMesh()
         }
