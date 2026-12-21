@@ -115,6 +115,7 @@ struct RoomTwinEngineFacade::Impl {
     int32_t fusedFrameCount = 0;
     std::set<int32_t> visitedViewBins{};
     double appliedScaleFactor = 1.0;
+    double appliedScaleRelStd = 0.0;
     int32_t scaleProvenanceHash = 0;
     std::set<int32_t> appliedScaleProvenances{};
     FittedShapeSnapshot activeShape{};
@@ -130,6 +131,7 @@ struct RoomTwinEngineFacade::Impl {
         fusedFrameCount = 0;
         visitedViewBins.clear();
         appliedScaleFactor = 1.0;
+        appliedScaleRelStd = 0.0;
         scaleProvenanceHash = 0;
         appliedScaleProvenances.clear();
         activeShape = FittedShapeSnapshot{};
@@ -617,6 +619,7 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
     }
 
     impl_->appliedScaleFactor = targetScale;
+    impl_->appliedScaleRelStd = relStd;
     impl_->scaleProvenanceHash = provenanceRootHash;
 
     // Provenance check: only tighten global scale information once per independent physical reference root.
@@ -745,33 +748,47 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
         const Vec3d lp = impl_->worldToLocal(worldPoints[i]);
         bool inFootprint = false;
         double residual = 0.0; // positive = protruding outward, negative = recessed inward
+        double minAdjacentDist = 1e9;
         switch (idx) {
         case 0: // +X
             inFootprint = (lp.y >= yMin - kPad && lp.y <= yMax + kPad && lp.z >= zMin - kPad && lp.z <= zMax + kPad);
             residual = lp.x - planeCoord;
+            minAdjacentDist = std::min(std::min(std::abs(lp.y - yMin), std::abs(lp.y - yMax)),
+                                       std::min(std::abs(lp.z - zMin), std::abs(lp.z - zMax)));
             break;
         case 1: // -X
             inFootprint = (lp.y >= yMin - kPad && lp.y <= yMax + kPad && lp.z >= zMin - kPad && lp.z <= zMax + kPad);
             residual = planeCoord - lp.x;
+            minAdjacentDist = std::min(std::min(std::abs(lp.y - yMin), std::abs(lp.y - yMax)),
+                                       std::min(std::abs(lp.z - zMin), std::abs(lp.z - zMax)));
             break;
         case 2: // +Y
             inFootprint = (lp.x >= xMin - kPad && lp.x <= xMax + kPad && lp.z >= zMin - kPad && lp.z <= zMax + kPad);
             residual = lp.y - planeCoord;
+            minAdjacentDist = std::min(std::min(std::abs(lp.x - xMin), std::abs(lp.x - xMax)),
+                                       std::min(std::abs(lp.z - zMin), std::abs(lp.z - zMax)));
             break;
         case 3: // -Y
             inFootprint = (lp.x >= xMin - kPad && lp.x <= xMax + kPad && lp.z >= zMin - kPad && lp.z <= zMax + kPad);
             residual = planeCoord - lp.y;
+            minAdjacentDist = std::min(std::min(std::abs(lp.x - xMin), std::abs(lp.x - xMax)),
+                                       std::min(std::abs(lp.z - zMin), std::abs(lp.z - zMax)));
             break;
         case 4: // +Z
             inFootprint = (lp.x >= xMin - kPad && lp.x <= xMax + kPad && lp.y >= yMin - kPad && lp.y <= yMax + kPad);
             residual = lp.z - planeCoord;
+            minAdjacentDist = std::min(std::min(std::abs(lp.x - xMin), std::abs(lp.x - xMax)),
+                                       std::min(std::abs(lp.y - yMin), std::abs(lp.y - yMax)));
             break;
         case 5: // -Z
             inFootprint = (lp.x >= xMin - kPad && lp.x <= xMax + kPad && lp.y >= yMin - kPad && lp.y <= yMax + kPad);
             residual = planeCoord - lp.z;
+            minAdjacentDist = std::min(std::min(std::abs(lp.x - xMin), std::abs(lp.x - xMax)),
+                                       std::min(std::abs(lp.y - yMin), std::abs(lp.y - yMax)));
             break;
         }
-        if (!inFootprint || std::abs(residual) > kSlab) {
+        // Nearest-face membership: reject points belonging to adjacent perpendicular box walls!
+        if (!inFootprint || std::abs(residual) > kSlab || std::abs(residual) > minAdjacentDist + 1e-4) {
             continue;
         }
         if (residual > maxProtrusion) {
@@ -1268,6 +1285,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     const bool hadPriorPrimitive = impl_->primitiveInitialized;
     const std::array<FaceAccumulator, 6> priorFaces = impl_->faces;
     const double priorScaleFactor = impl_->appliedScaleFactor;
+    const double priorScaleRelStd = impl_->appliedScaleRelStd;
     const std::set<int32_t> priorScaleProvenances = impl_->appliedScaleProvenances;
     const int32_t priorScaleHash = impl_->scaleProvenanceHash;
     const int32_t priorFusedFrames = impl_->fusedFrameCount;
@@ -1343,16 +1361,28 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     double finalCylHeight = boxH;
     if (hadPriorPrimitive) {
         impl_->appliedScaleFactor = priorScaleFactor;
+        impl_->appliedScaleRelStd = priorScaleRelStd;
         impl_->appliedScaleProvenances = priorScaleProvenances;
         impl_->scaleProvenanceHash = priorScaleHash;
         impl_->visitedViewBins = priorViewBins;
-        if (std::abs(priorScaleFactor - 1.0) > 1e-6) {
+        if (std::abs(priorScaleFactor - 1.0) > 1e-6 || priorScaleRelStd > 1e-6) {
             for (int a = 0; a < 3; ++a) {
                 const double mid = 0.5 * (impl_->faces[a * 2].coordinate + impl_->faces[a * 2 + 1].coordinate);
                 const double half =
                     0.5 * (impl_->faces[a * 2].coordinate - impl_->faces[a * 2 + 1].coordinate) * priorScaleFactor;
                 impl_->faces[a * 2].coordinate = mid + half;
                 impl_->faces[a * 2 + 1].coordinate = mid - half;
+                if (priorScaleRelStd > 1e-6) {
+                    const double span = std::max(0.02, 2.0 * half);
+                    const double scaleHalfVar = 0.5 * (span * priorScaleRelStd) * (span * priorScaleRelStd);
+                    for (int idx : {a * 2, a * 2 + 1}) {
+                        const double curVar = 1.0 / std::max(1e-6, impl_->faces[idx].information);
+                        const double combVar = curVar + scaleHalfVar;
+                        impl_->faces[idx].information = 1.0 / combVar;
+                        impl_->faces[idx].minStdFloor =
+                            std::max(impl_->faces[idx].minStdFloor, std::sqrt(scaleHalfVar));
+                    }
+                }
             }
             finalPlaneW *= priorScaleFactor;
             finalPlaneH *= priorScaleFactor;
@@ -1401,6 +1431,11 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                 impl_->faces[nIdx].information = priorFaces[nIdx].information;
                 impl_->faces[pIdx].minStdFloor = priorFaces[pIdx].minStdFloor;
                 impl_->faces[nIdx].minStdFloor = priorFaces[nIdx].minStdFloor;
+                // Keep manually resolved axis free of automatic UnboundedUnknown markers across refits!
+                impl_->faces[pIdx].hypothesis = FaceHypothesisCode::FlatDefault;
+                impl_->faces[pIdx].hypothesisOffset = 0.0;
+                impl_->faces[nIdx].hypothesis = FaceHypothesisCode::FlatDefault;
+                impl_->faces[nIdx].hypothesisOffset = 0.0;
                 if (a == 0) {
                     finalPlaneW = measuredSpan;
                     finalCylRadius = 0.5 * measuredSpan;
@@ -1818,6 +1853,7 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
     report.finalCost = cost;
     report.estimatedScale = impl_->appliedScaleFactor;
     report.scaleStdDev = std::sqrt(std::max(0.0, cov[6][6])) * priorAppliedScale;
+    impl_->appliedScaleRelStd = report.scaleStdDev / std::max(0.5, impl_->appliedScaleFactor);
     report.widthMeters = std::max(0.02, x[6] * (x[0] - x[1]));
     report.heightMeters = std::max(0.02, x[6] * (x[2] - x[3]));
     report.depthMeters = std::max(0.02, x[6] * (x[4] - x[5]));
