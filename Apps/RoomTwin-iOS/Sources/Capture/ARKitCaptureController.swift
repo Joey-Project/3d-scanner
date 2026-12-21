@@ -2033,8 +2033,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 }
                 let selBlock = AlignedBinaryBlock.encodeFloat32Depth(
                     width: 3, height: latestROIPointsDouble.count, values: flatXYZ)
-                let selBlob = try writer.appendBlob(
-                    data: selBlock, mediaType: "application/x-roomtwin-selected-points-f32", retention: .e0CoreEvidence)
+                let selBlob = try writer.writeBlob(
+                    data: selBlock, kind: "selected_points_f32", encoding: "rtbin-f32", fileExtension: "rtbin")
                 selectedPointsBlobId = selBlob.id
             }
 
