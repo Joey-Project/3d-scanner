@@ -518,7 +518,12 @@ public struct CompletedObjectReviewSheet: View {
 
     private func refreshExports() {
         exportedOBJURL = capture.exportSnapshotToOBJFile(
-            snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+            snapshot: snapshot,
+            name: objectName,
+            rigidity: rigidity,
+            opticalKind: surfaceOpticalKind,
+            trimTopMeters: trimTopCM / 100.0
+        )
         exportedUSDZURL = SurfaceTextureBaker.exportTexturedUSDZ(
             shape: snapshot.shape,
             primitive: snapshot.primitive,

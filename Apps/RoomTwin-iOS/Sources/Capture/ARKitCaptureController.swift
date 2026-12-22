@@ -189,6 +189,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var arFromRoomByRoomId: [String: Transform4DoF] = [:]
     private var establishedFloorFrameRoomIds: Set<String> = []
     private var preSessionInstanceIds: Set<String> = []
+    private var disqualifiedTier1AnchorIds: Set<String> = []
     private var preSessionShellRoomIds: Set<String> = []
     private var currentSessionCreatedInstanceIds: Set<String> = []
     private var currentSessionPoseUpdatedInstanceIds: Set<String> = []
@@ -1928,7 +1929,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             inst.swingOpenEnabled = rigidity == .articulated
             inst.lastObservedEpochId = "epoch-\(currentEpochIndex)"
             roomDocument.measuredInstances[sameIdx] = inst
-            if preSessionInstanceIds.contains(inst.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
+            if preSessionInstanceIds.contains(inst.id),
+                !disqualifiedTier1AnchorIds.contains(inst.id),
+                rigidity == .static,
+                !resolvedOptical.rejectsInteriorDepth
+            {
                 currentSessionRigidAnchors[inst.id] = SIMD3<Double>(
                     centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
             } else {
@@ -1989,7 +1994,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
                 newYawRadians: yawRoom
             ) {
-                if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
+                if preSessionInstanceIds.contains(existing.id),
+                    !disqualifiedTier1AnchorIds.contains(existing.id),
+                    rigidity == .static,
+                    !resolvedOptical.rejectsInteriorDepth
+                {
                     currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
                         centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
                 }
@@ -2001,7 +2010,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             } else {
                 // Stationary coincidence (< 6 cm & < 8°): preserve existing saved reference pose unchanged
                 // and record current-session rigid anchor observation for Tier 1 alignment!
-                if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
+                if preSessionInstanceIds.contains(existing.id),
+                    !disqualifiedTier1AnchorIds.contains(existing.id),
+                    rigidity == .static,
+                    !resolvedOptical.rejectsInteriorDepth
+                {
                     currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
                         centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
                 } else {
@@ -2092,10 +2105,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             observedYawRadians: obs.yaw,
             epochId: "epoch-\(currentEpochIndex)"
         )
-        // Any resolved change (moved, articulated/soft, or scan outlier) invalidates its pre-session stationary
-        // anchor correspondence so it cannot bias Tier 1 cross-session registration!
+        // Any resolved change (moved, articulated/soft, or scan outlier) disqualifies this object from the
+        // Tier 1 stationary anchor pool while keeping `preSessionInstanceIds` intact so saved-room isolation stays active!
         currentSessionRigidAnchors.removeValue(forKey: event.instanceId)
-        preSessionInstanceIds.remove(event.instanceId)
+        disqualifiedTier1AnchorIds.insert(event.instanceId)
         saveRoomDocument()
         pendingChangeEvent = nil
         pendingChangeObservation = nil
@@ -2285,7 +2298,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let targetRoomId = pendingRelocalizationTargetRoomId ?? roomDocument.activeRoomId
         let rigidSaved = RoomLODManager.rigidLocalizationAnchors(
             from: roomDocument.measuredInstances, inRoomId: targetRoomId
-        ).filter { preSessionInstanceIds.contains($0.id) }
+        ).filter { preSessionInstanceIds.contains($0.id) && !disqualifiedTier1AnchorIds.contains($0.id) }
         let worldAnchors = rigidSaved.map {
             RigidAnchorObservation(anchorId: $0.id, position: SIMD3<Double>($0.xMeters, $0.yMeters, $0.zMeters))
         }
@@ -2635,23 +2648,35 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         snapshot: CompletedObjectSnapshot,
         name: String,
         rigidity: ObjectRigidity,
-        opticalKind: SurfaceOpticalKind? = nil
+        opticalKind: SurfaceOpticalKind? = nil,
+        trimTopMeters: Double = 0.0
     ) -> URL? {
+        let clampedTrim = max(0.0, trimTopMeters)
+        var exportPrimitive = snapshot.primitive
+        var exportShape = snapshot.shape
+        if clampedTrim > 1e-6 {
+            let trimmedBoxH = max(0.04, exportPrimitive.heightMeters - clampedTrim)
+            exportPrimitive.heightMeters = trimmedBoxH
+            exportShape.boxState.heightMeters = trimmedBoxH
+            if exportShape.detectedKind == .planar {
+                exportShape.planeHeightMeters = max(0.04, exportShape.planeHeightMeters - clampedTrim)
+            }
+        }
         let tempAsset = PersonalObjectAsset(
             id: snapshot.id,
             name: name.isEmpty ? "ScannedObject" : name,
             rigidity: rigidity,
             surfaceOpticalKind: opticalKind ?? snapshot.surfaceOpticalKind,
-            primitive: snapshot.primitive,
-            fittedShape: snapshot.shape
+            primitive: exportPrimitive,
+            fittedShape: exportShape
         )
         let objText = RoomGeometryExporter.exportAssetOBJ(
             asset: tempAsset,
-            shapeKind: snapshot.shape.detectedKind,
-            cylinderRadiusMeters: snapshot.shape.cylinderRadiusMeters,
-            planeWidthMeters: snapshot.shape.planeWidthMeters,
-            planeHeightMeters: snapshot.shape.planeHeightMeters,
-            depthObserved: snapshot.shape.depthObserved
+            shapeKind: exportShape.detectedKind,
+            cylinderRadiusMeters: exportShape.cylinderRadiusMeters,
+            planeWidthMeters: exportShape.planeWidthMeters,
+            planeHeightMeters: exportShape.planeHeightMeters,
+            depthObserved: exportShape.depthObserved
         )
         let safeName = name.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)
         let fileURL = FileManager.default.temporaryDirectory
