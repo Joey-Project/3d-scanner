@@ -1141,6 +1141,29 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         let nBase = SIMD3<Double>(tiltBase.planeNormalX, tiltBase.planeNormalY, tiltBase.planeNormalZ)
         XCTAssertLessThan(abs(simd_dot(dc, nBase)), 0.001)
+
+        // 25. Horizontal tabletop requested as Box or Freeform must mark missing underside Unknown (not PASS via XZ span)!
+        for reqKind in [FittedShapeKind.box, FittedShapeKind.freeform] {
+            let horizSingleEng = GeometryEngineBridge()
+            let horizFit = horizSingleEng.fitMultiShape(
+                worldPoints: tablePts,
+                seedWorldPos: SIMD3(0, 0.75, -1.20),
+                seedNormalWorld: SIMD3(0, 1, 0),
+                requestedKind: reqKind,
+                cameraWorldPos: SIMD3(0, 1.5, -0.5)
+            )
+            XCTAssertTrue(horizFit.hasUnboundedUnknownFace)
+        }
+
+        // 26. Empty-observation FP64 refinement after applyScaleCalibration(1.04) must retain 624mm (never revert to 600mm)!
+        let retainCalEng = GeometryEngineBridge()
+        retainCalEng.initializeActivePrimitive(
+            centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        _ = retainCalEng.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.003, provenanceRootHash: 951)
+        let afterEmptyFP64 = retainCalEng.refineFactorGraphFP64(
+            faceObservations: [], lengthObservations: [], scaleObservations: [])
+        XCTAssertEqual(afterEmptyFP64.widthMeters, 0.624, accuracy: 0.001)
+        XCTAssertEqual(afterEmptyFP64.estimatedScale, 1.04, accuracy: 0.001)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

@@ -1518,29 +1518,32 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             impl_->faces[i].observationCount = 0;
         }
     }
-    // Check for genuine opposing-surface evidence (distinct front AND back faces separated in real un-clamped Z)
-    // so single-plane scans never pass as observed depth even when Box or Freeform is explicitly requested!
-    const double rawDepthSpan = lzMax - lzMin;
-    int32_t nearFrontZCount = 0;
-    int32_t nearBackZCount = 0;
-    if (rawDepthSpan >= 0.020) {
-        const double band = std::min(0.012, 0.30 * rawDepthSpan);
-        for (double zVal : lzs) {
-            const bool nearFront = std::abs(zVal - lzMax) <= band;
-            const bool nearBack = std::abs(zVal - lzMin) <= band;
-            if (nearFront && !nearBack)
-                nearFrontZCount += 1;
-            else if (nearBack && !nearFront)
-                nearBackZCount += 1;
+    // Check for genuine opposing-surface evidence along the FITTED PLANE NORMAL `ns` (not hardcoded Z!)
+    // so horizontal tabletops requested as Box/Freeform are never misclassified as having observed thickness!
+    const double rawNormalSpan = ns.empty() ? 0.0 : (ns.back() - ns.front());
+    int32_t nearPosNCount = 0;
+    int32_t nearNegNCount = 0;
+    if (rawNormalSpan >= 0.020) {
+        const double band = std::min(0.012, 0.30 * rawNormalSpan);
+        const double nMax = ns.back();
+        const double nMin = ns.front();
+        for (double nVal : ns) {
+            const bool nearPos = std::abs(nVal - nMax) <= band;
+            const bool nearNeg = std::abs(nVal - nMin) <= band;
+            if (nearPos && !nearNeg)
+                nearPosNCount += 1;
+            else if (nearNeg && !nearPos)
+                nearNegNCount += 1;
         }
     }
-    const bool hasOpposingDepthFaces = (rawDepthSpan >= 0.020 && nearFrontZCount >= 6 && nearBackZCount >= 6);
+    const bool hasOpposingSurfaceFaces = (rawNormalSpan >= 0.020 && nearPosNCount >= 6 && nearNegNCount >= 6);
     const bool isUnobservedSingleSurface =
-        (chosen == ShapeKind::Planar) || (isSinglePlanarSurface && !hasOpposingDepthFaces);
+        (chosen == ShapeKind::Planar) || (isSinglePlanarSurface && !hasOpposingSurfaceFaces);
 
     if (isUnobservedSingleSurface) {
         // Closed door / tabletop single-face scan: opposite face thickness has zero physical observation!
-        const int hiddenFaceIdx = isHorizontalPlanar ? (planeN.y >= 0.0 ? 3 : 2) : 5;
+        const bool isHorizSurface = std::abs(planeN.y) >= 0.5;
+        const int hiddenFaceIdx = isHorizSurface ? (planeN.y >= 0.0 ? 3 : 2) : 5;
         impl_->faces[hiddenFaceIdx].observability = FaceObservabilityCode::Unknown;
         impl_->faces[hiddenFaceIdx].hypothesis = FaceHypothesisCode::UnboundedUnknown;
     }
@@ -1945,15 +1948,22 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             const double priorInfo = std::max(1e-6, impl_->faces[f].fp64BaselineInfo / (scaleRatio * scaleRatio));
             addFactor(J, state[f] - rawFaceCoord[f], priorInfo, 1e6);
         }
-        // LiDAR baseline scale prior: ~1.5% relative std anchored to original sensor scale 1.0
-        // (transformed into incremental coordinates relative to priorAppliedScale so repeated
-        // refinement runs without new evidence remain strictly idempotent).
+        // Scale prior: when replacement scale observations are provided, anchor the LiDAR baseline prior to
+        // absolute sensor scale 1.0 (in incremental coordinates); when NO scale observations are supplied,
+        // retain the already-applied calibration (delta = 1.0) so empty-observation FP64 refinement never
+        // silently erases an accepted ruler calibration!
         {
-            const double targetBaselineDelta = 1.0 / priorAppliedScale;
-            const double baselineSigma = 0.015 / priorAppliedScale;
             double J[7] = {};
             J[6] = 1.0;
-            addFactor(J, state[6] - targetBaselineDelta, 1.0 / (baselineSigma * baselineSigma), 1e6);
+            if (uniqueScales.empty() && std::abs(priorAppliedScale - 1.0) > 1e-6) {
+                const double retainedSigma =
+                    std::max(0.0005, impl_->appliedScaleRelStd > 1e-6 ? impl_->appliedScaleRelStd : 0.015);
+                addFactor(J, state[6] - 1.0, 1.0 / (retainedSigma * retainedSigma), 1e6);
+            } else {
+                const double targetBaselineDelta = 1.0 / priorAppliedScale;
+                const double baselineSigma = 0.015 / priorAppliedScale;
+                addFactor(J, state[6] - targetBaselineDelta, 1.0 / (baselineSigma * baselineSigma), 1e6);
+            }
         }
 
         // 2. Multi-view face observation factors (Huber robust loss down-weights shadow & edge-bleed outliers!).
