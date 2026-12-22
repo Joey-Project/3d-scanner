@@ -194,7 +194,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var currentSessionPoseUpdatedInstanceIds: Set<String> = []
     private var preAlignmentOriginalPoses: [String: (x: Double, y: Double, z: Double, yaw: Double)] = [:]
     private var submapShadowForOriginalId: [String: String] = [:]
-    private var pendingRelocalizationTargetRoomId: String?
+    private var relocalizationTargetBySubmapId: [String: String] = [:]
+    private var pendingRelocalizationTargetRoomId: String? {
+        relocalizationTargetBySubmapId[roomDocument.activeRoomId]
+    }
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
 
@@ -2256,9 +2259,6 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         pendingChangeEvent = nil
         pendingChangeObservation = nil
         pendingChangeCandidateInstance = nil
-        if id == pendingRelocalizationTargetRoomId {
-            pendingRelocalizationTargetRoomId = nil
-        }
         saveRoomDocument()
     }
 
@@ -2357,14 +2357,29 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
         }
 
-        switchRoomOpeningEditState(from: sourceRoomId, to: targetRoomId)
+        let carriedSessionOpenings = markedRoomOpenings
+        if sourceRoomId != targetRoomId {
+            openingEditStateByRoomId[sourceRoomId] = RoomOpeningEditState(
+                marked: [],
+                cleared: hasExplicitlyClearedRoomOpenings,
+                removedCentersAR: removedOpeningCentersAR
+            )
+            let targetState = openingEditStateByRoomId[targetRoomId] ?? RoomOpeningEditState()
+            let existingTargetIds = Set(targetState.marked.map(\.id))
+            markedRoomOpenings = targetState.marked + carriedSessionOpenings.filter { !existingTargetIds.contains($0.id) }
+            hasExplicitlyClearedRoomOpenings = targetState.cleared
+            removedOpeningCentersAR = targetState.removedCentersAR
+            pendingOpeningPointsWorld.removeAll()
+            openingBrushSamplesWorld.removeAll()
+            isOpeningBrushActive = false
+        }
+        relocalizationTargetBySubmapId.removeValue(forKey: sourceRoomId)
         roomDocument.activeRoomId = targetRoomId
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
             activeFocusInstanceId: nil,
             activeRoomId: targetRoomId
         )
-        pendingRelocalizationTargetRoomId = nil
         arFromRoomTransform = newARFromRoom
         roomFloorYWorld = newARFromRoom.ty
         hasEstablishedRoomFloorFrame = true
@@ -2395,13 +2410,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     /// Creates and activates an isolated independent submap room whenever Tier 1 or Tier 2 registration fails,
-    /// while retaining `pendingRelocalizationTargetRoomId` so subsequent Tier 2 alignment can still recover the saved room!
+    /// while binding the recovery target strictly to that submap so subsequent Tier 2 alignment can still recover
+    /// the original saved room without leaking onto other explicitly selected rooms!
     private func isolateSessionIntoIndependentSubmap(submapId: String) {
         let currentId = roomDocument.activeRoomId
         guard hasPreSessionData(inRoomId: currentId) else { return }
-        if pendingRelocalizationTargetRoomId == nil {
-            pendingRelocalizationTargetRoomId = currentId
-        }
+        relocalizationTargetBySubmapId[submapId] = relocalizationTargetBySubmapId[currentId] ?? currentId
         if !roomDocument.rooms.contains(where: { $0.id == submapId }) {
             let shortTag = String(submapId.suffix(6))
             let isolatedRoom = RoomShellRecord(
@@ -2470,7 +2484,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 roomDocument.designLayouts[lIdx].instances[i].yawRadians += deltaYaw
             }
         }
-        switchRoomOpeningEditState(from: currentId, to: submapId)
+        // Carry current-session AR opening markers into the isolated submap, while keeping edits to
+        // previously persisted openings (cleared/removed flags) strictly scoped to the original room!
+        let carriedSessionOpenings = markedRoomOpenings
+        openingEditStateByRoomId[currentId] = RoomOpeningEditState(
+            marked: [],
+            cleared: hasExplicitlyClearedRoomOpenings,
+            removedCentersAR: removedOpeningCentersAR
+        )
+        let incomingSubmapState = openingEditStateByRoomId[submapId] ?? RoomOpeningEditState()
+        let existingSubmapIds = Set(incomingSubmapState.marked.map(\.id))
+        markedRoomOpenings = incomingSubmapState.marked + carriedSessionOpenings.filter { !existingSubmapIds.contains($0.id) }
+        hasExplicitlyClearedRoomOpenings = incomingSubmapState.cleared
+        removedOpeningCentersAR = incomingSubmapState.removedCentersAR
+        pendingOpeningPointsWorld.removeAll()
+        openingBrushSamplesWorld.removeAll()
+        isOpeningBrushActive = false
         roomDocument.activeRoomId = submapId
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
