@@ -511,6 +511,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let oldBox = shape.boxState
         let oldYaw = oldBox.yawRadians
         shape.boxState = prim
+        // Note: wait until after switch .planar before overwriting shape.centerX/Y/Z so planar reads oldPlanarCenter cleanly!
+        let priorCenterX = shape.centerX
+        let priorCenterY = shape.centerY
+        let priorCenterZ = shape.centerZ
         shape.centerX = prim.centerWorld.x
         shape.centerY = prim.centerWorld.y
         shape.centerZ = prim.centerWorld.z
@@ -521,6 +525,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         shape.heightMeters = prim.heightMeters
         shape.widthStdMeters = overrideWidthStd ?? prim.widthStdMeters
         shape.heightStdMeters = overrideHeightStd ?? prim.heightStdMeters
+        if shape.detectedKind != .planar,
+            prim.faces.count >= 6,
+            prim.faces[4].observability == .userMeasured || prim.faces[5].observability == .userMeasured
+        {
+            shape.depthObserved = true
+        }
         if shape.depthObserved {
             shape.depthMeters = prim.depthMeters
             shape.depthStdMeters = overrideDepthStd ?? prim.depthStdMeters
@@ -528,6 +538,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         switch shape.detectedKind {
         case .planar:
+            let oldPlanarCenter = SIMD3<Double>(priorCenterX, priorCenterY, priorCenterZ)
             let dYaw = Float(prim.yawRadians - oldYaw)
             if abs(dYaw) > 1e-5 {
                 let qY = simd_quatf(angle: dYaw, axis: SIMD3<Float>(0, 1, 0))
@@ -550,6 +561,32 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             let newBoxH = isHorizontal ? prim.depthMeters : prim.heightMeters
             let wRatio = prim.widthMeters / oldBoxW
             let hRatio = newBoxH / oldBoxH
+            // If dimensions changed (trim / hypothesis edit on a tilted plane), map the center shift along
+            // the intrinsic (planeU, planeV) basis so the rectangle stays strictly on the measured surface!
+            let dBoxWorld = prim.centerWorld - oldBox.centerWorld
+            if (abs(wRatio - 1.0) > 1e-5 || abs(hRatio - 1.0) > 1e-5) && simd_length(dBoxWorld) > 1e-6 {
+                let pYaw = prim.yawRadians
+                let wLocalX = SIMD3<Double>(cos(pYaw), 0, -sin(pYaw))
+                let wLocalH = isHorizontal ? SIMD3<Double>(sin(pYaw), 0, cos(pYaw)) : SIMD3<Double>(0, 1, 0)
+                let planeU = SIMD3<Double>(shape.planeAxisUX, shape.planeAxisUY, shape.planeAxisUZ)
+                let planeV = SIMD3<Double>(shape.planeAxisVX, shape.planeAxisVY, shape.planeAxisVZ)
+                let dLocX = simd_dot(dBoxWorld, wLocalX)
+                let dLocH = simd_dot(dBoxWorld, wLocalH)
+                let signU: Double = simd_dot(planeU, wLocalX) >= 0 ? 1.0 : -1.0
+                let signV: Double = simd_dot(planeV, wLocalH) >= 0 ? 1.0 : -1.0
+                let dU = signU * dLocX * (shape.planeWidthMeters / oldBoxW)
+                let dV = signV * dLocH * (shape.planeHeightMeters / oldBoxH)
+                let shifted = oldPlanarCenter + planeU * dU + planeV * dV
+                shape.centerX = shifted.x
+                shape.centerY = shifted.y
+                shape.centerZ = shifted.z
+            } else {
+                // Pure 4-DoF translation/rotation without trim: apply exact world delta.
+                let shifted = oldPlanarCenter + dBoxWorld
+                shape.centerX = shifted.x
+                shape.centerY = shifted.y
+                shape.centerZ = shifted.z
+            }
             // Preserve intrinsic in-plane dimensions for tilted planes while propagating trims, scaling, and manual overrides.
             shape.planeWidthMeters = max(0.01, shape.planeWidthMeters * wRatio)
             shape.planeHeightMeters = max(0.01, shape.planeHeightMeters * hRatio)

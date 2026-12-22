@@ -1095,6 +1095,52 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(sqTableRefit.centerX, afterSqTrim.centerX, accuracy: 0.002)
         XCTAssertEqual(sqTableRefit.centerZ, afterSqTrim.centerZ, accuracy: 0.002)
         XCTAssertEqual(sqTableRefit.planeAxisUX, sqTableInit.planeAxisUX, accuracy: 0.05)
+
+        // 23. Entering manual depth (120mm) on a single-surface Box fit must publish depthObserved == true & depthMeters == 0.120!
+        let manualDepthBoxEng = GeometryEngineBridge()
+        let beforeManualDepth = manualDepthBoxEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: cam
+        )
+        XCTAssertFalse(beforeManualDepth.depthObserved)
+        _ = manualDepthBoxEng.applyManualDimension(axis: 2, measuredMeters: 0.120, instrumentStdMeters: 0.001)
+        let afterManualDepth = manualDepthBoxEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: cam
+        )
+        XCTAssertTrue(afterManualDepth.depthObserved)
+        XCTAssertEqual(afterManualDepth.depthMeters, 0.120, accuracy: 0.001)
+
+        // 24. Trimming +Z face of a 30°-tilted plane (-50mm) must keep the shifted planar center ON the original plane (0mm off-plane drift)!
+        let tiltTrimEng = GeometryEngineBridge()
+        let tiltBase = tiltTrimEng.fitMultiShape(
+            worldPoints: tiltPts,
+            seedWorldPos: SIMD3(0, 0.80, -1.20),
+            seedNormalWorld: SIMD3(0, cos(tiltRad), -sin(tiltRad)),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.3)
+        )
+        _ = tiltTrimEng.trimFace(.frontPosZ, deltaMeters: -0.050)
+        let tiltTrimRefit = tiltTrimEng.fitMultiShape(
+            worldPoints: tiltPts,
+            seedWorldPos: SIMD3(0, 0.80, -1.20),
+            seedNormalWorld: SIMD3(0, cos(tiltRad), -sin(tiltRad)),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.3)
+        )
+        let dc = SIMD3<Double>(
+            tiltTrimRefit.centerX - tiltBase.centerX,
+            tiltTrimRefit.centerY - tiltBase.centerY,
+            tiltTrimRefit.centerZ - tiltBase.centerZ
+        )
+        let nBase = SIMD3<Double>(tiltBase.planeNormalX, tiltBase.planeNormalY, tiltBase.planeNormalZ)
+        XCTAssertLessThan(abs(simd_dot(dc, nBase)), 0.001)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

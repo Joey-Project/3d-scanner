@@ -1585,6 +1585,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     const double preEditBoxW = std::max(1e-4, impl_->faces[0].coordinate - impl_->faces[1].coordinate);
     const double preEditBoxH = std::max(1e-4, impl_->faces[planarHeightAxis * 2].coordinate -
                                                   impl_->faces[planarHeightAxis * 2 + 1].coordinate);
+    const double preEditMidX = 0.5 * (impl_->faces[0].coordinate + impl_->faces[1].coordinate);
+    const double preEditMidH =
+        0.5 * (impl_->faces[planarHeightAxis * 2].coordinate + impl_->faces[planarHeightAxis * 2 + 1].coordinate);
     if (hadPriorPrimitive) {
         // Restore ONLY explicit user-authored face hypotheses; automatic missing-evidence unknown markers
         // are allowed to resolve naturally as new surfaces are observed!
@@ -1689,8 +1692,29 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.boxPerimeterRmsMeters = boxPerimRms;
 
     switch (chosen) {
-    case ShapeKind::Planar:
-        snap.centerWorld = snap.boxSnapshot.centerWorld;
+    case ShapeKind::Planar: {
+        // Map any in-plane face trim/hypothesis center shift along the intrinsic (planeU, planeV) basis
+        // so tilted planar surfaces NEVER drift off the real measured plane!
+        const double postXMax = impl_->faces[0].coordinate + impl_->faces[0].hypothesisOffset;
+        const double postXMin = impl_->faces[1].coordinate - impl_->faces[1].hypothesisOffset;
+        const double postHMax =
+            impl_->faces[planarHeightAxis * 2].coordinate + impl_->faces[planarHeightAxis * 2].hypothesisOffset;
+        const double postHMin =
+            impl_->faces[planarHeightAxis * 2 + 1].coordinate - impl_->faces[planarHeightAxis * 2 + 1].hypothesisOffset;
+        const double dLocX = 0.5 * (postXMax + postXMin) - preEditMidX;
+        const double dLocH = 0.5 * (postHMax + postHMin) - preEditMidH;
+        const double pYaw = snap.boxSnapshot.yawRadians;
+        const Vec3d wLocalX{std::cos(pYaw), 0.0, -std::sin(pYaw)};
+        const Vec3d wLocalH = isHorizontalPlanar ? Vec3d{std::sin(pYaw), 0.0, std::cos(pYaw)} : Vec3d{0.0, 1.0, 0.0};
+        const double signU = (dotVec(planeU, wLocalX) >= 0.0) ? 1.0 : -1.0;
+        const double signV = (dotVec(planeV, wLocalH) >= 0.0) ? 1.0 : -1.0;
+        const double dU = signU * dLocX * (finalPlaneW / preEditBoxW);
+        const double dV = signV * dLocH * (finalPlaneH / preEditBoxH);
+        snap.centerWorld = {
+            planeCenterWorld.x + planeU.x * dU + planeV.x * dV,
+            planeCenterWorld.y + planeU.y * dU + planeV.y * dV,
+            planeCenterWorld.z + planeU.z * dU + planeV.z * dV,
+        };
         snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = snap.planeWidthMeters;
         snap.heightMeters = snap.planeHeightMeters;
@@ -1701,6 +1725,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         snap.heightStdMeters = snap.planeHeightStdMeters;
         snap.depthStdMeters = 0.0;
         break;
+    }
     case ShapeKind::Cylinder:
         snap.centerWorld = snap.boxSnapshot.centerWorld;
         snap.yawRadians = snap.boxSnapshot.yawRadians;
@@ -1714,17 +1739,20 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         break;
     case ShapeKind::Box:
     case ShapeKind::Freeform:
-    case ShapeKind::Auto:
+    case ShapeKind::Auto: {
+        const bool depthIsUserMeasured = impl_->faces[4].observability == FaceObservabilityCode::UserMeasured ||
+                                         impl_->faces[5].observability == FaceObservabilityCode::UserMeasured;
         snap.centerWorld = snap.boxSnapshot.centerWorld;
         snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = snap.boxSnapshot.widthMeters;
         snap.heightMeters = snap.boxSnapshot.heightMeters;
-        snap.depthObserved = !isUnobservedSingleSurface;
+        snap.depthObserved = (!isUnobservedSingleSurface) || depthIsUserMeasured;
         snap.depthMeters = snap.depthObserved ? snap.boxSnapshot.depthMeters : 0.0;
         snap.widthStdMeters = snap.boxSnapshot.widthStdMeters;
         snap.heightStdMeters = snap.boxSnapshot.heightStdMeters;
         snap.depthStdMeters = snap.depthObserved ? snap.boxSnapshot.depthStdMeters : 0.0;
         break;
+    }
     }
 
     impl_->activeShape = snap;
