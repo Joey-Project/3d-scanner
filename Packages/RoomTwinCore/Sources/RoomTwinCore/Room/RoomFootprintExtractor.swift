@@ -31,7 +31,31 @@ public enum RoomFootprintExtractor {
             guard !arr.isEmpty else { return 0 }
             return arr[min(arr.count - 1, max(0, Int(Double(arr.count - 1) * p)))]
         }
-        let floorY = floorPointsWorld.isEmpty ? pct(ys, 0.05) : pct(floorPointsWorld.map(\.y).sorted(), 0.25)
+        let floorY: Double
+        if floorPointsWorld.isEmpty {
+            floorY = pct(ys, 0.05)
+        } else {
+            // Identify the LOWEST supported horizontal plane cluster (6cm vertical bins) so elevated tabletops,
+            // beds, or shelves covering > 75% of upward surfaces NEVER hijack the room floor elevation!
+            let floorYs = floorPointsWorld.map(\.y).sorted()
+            let binSize = 0.06
+            var bins: [Int: [Double]] = [:]
+            for y in floorYs {
+                bins[Int(floor(y / binSize)), default: []].append(y)
+            }
+            let minSupport = max(8, min(20, floorYs.count / 12))
+            let sortedBinKeys = bins.keys.sorted()
+            var detectedFloorY: Double?
+            for b in sortedBinKeys {
+                let cluster = (bins[b - 1] ?? []) + (bins[b] ?? []) + (bins[b + 1] ?? [])
+                if cluster.count >= minSupport {
+                    let sCluster = cluster.sorted()
+                    detectedFloorY = sCluster[sCluster.count / 2]
+                    break
+                }
+            }
+            floorY = detectedFloorY ?? pct(floorYs, 0.15)
+        }
         let ceilY = pct(ys, 0.98)
         let height = max(2.0, min(4.2, ceilY - floorY))
 

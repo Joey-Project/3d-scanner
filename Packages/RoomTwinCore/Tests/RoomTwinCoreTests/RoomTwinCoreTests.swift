@@ -1458,6 +1458,37 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(reloadedAssets.first?.fittedShape?.detectedKind, .planar)
         XCTAssertEqual(reloadedAssets.first?.fittedShape?.planeWidthMeters ?? 0, tableShape.planeWidthMeters, accuracy: 1e-6)
 
+        // 4b. Horizontal tabletop OBJ export uses intrinsic plane dimensions (1.0 x 0.6m), NOT 20mm thickness!
+        let tableOBJ = RoomGeometryExporter.exportAssetOBJ(
+            asset: reloadedAssets[0], shapeKind: .planar, depthObserved: false)
+        var tMinY = Double.greatestFiniteMagnitude
+        var tMaxY = -Double.greatestFiniteMagnitude
+        for line in tableOBJ.split(separator: "\n") {
+            let parts = line.split(separator: " ")
+            if parts.first == "v", parts.count == 4, let y = Double(parts[2]) {
+                tMinY = min(tMinY, y)
+                tMaxY = max(tMaxY, y)
+            }
+        }
+        XCTAssertGreaterThan(tMaxY - tMinY, 0.55)
+
+        // 4c. RoomFootprintExtractor selects lowest supported floor cluster (0m) even when 100 tabletop points sit at 0.8m!
+        var floorSamples: [SIMD3<Double>] = []
+        for i in 0..<20 {
+            floorSamples.append(SIMD3(Double(i % 5) * 0.4, 0.0, Double(i / 5) * 0.4))
+        }
+        for i in 0..<100 {
+            floorSamples.append(SIMD3(Double(i % 10) * 0.2, 0.80, Double(i / 10) * 0.2))
+        }
+        let extractedFloor = RoomFootprintExtractor.extract(
+            floorPointsWorld: floorSamples,
+            wallPointsWorld: [],
+            allYsWorld: floorSamples.map(\.y) + [2.6],
+            style: .orthogonalPolygon
+        )
+        XCTAssertNotNil(extractedFloor)
+        XCTAssertEqual(extractedFloor?.floorYWorld ?? 99, 0.0, accuracy: 0.05)
+
         // 5. Tier 2 manual alignment rejects mismatched feature-pair distances (> 80mm RMSE)
         let rejectedTier2 = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
             submapId: "sub-bad",

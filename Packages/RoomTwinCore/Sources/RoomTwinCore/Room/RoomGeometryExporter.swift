@@ -32,8 +32,16 @@ public enum RoomGeometryExporter {
         asset: PersonalObjectAsset,
         shapeKind: FittedShapeKind = .box,
         cylinderRadiusMeters: Double = 0.0,
+        planeWidthMeters: Double = 0.0,
+        planeHeightMeters: Double = 0.0,
         depthObserved: Bool = true
     ) -> String {
+        let planarW =
+            planeWidthMeters > 0
+            ? planeWidthMeters : (asset.fittedShape?.planeWidthMeters ?? asset.primitive.widthMeters)
+        let planarH =
+            planeHeightMeters > 0
+            ? planeHeightMeters : (asset.fittedShape?.planeHeightMeters ?? asset.primitive.heightMeters)
         var lines: [String] = [
             "# RoomTwin 3D Asset Export (meters, right-handed Y-up)",
             "# Name: \(asset.name)",
@@ -41,8 +49,8 @@ public enum RoomGeometryExporter {
             "# SurfaceOpticalKind: \(asset.surfaceOpticalKind.rawValue)",
             String(
                 format: "# Dimensions: W=%.1f±%.1fmm H=%.1f±%.1fmm D=%.1f±%.1fmm (depthObserved=%@)",
-                asset.primitive.widthMeters * 1000, asset.primitive.widthStdMeters * 1000,
-                asset.primitive.heightMeters * 1000, asset.primitive.heightStdMeters * 1000,
+                (shapeKind == .planar ? planarW : asset.primitive.widthMeters) * 1000, asset.primitive.widthStdMeters * 1000,
+                (shapeKind == .planar ? planarH : asset.primitive.heightMeters) * 1000, asset.primitive.heightStdMeters * 1000,
                 asset.primitive.depthMeters * 1000, asset.primitive.depthStdMeters * 1000,
                 depthObserved ? "true" : "false"
             ),
@@ -55,10 +63,10 @@ public enum RoomGeometryExporter {
             appendQuadSlab(
                 to: &lines,
                 nextVertexIndex: &nextVertexIndex,
-                center: SIMD3<Double>(0, asset.primitive.heightMeters * 0.5, 0),
+                center: SIMD3<Double>(0, planarH * 0.5, 0),
                 yaw: 0,
-                width: asset.primitive.widthMeters,
-                height: asset.primitive.heightMeters,
+                width: planarW,
+                height: planarH,
                 depth: max(0.004, depthObserved ? asset.primitive.depthMeters : 0.004)
             )
         case .cylinder:

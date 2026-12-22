@@ -2230,12 +2230,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             name: name.isEmpty ? "ScannedObject" : name,
             rigidity: rigidity,
             surfaceOpticalKind: opticalKind ?? snapshot.surfaceOpticalKind,
-            primitive: snapshot.primitive
+            primitive: snapshot.primitive,
+            fittedShape: snapshot.shape
         )
         let objText = RoomGeometryExporter.exportAssetOBJ(
             asset: tempAsset,
             shapeKind: snapshot.shape.detectedKind,
             cylinderRadiusMeters: snapshot.shape.cylinderRadiusMeters,
+            planeWidthMeters: snapshot.shape.planeWidthMeters,
+            planeHeightMeters: snapshot.shape.planeHeightMeters,
             depthObserved: snapshot.shape.depthObserved
         )
         let safeName = name.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)

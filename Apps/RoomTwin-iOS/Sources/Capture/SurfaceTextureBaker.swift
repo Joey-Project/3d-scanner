@@ -602,19 +602,34 @@ public enum SurfaceTextureBaker {
         }
 
         let spec: (normal: SIMD3<Float>, tl: SIMD3<Float>, tr: SIMD3<Float>, bl: SIMD3<Float>, aspect: Float)
-        switch face {
-        case .frontPosZ:
-            spec = (axZ, worldPt(-hx, hy, hz), worldPt(hx, hy, hz), worldPt(-hx, -hy, hz), hx / hy)
-        case .backNegZ:
-            spec = (-axZ, worldPt(hx, hy, -hz), worldPt(-hx, hy, -hz), worldPt(hx, -hy, -hz), hx / hy)
-        case .rightPosX:
-            spec = (axX, worldPt(hx, hy, hz), worldPt(hx, hy, -hz), worldPt(hx, -hy, hz), hz / hy)
-        case .leftNegX:
-            spec = (-axX, worldPt(-hx, hy, -hz), worldPt(-hx, hy, hz), worldPt(-hx, -hy, -hz), hz / hy)
-        case .topPosY:
-            spec = (axY, worldPt(-hx, hy, -hz), worldPt(hx, hy, -hz), worldPt(-hx, hy, hz), hx / hz)
-        case .bottomNegY:
-            spec = (-axY, worldPt(-hx, -hy, hz), worldPt(hx, -hy, hz), worldPt(-hx, -hy, -hz), hx / hz)
+        if shape.detectedKind == .planar && (face == .frontPosZ || face == .backNegZ) {
+            // Rectify horizontal, vertical, or tilted planar retakes in the exact saved intrinsic plane basis!
+            let pc = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
+            let pu = shape.planeAxisUWorld
+            let pv = shape.planeAxisVWorld
+            let pn = shape.planeNormalWorld
+            let hw = Float(max(0.02, shape.planeWidthMeters * 0.5))
+            let hh = Float(max(0.02, shape.planeHeightMeters * 0.5))
+            if face == .frontPosZ {
+                spec = (pn, pc - pu * hw + pv * hh, pc + pu * hw + pv * hh, pc - pu * hw - pv * hh, hw / hh)
+            } else {
+                spec = (-pn, pc + pu * hw + pv * hh, pc - pu * hw + pv * hh, pc + pu * hw - pv * hh, hw / hh)
+            }
+        } else {
+            switch face {
+            case .frontPosZ:
+                spec = (axZ, worldPt(-hx, hy, hz), worldPt(hx, hy, hz), worldPt(-hx, -hy, hz), hx / hy)
+            case .backNegZ:
+                spec = (-axZ, worldPt(hx, hy, -hz), worldPt(-hx, hy, -hz), worldPt(hx, -hy, -hz), hx / hy)
+            case .rightPosX:
+                spec = (axX, worldPt(hx, hy, hz), worldPt(hx, hy, -hz), worldPt(hx, -hy, hz), hz / hy)
+            case .leftNegX:
+                spec = (-axX, worldPt(-hx, hy, -hz), worldPt(-hx, hy, hz), worldPt(-hx, -hy, -hz), hz / hy)
+            case .topPosY:
+                spec = (axY, worldPt(-hx, hy, -hz), worldPt(hx, hy, -hz), worldPt(-hx, hy, hz), hx / hz)
+            case .bottomNegY:
+                spec = (-axY, worldPt(-hx, -hy, hz), worldPt(hx, -hy, hz), worldPt(-hx, -hy, -hz), hx / hz)
+            }
         }
 
         let fallback = makeProceduralFaceTexture(

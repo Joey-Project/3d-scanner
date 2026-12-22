@@ -466,7 +466,7 @@ public final class LiveSurfaceMeshManager {
         var worldVerts: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var indices: [UInt32] = []
-        let maxTris = 2800
+        let maxTris = 12_000
 
         let c = cos(-yawRadians)
         let s = sin(-yawRadians)
@@ -478,10 +478,10 @@ public final class LiveSurfaceMeshManager {
             simd_normalize(SIMD3<Float>(c * nW.x + s * nW.z, nW.y, -s * nW.x + c * nW.z))
         }
 
-        var triCount = 0
-        outer: for chunk in chunks.values {
+        // Collect all selected triangles across EVERY chunk first (never truncate mid-dictionary!)
+        var candidates: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+        for chunk in chunks.values {
             for (tIdx, tri) in chunk.triangles.enumerated() {
-                if triCount >= maxTris { break outer }
                 let fc = chunk.faceCentroids[tIdx]
                 if let cutPredicate {
                     let v0 = chunk.vertices[tri.0]
@@ -506,27 +506,38 @@ public final class LiveSurfaceMeshManager {
                     included = false
                 }
                 guard included else { continue }
-
-                let p0 = chunk.vertices[tri.0]
-                let p1 = chunk.vertices[tri.1]
-                let p2 = chunk.vertices[tri.2]
-                let nLocal = normToLocal(chunk.faceNormals[tIdx])
-                let baseIdx = UInt32(localVerts.count)
-
-                worldVerts.append(p0)
-                worldVerts.append(p1)
-                worldVerts.append(p2)
-                localVerts.append(toLocal(p0))
-                localVerts.append(toLocal(p1))
-                localVerts.append(toLocal(p2))
-                normals.append(nLocal)
-                normals.append(nLocal)
-                normals.append(nLocal)
-                indices.append(baseIdx)
-                indices.append(baseIdx + 1)
-                indices.append(baseIdx + 2)
-                triCount += 1
+                candidates.append((chunk.vertices[tri.0], chunk.vertices[tri.1], chunk.vertices[tri.2], chunk.faceNormals[tIdx]))
             }
+        }
+
+        // Retain the full selection up to maxTris; if larger, uniformly stride across ALL chunks so no face is dropped!
+        let countToEmit = min(candidates.count, maxTris)
+        localVerts.reserveCapacity(countToEmit * 3)
+        worldVerts.reserveCapacity(countToEmit * 3)
+        normals.reserveCapacity(countToEmit * 3)
+        indices.reserveCapacity(countToEmit * 3)
+
+        for emitIdx in 0..<countToEmit {
+            let srcIdx =
+                (candidates.count <= maxTris)
+                ? emitIdx
+                : min(candidates.count - 1, Int((Double(emitIdx) * Double(candidates.count)) / Double(countToEmit)))
+            let (p0, p1, p2, nWorld) = candidates[srcIdx]
+            let nLocal = normToLocal(nWorld)
+            let baseIdx = UInt32(localVerts.count)
+
+            worldVerts.append(p0)
+            worldVerts.append(p1)
+            worldVerts.append(p2)
+            localVerts.append(toLocal(p0))
+            localVerts.append(toLocal(p1))
+            localVerts.append(toLocal(p2))
+            normals.append(nLocal)
+            normals.append(nLocal)
+            normals.append(nLocal)
+            indices.append(baseIdx)
+            indices.append(baseIdx + 1)
+            indices.append(baseIdx + 2)
         }
         return RealScannedTriangleMesh(
             localVertices: localVerts,
