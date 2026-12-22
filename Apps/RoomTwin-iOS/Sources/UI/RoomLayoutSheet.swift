@@ -105,7 +105,23 @@ struct RoomLayoutWorkbenchView: View {
                     Slider(
                         value: Binding(
                             get: { activeRoom.widthMeters },
-                            set: { newVal in updateActiveRoom { $0.widthMeters = newVal } }
+                            set: { newVal in
+                                updateActiveRoom { r in
+                                    let oldW = max(0.2, r.widthMeters)
+                                    let sx = newVal / oldW
+                                    r.widthMeters = newVal
+                                    if !r.footprintPolygon.isEmpty {
+                                        let cx = r.footprintPolygon.reduce(0.0) { $0 + $1.x } / Double(r.footprintPolygon.count)
+                                        for i in r.footprintPolygon.indices {
+                                            r.footprintPolygon[i].x = cx + (r.footprintPolygon[i].x - cx) * sx
+                                        }
+                                        for i in r.openings.indices {
+                                            r.openings[i].startX = cx + (r.openings[i].startX - cx) * sx
+                                            r.openings[i].endX = cx + (r.openings[i].endX - cx) * sx
+                                        }
+                                    }
+                                }
+                            }
                         ),
                         in: 1.4...9.0,
                         step: 0.05
@@ -117,7 +133,23 @@ struct RoomLayoutWorkbenchView: View {
                     Slider(
                         value: Binding(
                             get: { activeRoom.depthMeters },
-                            set: { newVal in updateActiveRoom { $0.depthMeters = newVal } }
+                            set: { newVal in
+                                updateActiveRoom { r in
+                                    let oldD = max(0.2, r.depthMeters)
+                                    let sz = newVal / oldD
+                                    r.depthMeters = newVal
+                                    if !r.footprintPolygon.isEmpty {
+                                        let cz = r.footprintPolygon.reduce(0.0) { $0 + $1.z } / Double(r.footprintPolygon.count)
+                                        for i in r.footprintPolygon.indices {
+                                            r.footprintPolygon[i].z = cz + (r.footprintPolygon[i].z - cz) * sz
+                                        }
+                                        for i in r.openings.indices {
+                                            r.openings[i].startZ = cz + (r.openings[i].startZ - cz) * sz
+                                            r.openings[i].endZ = cz + (r.openings[i].endZ - cz) * sz
+                                        }
+                                    }
+                                }
+                            }
                         ),
                         in: 1.4...10.0,
                         step: 0.05

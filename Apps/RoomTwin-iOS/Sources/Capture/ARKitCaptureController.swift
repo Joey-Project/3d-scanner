@@ -101,6 +101,7 @@ public struct ObjectReviewDraft: Sendable {
     public var addToMeasuredRoom: Bool
     public var savedAssetId: String?
     public var savedSnapshotId: String?
+    public var savedAddedToRoom: Bool
     public var savedName: String
     public var savedRigidity: ObjectRigidity
     public var savedOpticalKind: SurfaceOpticalKind
@@ -1806,8 +1807,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     ) {
         let roomFromAR = arFromRoomTransform.inverted()
         let centerAR = snapshot.primitive.centerWorld
-        let centerRoom = roomFromAR.apply(to: centerAR)
-        let floorY = max(0.0, (centerAR.y - snapshot.primitive.heightMeters * 0.5) - roomFloorYWorld)
+        let baseAR = SIMD3<Double>(centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+        let baseRoom = roomFromAR.apply(to: baseAR)
+        let centerRoom = baseRoom
+        let floorY = max(0.0, baseRoom.y)
         let yawRoom = snapshot.primitive.yawRadians + roomFromAR.yawRadians
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "物体" : name
 
@@ -2091,6 +2094,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         latestRelocalizationResult = res
         if res.outcome == .tier1AutoStaticAligned {
             arFromRoomTransform = res.transformWorldFromSubmap.inverted()
+            roomFloorYWorld = arFromRoomTransform.ty
         }
         lastStatusMessage = res.reason
     }
@@ -2172,6 +2176,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             latestRelocalizationResult = res
             if res.outcome == .tier2HumanAssistedAligned {
                 arFromRoomTransform = res.transformWorldFromSubmap.inverted()
+                roomFloorYWorld = arFromRoomTransform.ty
             }
             isTier2CornerPickMode = false
             tier2PickedARCorners.removeAll()
@@ -3043,7 +3048,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let roomPt = roomFromAR.apply(
             to: SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z)))
         let yawRoom = Double(placementYawRadians) + roomFromAR.yawRadians
-        let elevationY = max(0.0, Double(placementBaseCenter.y) - roomFloorYWorld)
+        let elevationY = max(0.0, roomPt.y)
 
         let inst = RoomObjectInstance(
             assetId: selectedAssetForFitId ?? UUID().uuidString,

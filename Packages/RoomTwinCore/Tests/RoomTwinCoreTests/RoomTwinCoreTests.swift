@@ -1442,6 +1442,35 @@ final class RoomTwinCoreTests: XCTestCase {
         let tallRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [tallItem])
         XCTAssertEqual(tallRep["tall"]?.status, .fail)
 
+        // 6b. Instance with hasUnboundedUnknownFace must never return .pass even when clear of walls!
+        let unknownFaceItem = RoomObjectInstance(
+            id: "unk", assetId: "a", name: "单面柜", roomId: room.id,
+            xMeters: 0, yMeters: 0, zMeters: 0,
+            widthMeters: 0.60, heightMeters: 0.80, depthMeters: 0.35,
+            hasUnboundedUnknownFace: true
+        )
+        let unkRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [unknownFaceItem])
+        XCTAssertEqual(unkRep["unk"]?.status, .blockedByUnknown)
+
+        // 6c. Exported room OBJ with a marked doorway splits the perimeter wall and leaves a hollow passage!
+        var roomWithDoor = room
+        roomWithDoor.openings = [
+            RoomOpeningRecord(
+                kind: .doorway,
+                label: "入口门",
+                startX: -0.45,
+                startZ: -room.depthMeters * 0.5,
+                endX: 0.45,
+                endZ: -room.depthMeters * 0.5,
+                floorOffsetMeters: 0.0,
+                heightMeters: 2.05
+            )
+        ]
+        let doorRoomOBJ = RoomGeometryExporter.exportRoomOBJ(room: roomWithDoor, instances: [])
+        XCTAssertTrue(doorRoomOBJ.contains("Opening_1_Lintel_"))
+        XCTAssertTrue(doorRoomOBJ.contains("_Seg1"))
+        XCTAssertTrue(doorRoomOBJ.contains("_Seg2"))
+
         // 7. Exported cylinder OBJ has strictly outward-facing winding (positive signed volume)
         let cylOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .cylinder, depthObserved: true)
         var verts: [SIMD3<Double>] = []

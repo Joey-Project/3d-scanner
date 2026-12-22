@@ -91,9 +91,9 @@ public enum LayoutCollisionEngine {
                 status = .fail
                 let targets = (wallDefinite ? ["墙体"] : []) + definiteHits
                 note = "确定冲突：与 \(targets.joined(separator: "、")) 重叠"
-            } else if blockedByUnknown && (wallMarginal || !marginalHits.isEmpty) {
+            } else if item.hasUnboundedUnknownFace || (blockedByUnknown && (wallMarginal || !marginalHits.isEmpty)) {
                 status = .blockedByUnknown
-                note = "未知面阻断：临界区域涉及未观测面，需先补拍或确认假设"
+                note = "未知面阻断：物体含未观测面，无法给出确定可行结论，需先补拍或确认假设"
             } else if wallMarginal || !marginalHits.isEmpty {
                 status = .marginalNeedsRemeasure
                 let targets = (wallMarginal ? ["墙体误差壳"] : []) + marginalHits
