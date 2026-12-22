@@ -176,27 +176,28 @@ public struct ContentView: View {
                 }
             )
         }
-        // Top-right Tools & Library Drawer Sheet
+        // Top-right Tools & Library Drawer Sheet (secondary sheets triggered from inside the drawer
+        // are attached directly to the drawer content so SwiftUI presents them cleanly over the drawer)
         .sheet(isPresented: $showToolsDrawer) {
             toolsAndLibraryDrawer
-        }
-        .sheet(isPresented: $storage.isPickerPresented) {
-            ExternalFolderPicker { url in
-                storage.saveAuthorizedDirectory(url)
-            }
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { shareURL != nil },
-                set: { if !$0 { shareURL = nil } }
-            )
-        ) {
-            if let shareURL {
-                ActivityShareSheet(items: [shareURL])
-            }
-        }
-        .sheet(isPresented: $showAddRefSheet) {
-            addEverydayReferenceSheet
+                .sheet(isPresented: $storage.isPickerPresented) {
+                    ExternalFolderPicker { url in
+                        storage.saveAuthorizedDirectory(url)
+                    }
+                }
+                .sheet(
+                    isPresented: Binding(
+                        get: { shareURL != nil },
+                        set: { if !$0 { shareURL = nil } }
+                    )
+                ) {
+                    if let shareURL {
+                        ActivityShareSheet(items: [shareURL])
+                    }
+                }
+                .sheet(isPresented: $showAddRefSheet) {
+                    addEverydayReferenceSheet
+                }
         }
         .sheet(isPresented: $showAddToolSheet) {
             addCustomCalibrationToolSheet

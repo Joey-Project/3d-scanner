@@ -470,8 +470,14 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
         const bool visible = facingDot > 0.22;
 
         if (isFirstFrame) {
+            if (f.observability == FaceObservabilityCode::UserMeasured) {
+                continue;
+            }
             f.coordinate = observedCoords[i];
-            if (visible) {
+            if (f.userAuthoredHypothesis) {
+                f.information = visible ? (1.0 / (clampedNoise * clampedNoise)) : (1.0 / (0.045 * 0.045));
+                f.observationCount = visible ? 1 : 0;
+            } else if (visible) {
                 f.observability = FaceObservabilityCode::Observed;
                 f.information = 1.0 / (clampedNoise * clampedNoise);
                 f.observationCount = 1;
@@ -481,9 +487,18 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
                 f.information = 1.0 / (0.045 * 0.045);
                 f.observationCount = 0;
             }
+            f.hasFP64Baseline = false;
         } else if (visible) {
+            if (f.observability == FaceObservabilityCode::UserMeasured) {
+                continue;
+            }
             const double obsInfo = (viewWeightScale * std::max(0.35, facingDot)) / (clampedNoise * clampedNoise);
-            if (f.observability != FaceObservabilityCode::Observed) {
+            if (f.userAuthoredHypothesis) {
+                // Preserve explicit user-authored face hypothesis & offset (e.g. protrusion/recess) across snap!
+                const double totalInfo = f.information + obsInfo;
+                f.coordinate = (f.coordinate * f.information + observedCoords[i] * obsInfo) / totalInfo;
+                f.information = totalInfo;
+            } else if (f.observability != FaceObservabilityCode::Observed) {
                 // Transition from Inferred/Unknown to Observed on first direct view!
                 f.observability = FaceObservabilityCode::Observed;
                 f.hypothesis = FaceHypothesisCode::FlatDefault;
@@ -1903,7 +1918,7 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         // 4. Calibrated ruler / visual quad global scale factors (incremental relative to already-applied scale!).
         for (const auto& s : uniqueScales) {
             const double targetDeltaScale = s.measuredScale / priorAppliedScale;
-            const double sigma = std::max(0.0005, s.relativeStdDev / priorAppliedScale);
+            const double sigma = std::max(0.0005, (s.measuredScale * s.relativeStdDev) / priorAppliedScale);
             double J[7] = {};
             J[6] = 1.0;
             addFactor(J, state[6] - targetDeltaScale, 1.0 / (sigma * sigma), 0.08);

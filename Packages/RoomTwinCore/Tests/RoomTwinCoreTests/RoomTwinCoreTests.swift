@@ -903,6 +903,41 @@ final class RoomTwinCoreTests: XCTestCase {
             XCTAssertFalse(singleFit.depthObserved)
             XCTAssertTrue(singleFit.hasUnboundedUnknownFace)
         }
+
+        // 15. User-authored face hypothesis (+30mm protrusion) must survive ingestDepthPoints() snap!
+        let hypEngine = GeometryEngineBridge()
+        var boxFullPts: [SIMD3<Double>] = []
+        for ix in 0..<6 {
+            for iy in 0..<6 {
+                let x = -0.30 + Double(ix) * 0.12
+                let y = -0.40 + Double(iy) * 0.16
+                boxFullPts.append(SIMD3(x, y, -1.00))
+                boxFullPts.append(SIMD3(x, y, -1.40))
+            }
+        }
+        _ = hypEngine.fitMultiShape(
+            worldPoints: boxFullPts,
+            seedWorldPos: SIMD3(0, 0, -1.2),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(0, 0, 0.5)
+        )
+        _ = hypEngine.setFaceHypothesis(face: .frontPosZ, hypothesis: .protruding, offsetMeters: 0.030)
+        let afterSnap = hypEngine.ingestDepthPoints(boxFullPts, cameraWorldPos: SIMD3(0, 0, 0.5), depthNoiseMeters: 0.014)
+        XCTAssertEqual(afterSnap.depthMeters, 0.430, accuracy: 0.005)
+
+        // 16. Relative scale std (0.5% at scale 1.20) must convert to absolute std (1.20 * 0.005 = 0.006)!
+        let relScaleEngine = GeometryEngineBridge()
+        relScaleEngine.initializeActivePrimitive(
+            centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        let relRep = relScaleEngine.refineFactorGraphFP64(
+            faceObservations: [],
+            lengthObservations: [],
+            scaleObservations: [FactorGraphScaleInput(measuredScale: 1.20, relativeStdDev: 0.005, provenanceRootHash: 999)]
+        )
+        // Analytic posterior of N(1.0, 0.015^2) and N(1.20, 0.006^2): mean = 1.172414, std = 0.005571
+        XCTAssertEqual(relRep.estimatedScale, 1.172414, accuracy: 0.001)
+        XCTAssertEqual(relRep.scaleStdDev, 0.005571, accuracy: 0.0002)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {
