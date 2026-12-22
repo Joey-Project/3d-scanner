@@ -191,6 +191,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var preSessionInstanceIds: Set<String> = []
     private var preSessionShellRoomIds: Set<String> = []
     private var currentSessionCreatedInstanceIds: Set<String> = []
+    private var currentSessionPoseUpdatedInstanceIds: Set<String> = []
+    private var preAlignmentOriginalPoses: [String: (x: Double, y: Double, z: Double, yaw: Double)] = [:]
+    private var submapShadowForOriginalId: [String: String] = [:]
     private var pendingRelocalizationTargetRoomId: String?
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
@@ -2047,9 +2050,24 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = "已保留原「\(event.instanceName)」，并将「\(candidate.name)」作为独立新物体加入房间"
             return
         }
+        let origBeforeResolution = roomDocument.measuredInstances[idx]
+        if choice == .acceptObjectMoved
+            && !hasEstablishedRoomFloorFrame
+            && hasPreSessionData(inRoomId: origBeforeResolution.roomId)
+        {
+            if preAlignmentOriginalPoses[event.instanceId] == nil {
+                preAlignmentOriginalPoses[event.instanceId] = (
+                    origBeforeResolution.xMeters,
+                    origBeforeResolution.yMeters,
+                    origBeforeResolution.zMeters,
+                    origBeforeResolution.yawRadians
+                )
+            }
+            currentSessionPoseUpdatedInstanceIds.insert(event.instanceId)
+        }
         roomDocument.measuredInstances[idx] = ChangeDetectionEngine.applyResolution(
             choice,
-            to: roomDocument.measuredInstances[idx],
+            to: origBeforeResolution,
             observedPosition: obs.position,
             observedYawRadians: obs.yaw,
             epochId: "epoch-\(currentEpochIndex)"
@@ -2287,17 +2305,42 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             newRoomFromAR.apply(to: oldARFromRoom.apply(to: pOld))
         }
 
+        var shadowIdsToRemove: Set<String> = []
         for i in roomDocument.measuredInstances.indices
         where roomDocument.measuredInstances[i].roomId == sourceRoomId
-            && currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id)
+            && (currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id)
+                || currentSessionPoseUpdatedInstanceIds.contains(roomDocument.measuredInstances[i].id))
         {
             let inst = roomDocument.measuredInstances[i]
             let pNew = rebase(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
+            let newYaw = inst.yawRadians + deltaYaw
+            if let originalId = submapShadowForOriginalId[inst.id],
+                let origIdx = roomDocument.measuredInstances.firstIndex(where: {
+                    $0.id == originalId && $0.roomId == targetRoomId
+                })
+            {
+                roomDocument.measuredInstances[origIdx].xMeters = pNew.x
+                roomDocument.measuredInstances[origIdx].yMeters = max(0.0, pNew.y)
+                roomDocument.measuredInstances[origIdx].zMeters = pNew.z
+                roomDocument.measuredInstances[origIdx].yawRadians = newYaw
+                roomDocument.measuredInstances[origIdx].lastObservedEpochId = inst.lastObservedEpochId
+                shadowIdsToRemove.insert(inst.id)
+                submapShadowForOriginalId.removeValue(forKey: inst.id)
+                currentSessionCreatedInstanceIds.remove(inst.id)
+                continue
+            }
             roomDocument.measuredInstances[i].roomId = targetRoomId
             roomDocument.measuredInstances[i].xMeters = pNew.x
             roomDocument.measuredInstances[i].yMeters = max(0.0, pNew.y)
             roomDocument.measuredInstances[i].zMeters = pNew.z
-            roomDocument.measuredInstances[i].yawRadians += deltaYaw
+            roomDocument.measuredInstances[i].yawRadians = newYaw
+            if currentSessionPoseUpdatedInstanceIds.contains(inst.id) {
+                currentSessionPoseUpdatedInstanceIds.remove(inst.id)
+                preAlignmentOriginalPoses.removeValue(forKey: inst.id)
+            }
+        }
+        if !shadowIdsToRemove.isEmpty {
+            roomDocument.measuredInstances.removeAll { shadowIdsToRemove.contains($0.id) }
         }
         for lIdx in roomDocument.designLayouts.indices {
             for i in roomDocument.designLayouts[lIdx].instances.indices
@@ -2337,7 +2380,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if preSessionShellRoomIds.contains(roomId) {
             return true
         }
-        if roomDocument.measuredInstances.contains(where: { $0.roomId == roomId && preSessionInstanceIds.contains($0.id) }) {
+        if roomDocument.measuredInstances.contains(where: {
+            $0.roomId == roomId
+                && (preSessionInstanceIds.contains($0.id) || preAlignmentOriginalPoses[$0.id] != nil)
+        }) {
             return true
         }
         if roomDocument.designLayouts.contains(where: { layout in
@@ -2373,18 +2419,43 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let submapTf = Transform4DoF(tx: 0, ty: oldARFromRoom.ty, tz: 0, yawRadians: 0)
         let submapFromAR = submapTf.inverted()
         let deltaYaw = oldARFromRoom.yawRadians - submapTf.yawRadians
+        var submapMovedShadows: [RoomObjectInstance] = []
         for i in roomDocument.measuredInstances.indices
-        where roomDocument.measuredInstances[i].roomId == currentId
-            && currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id)
-        {
+        where roomDocument.measuredInstances[i].roomId == currentId {
             let inst = roomDocument.measuredInstances[i]
-            let pSub = submapFromAR.apply(to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
-            roomDocument.measuredInstances[i].roomId = submapId
-            roomDocument.measuredInstances[i].xMeters = pSub.x
-            roomDocument.measuredInstances[i].yMeters = max(0.0, pSub.y)
-            roomDocument.measuredInstances[i].zMeters = pSub.z
-            roomDocument.measuredInstances[i].yawRadians += deltaYaw
+            if currentSessionCreatedInstanceIds.contains(inst.id) {
+                let pSub = submapFromAR.apply(
+                    to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
+                roomDocument.measuredInstances[i].roomId = submapId
+                roomDocument.measuredInstances[i].xMeters = pSub.x
+                roomDocument.measuredInstances[i].yMeters = max(0.0, pSub.y)
+                roomDocument.measuredInstances[i].zMeters = pSub.z
+                roomDocument.measuredInstances[i].yawRadians += deltaYaw
+            } else if currentSessionPoseUpdatedInstanceIds.contains(inst.id) {
+                // Restore the saved room's pre-session pose untouched and carry the current-session moved observation
+                // into the isolated submap so Tier 2 alignment can later merge it back without duplication!
+                let pSub = submapFromAR.apply(
+                    to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
+                var shadow = inst
+                shadow.id = UUID().uuidString
+                shadow.roomId = submapId
+                shadow.xMeters = pSub.x
+                shadow.yMeters = max(0.0, pSub.y)
+                shadow.zMeters = pSub.z
+                shadow.yawRadians += deltaYaw
+                submapMovedShadows.append(shadow)
+                currentSessionCreatedInstanceIds.insert(shadow.id)
+                submapShadowForOriginalId[shadow.id] = inst.id
+                if let orig = preAlignmentOriginalPoses.removeValue(forKey: inst.id) {
+                    roomDocument.measuredInstances[i].xMeters = orig.x
+                    roomDocument.measuredInstances[i].yMeters = orig.y
+                    roomDocument.measuredInstances[i].zMeters = orig.z
+                    roomDocument.measuredInstances[i].yawRadians = orig.yaw
+                }
+                currentSessionPoseUpdatedInstanceIds.remove(inst.id)
+            }
         }
+        roomDocument.measuredInstances.append(contentsOf: submapMovedShadows)
         for lIdx in roomDocument.designLayouts.indices {
             for i in roomDocument.designLayouts[lIdx].instances.indices
             where roomDocument.designLayouts[lIdx].instances[i].roomId == currentId
