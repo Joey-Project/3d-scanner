@@ -238,6 +238,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public var placementHeightMeters: Double = 1.05
     @Published public var placementDepthMeters: Double = 0.38
     @Published public var placementWidthStdMeters: Double = 0.012
+    @Published public var placementHasUnboundedUnknownFace: Bool = false
     @Published public var placementDepthStdMeters: Double = 0.012
     @Published public var placementRigidity: ObjectRigidity = .articulated
     @Published public var placementOpticalKind: SurfaceOpticalKind = .standard
@@ -1949,6 +1950,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             observedYawRadians: obs.yaw,
             epochId: "epoch-\(currentEpochIndex)"
         )
+        if choice == .rejectAsScanOutlier || choice == .markArticulated || choice == .markSoft {
+            // Exclude explicitly rejected or non-rigid observations from the Tier 1 registration pool!
+            currentSessionRigidAnchors.removeValue(forKey: event.instanceId)
+        }
         saveRoomDocument()
         pendingChangeEvent = nil
         pendingChangeObservation = nil
@@ -2328,6 +2333,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = snapshot.primitive.depthStdMeters
         placementRigidity = rigidity
         placementOpticalKind = opticalKind
+        placementHasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
         placementSwingMeters = rigidity == .articulated ? 0.42 : 0.0
         placementShowSwing = (rigidity == .articulated)
         setPlacementBakedTextures(snapshot.bakedTextures)
@@ -2806,6 +2812,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             placementDepthStdMeters = prim.depthStdMeters
             placementRigidity = .static
             placementOpticalKind = activeOpticalKind
+            placementHasUnboundedUnknownFace = prim.hasUnboundedUnknownFace
             placementSwingMeters = 0.0
             placementShowSwing = false
             if placementBakedTextures == nil {
@@ -2840,6 +2847,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = 0.012
         placementRigidity = swing > 0.05 ? .articulated : .static
         placementOpticalKind = .standard
+        placementHasUnboundedUnknownFace = false
         placementSwingMeters = swing
         placementShowSwing = swing > 0.05
         setPlacementBakedTextures(SurfaceTextureBaker.makeProceduralPresetTextures(name: name))
@@ -2857,6 +2865,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = asset.primitive.depthStdMeters
         placementRigidity = asset.rigidity
         placementOpticalKind = asset.surfaceOpticalKind
+        placementHasUnboundedUnknownFace = asset.primitive.hasUnboundedUnknownFace
         placementSwingMeters = asset.rigidity == .articulated ? max(0.40, asset.articulatedSwingMeters) : asset.articulatedSwingMeters
         placementShowSwing = asset.rigidity == .articulated
         if let diskTex = SurfaceTextureBaker.loadAssetTextures(assetId: asset.id) {
@@ -3066,6 +3075,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             widthStdMeters: placementWidthStdMeters * sc,
             heightStdMeters: placementWidthStdMeters * sc,
             depthStdMeters: placementDepthStdMeters * sc,
+            hasUnboundedUnknownFace: placementHasUnboundedUnknownFace,
             swingClearanceMeters: placementSwingMeters * sc,
             swingOpenEnabled: placementShowSwing
         )

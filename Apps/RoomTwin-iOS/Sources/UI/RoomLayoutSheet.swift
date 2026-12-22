@@ -411,11 +411,15 @@ struct RoomLayoutWorkbenchView: View {
 
     private func selectedInstanceInspector(_ sel: RoomObjectInstance) -> some View {
         let report = collisionMap[sel.id]
+        let (objLen, objLenStd, objWid, objWidStd) =
+            sel.widthMeters >= sel.depthMeters
+            ? (sel.widthMeters, sel.widthStdMeters, sel.depthMeters, sel.depthStdMeters)
+            : (sel.depthMeters, sel.depthStdMeters, sel.widthMeters, sel.widthStdMeters)
         let turnCheck = LayoutCollisionEngine.evaluateCorridorLTurn(
-            objectLengthMeters: max(sel.widthMeters, sel.depthMeters),
-            objectLengthStdMeters: max(sel.widthStdMeters, sel.depthStdMeters),
-            objectWidthMeters: min(sel.widthMeters, sel.depthMeters),
-            objectWidthStdMeters: min(sel.widthStdMeters, sel.depthStdMeters),
+            objectLengthMeters: objLen,
+            objectLengthStdMeters: objLenStd,
+            objectWidthMeters: objWid,
+            objectWidthStdMeters: objWidStd,
             corridor1Meters: corridor1MM / 1000.0,
             corridor2Meters: corridor2MM / 1000.0,
             hasUnboundedUnknownFace: sel.hasUnboundedUnknownFace

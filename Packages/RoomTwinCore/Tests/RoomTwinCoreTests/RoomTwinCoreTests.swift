@@ -1471,6 +1471,40 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertTrue(doorRoomOBJ.contains("_Seg1"))
         XCTAssertTrue(doorRoomOBJ.contains("_Seg2"))
 
+        // 6d. Pairwise vertical uncertainty: cabinet ending at 1.00 ± 0.02m below shelf starting at 1.01m -> marginal!
+        let lowCab = RoomObjectInstance(
+            id: "cab", assetId: "a", name: "矮柜", roomId: room.id,
+            xMeters: 0, yMeters: 0.0, zMeters: 0,
+            widthMeters: 0.60, heightMeters: 1.00, depthMeters: 0.35,
+            heightStdMeters: 0.020
+        )
+        let wallShelf = RoomObjectInstance(
+            id: "shelf", assetId: "b", name: "吊柜", roomId: room.id,
+            xMeters: 0, yMeters: 1.01, zMeters: 0,
+            widthMeters: 0.60, heightMeters: 0.40, depthMeters: 0.35,
+            heightStdMeters: 0.010
+        )
+        let vertRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [lowCab, wallShelf])
+        XCTAssertEqual(vertRep["cab"]?.status, .marginalNeedsRemeasure)
+
+        // 6e. OpticalSurfacePointFilter anchored to seeded frame keeps 10 frame points even with 90 behind-glass points!
+        var glassPts: [SIMD3<Double>] = []
+        for i in 0..<10 {
+            glassPts.append(SIMD3(Double(i) * 0.05, 0.0, -1.00))
+        }
+        for i in 0..<90 {
+            glassPts.append(SIMD3(Double(i % 10) * 0.05, Double(i / 10) * 0.05, -2.00))
+        }
+        let glassFiltered = OpticalSurfacePointFilter.filterPoints(
+            glassPts,
+            seedWorldPos: SIMD3(0.2, 0.0, -1.00),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            opticalKind: .glassWindow,
+            cameraWorldPos: SIMD3(0.2, 0.0, 0.0)
+        )
+        XCTAssertEqual(glassFiltered.count, 10)
+        XCTAssertTrue(glassFiltered.allSatisfy { abs($0.z + 1.0) < 0.02 })
+
         // 7. Exported cylinder OBJ has strictly outward-facing winding (positive signed volume)
         let cylOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .cylinder, depthObserved: true)
         var verts: [SIMD3<Double>] = []

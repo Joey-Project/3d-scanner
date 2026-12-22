@@ -66,12 +66,19 @@ public enum OpticalSurfacePointFilter {
             n = -n
         }
 
-        // Estimate the front-most frame/pane plane along `n` using the 80th percentile of signed distances
-        // (frame & glass edge lie closer to camera than phantom reflected/outdoor points behind the pane).
+        // Anchor reference plane to the seeded front surface (`d == 0.0`) whenever the seed has supporting
+        // frame/pane points (>= 6 within ±6.5cm), so even 90%+ behind-mirror/outdoor returns NEVER hijack the plane!
         let signedDists = points.map { simd_dot($0 - seedWorldPos, n) }
-        let sorted = signedDists.sorted()
-        let frontIdx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * 0.80)))
-        let frontRef = sorted[frontIdx]
+        let seedCluster = signedDists.filter { $0 >= -0.065 && $0 <= 0.065 }.sorted()
+        let frontRef: Double
+        if seedCluster.count >= 6 {
+            frontRef = seedCluster[seedCluster.count / 2]
+        } else {
+            // Fallback when seed landed inside transparent glass: anchor to the front-most physical cluster (92nd pct)
+            let sorted = signedDists.sorted()
+            let frontIdx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * 0.92)))
+            frontRef = sorted[frontIdx]
+        }
 
         // Keep points within [-0.055m, +0.065m] of the front frame plane; discard deep behind-mirror / outdoor spikes!
         let filtered = zip(points, signedDists).compactMap { pt, d -> SIMD3<Double>? in

@@ -66,16 +66,21 @@ public enum LayoutCollisionEngine {
                 wallMarginal = true
             }
 
-            // 2. Pairwise furniture OBB checks (with height overlap check so wall shelves don't collide with floor mats)
+            // 2. Pairwise furniture OBB checks (checking BOTH solid vertical overlap AND ±2σ vertical uncertainty overlap!)
             for other in instances where other.id != item.id {
-                let yOverlap =
+                let yInnerOverlap =
                     (item.yMeters < other.yMeters + other.heightMeters) && (other.yMeters < item.yMeters + item.heightMeters)
-                guard yOverlap else { continue }
+                let yOuterOverlap =
+                    (item.yMeters - 2.0 * item.heightStdMeters
+                        < other.yMeters + other.heightMeters + 2.0 * other.heightStdMeters)
+                    && (other.yMeters - 2.0 * other.heightStdMeters
+                        < item.yMeters + item.heightMeters + 2.0 * item.heightStdMeters)
+                guard yOuterOverlap else { continue }
 
                 let innerB = makeOBB(for: other, outerMultiplier: 0.0, includeSwing: false)
                 let outerB = makeOBB(for: other, outerMultiplier: 2.0, includeSwing: other.swingOpenEnabled)
 
-                if obbIntersects(innerA, innerB) {
+                if yInnerOverlap && obbIntersects(innerA, innerB) {
                     definiteHits.append(other.name)
                 } else if obbIntersects(outerA, outerB) {
                     marginalHits.append(other.name)
