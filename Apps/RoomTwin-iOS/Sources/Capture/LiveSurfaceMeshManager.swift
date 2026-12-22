@@ -789,8 +789,24 @@ public final class LiveSurfaceMeshManager {
             }
         }
         guard floorYs.count >= 6 else { return nil }
+        // Select the lowest sufficiently supported 6 cm horizontal-plane cluster (matching RoomFootprintExtractor),
+        // so dense elevated tabletop/shelf triangles NEVER lift the estimated floor elevation!
+        let binSize: Float = 0.06
+        var bins: [Int: [Float]] = [:]
+        for y in floorYs {
+            bins[Int(floor(y / binSize)), default: []].append(y)
+        }
+        for key in bins.keys.sorted() {
+            var cluster = bins[key] ?? []
+            if let above = bins[key + 1] {
+                cluster.append(contentsOf: above)
+            }
+            if cluster.count >= 6 {
+                cluster.sort()
+                return cluster[cluster.count / 2]
+            }
+        }
         floorYs.sort()
-        // 10th percentile robustly selects the true room floor even when tables/desks are nearby!
         let idx = min(floorYs.count - 1, max(0, Int(Double(floorYs.count - 1) * 0.10)))
         return floorYs[idx]
     }

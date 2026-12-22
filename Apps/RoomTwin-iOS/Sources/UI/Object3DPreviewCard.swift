@@ -36,6 +36,7 @@ public struct CompletedObjectReviewSheet: View {
     @State private var savedRigidity: ObjectRigidity = .static
     @State private var savedOpticalKind: SurfaceOpticalKind = .standard
     @State private var savedIsReferenceItem: Bool = false
+    @State private var savedTrimTopCM: Double = 0.0
     @State private var saveErrorMessage: String?
     @State private var exportedOBJURL: URL?
     @State private var exportedUSDZURL: URL?
@@ -51,6 +52,7 @@ public struct CompletedObjectReviewSheet: View {
             && savedRigidity == rigidity
             && savedOpticalKind == surfaceOpticalKind
             && savedIsReferenceItem == isReferenceItem
+            && abs(savedTrimTopCM - trimTopCM) < 1e-4
     }
 
     public var body: some View {
@@ -195,7 +197,7 @@ public struct CompletedObjectReviewSheet: View {
                     Button {
                         capture.suspendedReviewDraft = currentDraft()
                         capture.switchPreviewToARPlacement(
-                            snapshot: snapshot,
+                            snapshot: snapshot.applyingTopTrim(trimTopCM / 100.0),
                             name: objectName,
                             rigidity: rigidity,
                             opticalKind: surfaceOpticalKind
@@ -240,6 +242,7 @@ public struct CompletedObjectReviewSheet: View {
                 surfaceOpticalKind = draft.surfaceOpticalKind
                 isReferenceItem = draft.isReferenceItem
                 addToMeasuredRoom = draft.addToMeasuredRoom
+                trimTopCM = draft.trimTopCM
                 savedAssetId = draft.savedAssetId
                 savedSnapshotId = draft.savedSnapshotId
                 savedAddedToRoom = draft.savedAddedToRoom
@@ -247,6 +250,7 @@ public struct CompletedObjectReviewSheet: View {
                 savedRigidity = draft.savedRigidity
                 savedOpticalKind = draft.savedOpticalKind
                 savedIsReferenceItem = draft.savedIsReferenceItem
+                savedTrimTopCM = draft.savedTrimTopCM
             } else {
                 surfaceOpticalKind = snapshot.surfaceOpticalKind
                 if objectName.isEmpty {
@@ -293,7 +297,7 @@ public struct CompletedObjectReviewSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("尺寸与不确定性 (±1σ)")
                             .font(.subheadline.bold())
-                        Text(snapshot.shape.summaryReadoutMM)
+                        Text(snapshot.applyingTopTrim(trimTopCM / 100.0).shape.summaryReadoutMM)
                             .font(.callout.monospaced().bold())
                             .foregroundStyle(.green)
 
@@ -517,23 +521,24 @@ public struct CompletedObjectReviewSheet: View {
     }
 
     private func refreshExports() {
+        let effectiveSnapshot = snapshot.applyingTopTrim(trimTopCM / 100.0)
         exportedOBJURL = capture.exportSnapshotToOBJFile(
-            snapshot: snapshot,
+            snapshot: effectiveSnapshot,
             name: objectName,
             rigidity: rigidity,
             opticalKind: surfaceOpticalKind,
-            trimTopMeters: trimTopCM / 100.0
+            trimTopMeters: 0.0
         )
         exportedUSDZURL = SurfaceTextureBaker.exportTexturedUSDZ(
-            shape: snapshot.shape,
-            primitive: snapshot.primitive,
-            textures: snapshot.bakedTextures,
+            shape: effectiveSnapshot.shape,
+            primitive: effectiveSnapshot.primitive,
+            textures: effectiveSnapshot.bakedTextures,
             opticalKind: surfaceOpticalKind,
             name: objectName,
             previewMode: previewMode,
-            realMesh: snapshot.realScannedMesh,
-            realMeshVertexColors: snapshot.realMeshVertexColors,
-            trimTopMeters: trimTopCM / 100.0
+            realMesh: effectiveSnapshot.realScannedMesh,
+            realMeshVertexColors: effectiveSnapshot.realMeshVertexColors,
+            trimTopMeters: 0.0
         )
     }
 
@@ -545,33 +550,36 @@ public struct CompletedObjectReviewSheet: View {
             surfaceOpticalKind: surfaceOpticalKind,
             isReferenceItem: isReferenceItem,
             addToMeasuredRoom: addToMeasuredRoom,
+            trimTopCM: trimTopCM,
             savedAssetId: savedAssetId,
             savedSnapshotId: savedSnapshotId,
             savedAddedToRoom: savedAddedToRoom,
             savedName: savedName,
             savedRigidity: savedRigidity,
             savedOpticalKind: savedOpticalKind,
-            savedIsReferenceItem: savedIsReferenceItem
+            savedIsReferenceItem: savedIsReferenceItem,
+            savedTrimTopCM: savedTrimTopCM
         )
     }
 
     @discardableResult
     private func saveAsset() -> Bool {
         let targetId = savedAssetId ?? UUID().uuidString
+        let effectiveSnapshot = snapshot.applyingTopTrim(trimTopCM / 100.0)
         let ok = capture.saveActiveObjectToLibrary(
             assetId: targetId,
             name: objectName,
             rigidity: rigidity,
             isReference: isReferenceItem,
             opticalKind: surfaceOpticalKind,
-            bakedTextures: snapshot.bakedTextures,
-            overridePrimitive: snapshot.primitive,
-            overrideShape: snapshot.shape
+            bakedTextures: effectiveSnapshot.bakedTextures,
+            overridePrimitive: effectiveSnapshot.primitive,
+            overrideShape: effectiveSnapshot.shape
         )
         if ok {
             if addToMeasuredRoom {
                 capture.addSnapshotToMeasuredRoom(
-                    snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+                    snapshot: effectiveSnapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
             }
             refreshExports()
             savedAssetId = targetId
@@ -583,6 +591,7 @@ public struct CompletedObjectReviewSheet: View {
             savedRigidity = rigidity
             savedOpticalKind = surfaceOpticalKind
             savedIsReferenceItem = isReferenceItem
+            savedTrimTopCM = trimTopCM
             saveErrorMessage = nil
         } else {
             saveErrorMessage = "保存失败，请检查设备存储空间后重试（当前成品已保留）"

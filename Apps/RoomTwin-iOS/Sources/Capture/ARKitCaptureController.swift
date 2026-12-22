@@ -99,6 +99,7 @@ public struct ObjectReviewDraft: Sendable {
     public var surfaceOpticalKind: SurfaceOpticalKind
     public var isReferenceItem: Bool
     public var addToMeasuredRoom: Bool
+    public var trimTopCM: Double
     public var savedAssetId: String?
     public var savedSnapshotId: String?
     public var savedAddedToRoom: Bool
@@ -106,10 +107,11 @@ public struct ObjectReviewDraft: Sendable {
     public var savedRigidity: ObjectRigidity
     public var savedOpticalKind: SurfaceOpticalKind
     public var savedIsReferenceItem: Bool
+    public var savedTrimTopCM: Double
 }
 
 public struct CompletedObjectSnapshot: Sendable, Identifiable {
-    public let id: String = UUID().uuidString
+    public let id: String
     public let shape: FittedShapeState
     public let primitive: PrimitiveBoxState
     public let previewContourSegments: [(SIMD3<Float>, SIMD3<Float>)]
@@ -119,6 +121,57 @@ public struct CompletedObjectSnapshot: Sendable, Identifiable {
     public let sourceBundleId: String?
     public let surfaceOpticalKind: SurfaceOpticalKind
     public let bakedTextures: BakedObjectTextures
+
+    public init(
+        id: String = UUID().uuidString,
+        shape: FittedShapeState,
+        primitive: PrimitiveBoxState,
+        previewContourSegments: [(SIMD3<Float>, SIMD3<Float>)],
+        realScannedMesh: RealScannedTriangleMesh,
+        realMeshVertexColors: [SIMD4<Float>],
+        keyframeCount: Int,
+        sourceBundleId: String?,
+        surfaceOpticalKind: SurfaceOpticalKind,
+        bakedTextures: BakedObjectTextures
+    ) {
+        self.id = id
+        self.shape = shape
+        self.primitive = primitive
+        self.previewContourSegments = previewContourSegments
+        self.realScannedMesh = realScannedMesh
+        self.realMeshVertexColors = realMeshVertexColors
+        self.keyframeCount = keyframeCount
+        self.sourceBundleId = sourceBundleId
+        self.surfaceOpticalKind = surfaceOpticalKind
+        self.bakedTextures = bakedTextures
+    }
+
+    /// Returns a copy with top-clutter trim applied while keeping the object's base elevation fixed
+    /// (shared across saving, room commit, AR placement, OBJ export, and USDZ export).
+    public func applyingTopTrim(_ trimTopMeters: Double) -> CompletedObjectSnapshot {
+        let clampedTrim = max(0.0, trimTopMeters)
+        guard clampedTrim > 1e-6, shape.detectedKind != .planar else { return self }
+        var trimmedPrim = primitive
+        var trimmedShape = shape
+        let newBoxH = max(0.04, primitive.heightMeters - clampedTrim)
+        let actualDeltaH = primitive.heightMeters - newBoxH
+        trimmedPrim.heightMeters = newBoxH
+        trimmedPrim.centerY -= actualDeltaH * 0.5
+        trimmedShape.boxState = trimmedPrim
+        trimmedShape.centerY = trimmedPrim.centerY
+        return CompletedObjectSnapshot(
+            id: id,
+            shape: trimmedShape,
+            primitive: trimmedPrim,
+            previewContourSegments: previewContourSegments,
+            realScannedMesh: realScannedMesh,
+            realMeshVertexColors: realMeshVertexColors,
+            keyframeCount: keyframeCount,
+            sourceBundleId: sourceBundleId,
+            surfaceOpticalKind: surfaceOpticalKind,
+            bakedTextures: bakedTextures
+        )
+    }
 }
 
 public enum TargetScalePreset: String, CaseIterable, Sendable {
@@ -286,13 +339,19 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// Preserved finished snapshot & editable metadata draft across Virtual 3D Preview <-> AR Placement / Face Retake!
     @Published public var suspendedReviewSnapshot: CompletedObjectSnapshot?
     public var suspendedReviewDraft: ObjectReviewDraft?
+    private struct RemovedOpeningSignature {
+        var id: String
+        var kind: RoomOpeningKind
+        var centerAR: SIMD3<Float>
+        var baseYAR: Float
+    }
     private struct RoomOpeningEditState {
         var marked: [RoomOpeningMarker] = []
         var cleared: Bool = false
-        var removedCentersAR: [SIMD3<Float>] = []
+        var removedSignatures: [RemovedOpeningSignature] = []
     }
     private var hasExplicitlyClearedRoomOpenings: Bool = false
-    private var removedOpeningCentersAR: [SIMD3<Float>] = []
+    private var removedOpeningSignatures: [RemovedOpeningSignature] = []
     private var openingEditStateByRoomId: [String: RoomOpeningEditState] = [:]
 
     private func switchRoomOpeningEditState(from oldRoomId: String, to newRoomId: String) {
@@ -300,12 +359,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         openingEditStateByRoomId[oldRoomId] = RoomOpeningEditState(
             marked: markedRoomOpenings,
             cleared: hasExplicitlyClearedRoomOpenings,
-            removedCentersAR: removedOpeningCentersAR
+            removedSignatures: removedOpeningSignatures
         )
         let incoming = openingEditStateByRoomId[newRoomId] ?? RoomOpeningEditState()
         markedRoomOpenings = incoming.marked
         hasExplicitlyClearedRoomOpenings = incoming.cleared
-        removedOpeningCentersAR = incoming.removedCentersAR
+        removedOpeningSignatures = incoming.removedSignatures
         pendingOpeningPointsWorld.removeAll()
         openingBrushSamplesWorld.removeAll()
         isOpeningBrushActive = false
@@ -2182,6 +2241,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             let eRoom = roomFromAR.apply(to: SIMD3<Double>(Double(op.endWorld.x), Double(op.endWorld.y), Double(op.endWorld.z)))
             let floorOff = max(0.0, Double(min(op.startWorld.y, op.endWorld.y)) - extracted.floorYWorld)
             return RoomOpeningRecord(
+                id: op.id,
                 kind: op.kind,
                 label: op.label,
                 startX: sRoom.x,
@@ -2200,7 +2260,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             roomDocument.rooms[idx].footprintPolygon = extracted.polygonRoomXZ
             roomDocument.rooms[idx].footprintStyle = roomFootprintStyle
             if hasExplicitlyClearedRoomOpenings {
-                // User explicitly cleared/undid openings -> replace persisted openings with current markers (possibly empty)
+                // User explicitly cleared openings -> replace persisted openings with current markers (possibly empty)
                 roomDocument.rooms[idx].openings = openingRecords
                 hasExplicitlyClearedRoomOpenings = false
             } else {
@@ -2216,21 +2276,41 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                     roomDocument.rooms[idx].openings[oIdx].endZ = eNew.z
                     roomDocument.rooms[idx].openings[oIdx].floorOffsetMeters = max(0.0, sNew.y)
                 }
-                if !removedOpeningCentersAR.isEmpty {
-                    let removedRooms = removedOpeningCentersAR.map { pt in
-                        roomFromAR.apply(to: SIMD3<Double>(Double(pt.x), Double(pt.y), Double(pt.z)))
+                if !removedOpeningSignatures.isEmpty {
+                    let removedMapped = removedOpeningSignatures.map { sig in
+                        (
+                            id: sig.id,
+                            kind: sig.kind,
+                            roomPt: roomFromAR.apply(
+                                to: SIMD3<Double>(
+                                    Double(sig.centerAR.x), Double(sig.baseYAR), Double(sig.centerAR.z))),
+                            floorOff: max(0.0, Double(sig.baseYAR) - extracted.floorYWorld)
+                        )
                     }
                     roomDocument.rooms[idx].openings.removeAll { savedOp in
-                        removedRooms.contains { rm in
-                            hypot(savedOp.centerXZ.x - rm.x, savedOp.centerXZ.y - rm.z) < 0.35
+                        removedMapped.contains { rm in
+                            savedOp.id == rm.id
+                                || (savedOp.kind == rm.kind
+                                    && hypot(savedOp.centerXZ.x - rm.roomPt.x, savedOp.centerXZ.y - rm.roomPt.z) < 0.35
+                                    && abs(savedOp.floorOffsetMeters - rm.floorOff) < 0.30)
                         }
                     }
-                    removedOpeningCentersAR.removeAll()
+                    removedOpeningSignatures.removeAll()
                 }
+                // Match ONLY against previously persisted openings (by stable ID first, or same kind + horizontal/vertical
+                // bounds + span), never allowing vertically stacked openings (e.g. doorway + transom window) to overwrite each other!
+                let persistedCount = roomDocument.rooms[idx].openings.count
                 for newOp in openingRecords {
-                    if let matchIdx = roomDocument.rooms[idx].openings.firstIndex(where: {
-                        simd_distance($0.centerXZ, newOp.centerXZ) < 0.35
-                    }) {
+                    let existingPrefix = roomDocument.rooms[idx].openings.prefix(persistedCount)
+                    if let matchIdx = existingPrefix.firstIndex(where: { $0.id == newOp.id })
+                        ?? existingPrefix.firstIndex(where: { saved in
+                            saved.kind == newOp.kind
+                                && simd_distance(saved.centerXZ, newOp.centerXZ) < 0.35
+                                && abs(saved.floorOffsetMeters - newOp.floorOffsetMeters) < 0.30
+                                && abs(saved.heightMeters - newOp.heightMeters) < 0.30
+                                && abs(saved.widthMeters - newOp.widthMeters) < 0.35
+                        })
+                    {
                         roomDocument.rooms[idx].openings[matchIdx] = newOp
                     } else {
                         roomDocument.rooms[idx].openings.append(newOp)
@@ -2392,13 +2472,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             openingEditStateByRoomId[sourceRoomId] = RoomOpeningEditState(
                 marked: [],
                 cleared: hasExplicitlyClearedRoomOpenings,
-                removedCentersAR: removedOpeningCentersAR
+                removedSignatures: removedOpeningSignatures
             )
             let targetState = openingEditStateByRoomId[targetRoomId] ?? RoomOpeningEditState()
             let existingTargetIds = Set(targetState.marked.map(\.id))
             markedRoomOpenings = targetState.marked + carriedSessionOpenings.filter { !existingTargetIds.contains($0.id) }
             hasExplicitlyClearedRoomOpenings = targetState.cleared
-            removedOpeningCentersAR = targetState.removedCentersAR
+            removedOpeningSignatures = targetState.removedSignatures
             pendingOpeningPointsWorld.removeAll()
             openingBrushSamplesWorld.removeAll()
             isOpeningBrushActive = false
@@ -2522,13 +2602,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         openingEditStateByRoomId[currentId] = RoomOpeningEditState(
             marked: [],
             cleared: hasExplicitlyClearedRoomOpenings,
-            removedCentersAR: removedOpeningCentersAR
+            removedSignatures: removedOpeningSignatures
         )
         let incomingSubmapState = openingEditStateByRoomId[submapId] ?? RoomOpeningEditState()
         let existingSubmapIds = Set(incomingSubmapState.marked.map(\.id))
         markedRoomOpenings = incomingSubmapState.marked + carriedSessionOpenings.filter { !existingSubmapIds.contains($0.id) }
         hasExplicitlyClearedRoomOpenings = incomingSubmapState.cleared
-        removedOpeningCentersAR = incomingSubmapState.removedCentersAR
+        removedOpeningSignatures = incomingSubmapState.removedSignatures
         pendingOpeningPointsWorld.removeAll()
         openingBrushSamplesWorld.removeAll()
         isOpeningBrushActive = false
@@ -3236,7 +3316,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if !pendingOpeningPointsWorld.isEmpty {
             pendingOpeningPointsWorld.removeLast()
         } else if let removed = markedRoomOpenings.popLast() {
-            removedOpeningCentersAR.append((removed.startWorld + removed.endWorld) * 0.5)
+            removedOpeningSignatures.append(
+                RemovedOpeningSignature(
+                    id: removed.id,
+                    kind: removed.kind,
+                    centerAR: (removed.startWorld + removed.endWorld) * 0.5,
+                    baseYAR: min(removed.startWorld.y, removed.endWorld.y)
+                )
+            )
         }
         refreshLiveRoomShellEstimate()
     }
@@ -3245,7 +3332,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         markedRoomOpenings.removeAll()
         pendingOpeningPointsWorld.removeAll()
         openingBrushSamplesWorld.removeAll()
-        removedOpeningCentersAR.removeAll()
+        removedOpeningSignatures.removeAll()
         hasExplicitlyClearedRoomOpenings = true
         refreshLiveRoomShellEstimate()
     }
