@@ -1817,20 +1817,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let centerAR = snapshot.primitive.centerWorld
         let baseAR = SIMD3<Double>(centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
         let activeRoomId = roomDocument.activeRoomId
-        // If no room floor frame has been established yet in this session, anchor the vertical origin to
-        // the first object's AR base (or live floor estimate) instead of clamping a negative AR Y to 0,
-        // so subsequent autoMeasureRoomShellFromLiDAR() rebasing preserves true physical elevation!
-        if !hasEstablishedRoomFloorFrame
-            && !roomDocument.measuredInstances.contains(where: { $0.roomId == activeRoomId })
-        {
-            let initialFloorY =
-                meshManager.estimateNearestFloorY(
-                    near: SIMD3<Float>(Float(baseAR.x), Float(baseAR.y), Float(baseAR.z))
-                ).map(Double.init) ?? baseAR.y
-            arFromRoomTransform.ty = initialFloorY
-            roomFloorYWorld = initialFloorY
-            hasEstablishedRoomFloorFrame = true
-        }
+        ensureRoomFloorFrameEstablished(nearARBase: baseAR)
         let roomFromAR = arFromRoomTransform.inverted()
         let baseRoom = roomFromAR.apply(to: baseAR)
         let centerRoom = baseRoom
@@ -3245,15 +3232,35 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementCollisionMessage = message
     }
 
+    /// Anchors the room transform's vertical origin before the first measured object or AR design placement
+    /// is saved when no room shell has been measured yet, preventing negative AR floor Y values from clamping to 0
+    /// and later floating above the floor after `autoMeasureRoomShellFromLiDAR()` rebasing.
+    private func ensureRoomFloorFrameEstablished(nearARBase baseAR: SIMD3<Double>) {
+        let activeRoomId = roomDocument.activeRoomId
+        let hasMeasured = roomDocument.measuredInstances.contains { $0.roomId == activeRoomId }
+        let hasDesign = roomDocument.designLayouts.contains { layout in
+            layout.instances.contains { $0.roomId == activeRoomId }
+        }
+        guard !hasEstablishedRoomFloorFrame, !hasMeasured, !hasDesign else { return }
+        let initialFloorY =
+            meshManager.estimateNearestFloorY(
+                near: SIMD3<Float>(Float(baseAR.x), Float(baseAR.y), Float(baseAR.z))
+            ).map(Double.init) ?? baseAR.y
+        arFromRoomTransform.ty = initialFloorY
+        roomFloorYWorld = initialFloorY
+        hasEstablishedRoomFloorFrame = true
+    }
+
     public func savePlacedFurnitureToDesignLayout() {
         if abs(placementPitchRadians) > 0.02 || abs(placementRollRadians) > 0.02 {
             lastStatusMessage = "当前排布方案仅支持水平 4-DoF 姿态，请先点「放正」恢复水平后再存入方案"
             return
         }
         let sc = Double(max(0.25, min(3.0, placementScaleFactor)))
+        let baseAR = SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z))
+        ensureRoomFloorFrameEstablished(nearARBase: baseAR)
         let roomFromAR = arFromRoomTransform.inverted()
-        let roomPt = roomFromAR.apply(
-            to: SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z)))
+        let roomPt = roomFromAR.apply(to: baseAR)
         let yawRoom = Double(placementYawRadians) + roomFromAR.yawRadians
         let elevationY = max(0.0, roomPt.y)
 

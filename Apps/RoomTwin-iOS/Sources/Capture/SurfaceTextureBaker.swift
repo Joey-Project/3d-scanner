@@ -181,6 +181,67 @@ public enum SurfaceTextureBaker {
             return result
         }
 
+        if shape.detectedKind == .cylinder {
+            let c = SIMD3<Float>(
+                Float(primitive.centerWorld.x), Float(primitive.centerWorld.y), Float(primitive.centerWorld.z))
+            let yaw = Float(primitive.yawRadians)
+            let cy = cos(yaw)
+            let sy = sin(yaw)
+            let axX = SIMD3<Float>(cy, 0, -sy)
+            let axY = SIMD3<Float>(0, 1, 0)
+            let axZ = SIMD3<Float>(sy, 0, cy)
+            let r = Float(max(0.02, shape.cylinderRadiusMeters > 0 ? shape.cylinderRadiusMeters : primitive.widthMeters * 0.5))
+            let h = Float(max(0.04, shape.cylinderHeightMeters > 0 ? shape.cylinderHeightMeters : primitive.heightMeters))
+            let hy = h * 0.5
+
+            let sideFallback = makeProceduralFaceTexture(
+                label: "柱面", subtitle: "360° 展开", observed: false, opticalKind: opticalKind)
+            if let sideAtlas = bakeCylindricalSideAtlas(
+                center: c, axX: axX, axY: axY, axZ: axZ, radius: r, height: h,
+                keyframes: keyframes, fallbackImage: sideFallback, depthToleranceMeters: 0.12
+            ) {
+                result.faceImages[.frontPosZ] =
+                    opticalKind.rejectsInteriorDepth ? tintOpticalOverlay(image: sideAtlas, kind: opticalKind) : sideAtlas
+                result.observedFaces.insert(.frontPosZ)
+            } else {
+                result.faceImages[.frontPosZ] = sideFallback
+            }
+
+            // Top & bottom circular caps
+            let topFallback = makeProceduralFaceTexture(label: "顶面", subtitle: "未拍到 · 外推", observed: false, opticalKind: opticalKind)
+            let topTL = c - axX * r + axY * hy - axZ * r
+            let topTR = c + axX * r + axY * hy - axZ * r
+            let topBL = c - axX * r + axY * hy + axZ * r
+            if let topImg = bakeFaceProjective(
+                tl: topTL, tr: topTR, bl: topBL, normal: axY, keyframes: keyframes,
+                fallbackImage: topFallback, maxTexDim: 320, depthToleranceMeters: 0.11
+            ) {
+                result.faceImages[.topPosY] = topImg
+                result.observedFaces.insert(.topPosY)
+            } else {
+                result.faceImages[.topPosY] = topFallback
+            }
+
+            let botFallback = makeProceduralFaceTexture(label: "底面", subtitle: "贴地底面", observed: false, opticalKind: opticalKind)
+            let botTL = c - axX * r - axY * hy + axZ * r
+            let botTR = c + axX * r - axY * hy + axZ * r
+            let botBL = c - axX * r - axY * hy - axZ * r
+            if let botImg = bakeFaceProjective(
+                tl: botTL, tr: botTR, bl: botBL, normal: -axY, keyframes: keyframes,
+                fallbackImage: botFallback, maxTexDim: 320, depthToleranceMeters: 0.11
+            ) {
+                result.faceImages[.bottomNegY] = botImg
+                result.observedFaces.insert(.bottomNegY)
+            } else {
+                result.faceImages[.bottomNegY] = botFallback
+            }
+
+            for f in [PrimitiveFace.backNegZ, .leftNegX, .rightPosX] {
+                result.faceImages[f] = result.faceImages[.frontPosZ]
+            }
+            return result
+        }
+
         let c = SIMD3<Float>(
             Float(primitive.centerWorld.x), Float(primitive.centerWorld.y), Float(primitive.centerWorld.z))
         let yaw = Float(primitive.yawRadians)
@@ -634,6 +695,16 @@ public enum SurfaceTextureBaker {
 
         let fallback = makeProceduralFaceTexture(
             label: chineseLabel(for: face), subtitle: "补拍", observed: true, opticalKind: opticalKind)
+        if shape.detectedKind == .cylinder && face == .frontPosZ {
+            let r = Float(max(0.02, shape.cylinderRadiusMeters > 0 ? shape.cylinderRadiusMeters : primitive.widthMeters * 0.5))
+            let h = Float(max(0.04, shape.cylinderHeightMeters > 0 ? shape.cylinderHeightMeters : primitive.heightMeters))
+            if let cylAtlas = bakeCylindricalSideAtlas(
+                center: c, axX: axX, axY: axY, axZ: axZ, radius: r, height: h,
+                keyframes: [keyframe], fallbackImage: fallback, depthToleranceMeters: 0.16
+            ) {
+                return opticalKind.rejectsInteriorDepth ? tintOpticalOverlay(image: cylAtlas, kind: opticalKind) : cylAtlas
+            }
+        }
         if let rectified = bakeFaceProjective(
             tl: spec.tl, tr: spec.tr, bl: spec.bl, normal: spec.normal,
             keyframes: [keyframe], fallbackImage: fallback, maxTexDim: 384, depthToleranceMeters: 0.16
@@ -675,6 +746,119 @@ public enum SurfaceTextureBaker {
     }
 
     // MARK: - Principled Winner-Take-All Homography Stitching + Exposure Gain Leveling (Zero Ghosting!)
+
+    /// Unwraps a 360° cylindrical side wall into a seamless UV atlas matching SceneKit's `SCNCylinder`
+    /// parameterization (`theta = u * 2*pi`, `x = r * sin(theta)`, `z = r * cos(theta)`, `v = 0` at top),
+    /// sampling the sharpest depth-gated keyframe around the entire circumference!
+    private static func bakeCylindricalSideAtlas(
+        center: SIMD3<Float>,
+        axX: SIMD3<Float>,
+        axY: SIMD3<Float>,
+        axZ: SIMD3<Float>,
+        radius: Float,
+        height: Float,
+        keyframes: [CameraTextureKeyframe],
+        fallbackImage: UIImage,
+        depthToleranceMeters: Float
+    ) -> UIImage? {
+        guard !keyframes.isEmpty else { return nil }
+        struct PreparedCylKF {
+            let kf: CameraTextureKeyframe
+            let viewMat: simd_float4x4
+            let camPos: SIMD3<Float>
+            let fx: Float
+            let fy: Float
+            let cx: Float
+            let cy: Float
+            let imgW: Float
+            let imgH: Float
+        }
+        let prepared: [PreparedCylKF] = keyframes.map { kf in
+            PreparedCylKF(
+                kf: kf,
+                viewMat: simd_inverse(kf.cameraTransform),
+                camPos: kf.cameraWorldPosition,
+                fx: kf.intrinsics.columns.0.x,
+                fy: kf.intrinsics.columns.1.y,
+                cx: kf.intrinsics.columns.2.x,
+                cy: kf.intrinsics.columns.2.y,
+                imgW: Float(kf.width),
+                imgH: Float(kf.height)
+            )
+        }
+
+        let texW = 384
+        let texH = 192
+        var outBytes = renderImageToRGBA(fallbackImage, width: texW, height: texH)
+        var observedCount = 0
+
+        for py in 0..<texH {
+            let v = (Float(py) + 0.5) / Float(texH)
+            let ly = (0.5 - v) * height
+            for px in 0..<texW {
+                let uNorm = (Float(px) + 0.5) / Float(texW)
+                let theta = uNorm * (2.0 * Float.pi)
+                let st = sin(theta)
+                let ct = cos(theta)
+                let nW = axX * st + axZ * ct
+                let pW = center + nW * radius + axY * ly
+
+                var topScore: Float = -1
+                var topRGB = SIMD3<Float>.zero
+
+                for item in prepared {
+                    let toCam = item.camPos - pW
+                    let dist = simd_length(toCam)
+                    guard dist > 0.12 else { continue }
+                    let facing = simd_dot(nW, toCam / dist)
+                    guard facing > 0.25 else { continue }
+
+                    let pCam = item.viewMat * SIMD4<Float>(pW.x, pW.y, pW.z, 1.0)
+                    let z = -pCam.z
+                    if z <= 0.08 || z > 6.5 { continue }
+
+                    let u = item.fx * (pCam.x / z) + item.cx
+                    let vv = item.cy - item.fy * (pCam.y / z)
+                    if u < 2 || u >= item.imgW - 2 || vv < 2 || vv >= item.imgH - 2 { continue }
+
+                    let kf = item.kf
+                    if let dMeters = kf.depthMeters, kf.depthWidth > 0, kf.depthHeight > 0 {
+                        let du = min(kf.depthWidth - 1, max(0, Int((u / item.imgW) * Float(kf.depthWidth))))
+                        let dv = min(kf.depthHeight - 1, max(0, Int((vv / item.imgH) * Float(kf.depthHeight))))
+                        let zDepth = dMeters[dv * kf.depthWidth + du]
+                        if zDepth.isFinite && zDepth > 0.05 && zDepth < 6.0 {
+                            let adaptiveTol = max(depthToleranceMeters, 0.04 * z)
+                            if abs(z - zDepth) > adaptiveTol { continue }
+                        }
+                    }
+
+                    let score = (facing * facing) / max(0.35, z)
+                    if score > topScore {
+                        topScore = score
+                        let x0 = Int(u)
+                        let y0 = Int(vv)
+                        let i00 = (y0 * kf.width + x0) * 4
+                        topRGB = SIMD3<Float>(
+                            Float(kf.rgbaPixels[i00]),
+                            Float(kf.rgbaPixels[i00 + 1]),
+                            Float(kf.rgbaPixels[i00 + 2])
+                        )
+                    }
+                }
+
+                if topScore > 0 {
+                    observedCount += 1
+                    let outIdx = (py * texW + px) * 4
+                    outBytes[outIdx] = UInt8(max(0, min(255, Int(topRGB.x))))
+                    outBytes[outIdx + 1] = UInt8(max(0, min(255, Int(topRGB.y))))
+                    outBytes[outIdx + 2] = UInt8(max(0, min(255, Int(topRGB.z))))
+                    outBytes[outIdx + 3] = 255
+                }
+            }
+        }
+        guard observedCount >= (texW * texH) / 40 else { return nil }
+        return makeUIImage(fromRGBA: outBytes, width: texW, height: texH)
+    }
 
     private static func bakeFaceProjective(
         tl: SIMD3<Float>,
