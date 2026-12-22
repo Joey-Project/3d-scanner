@@ -189,6 +189,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var arFromRoomByRoomId: [String: Transform4DoF] = [:]
     private var establishedFloorFrameRoomIds: Set<String> = []
     private var preSessionInstanceIds: Set<String> = []
+    private var preSessionShellRoomIds: Set<String> = []
     private var currentSessionCreatedInstanceIds: Set<String> = []
     private var pendingRelocalizationTargetRoomId: String?
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
@@ -481,6 +482,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         self.preSessionInstanceIds = Set(
             self.roomDocument.measuredInstances.map(\.id)
                 + self.roomDocument.designLayouts.flatMap { $0.instances.map(\.id) }
+        )
+        self.preSessionShellRoomIds = Set(
+            self.roomDocument.rooms
+                .filter { !$0.footprintPolygon.isEmpty || !$0.openings.isEmpty }
+                .map(\.id)
         )
         if let first = calibrationTools.first {
             self.selectedToolId = first.id
@@ -2274,6 +2280,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     private func hasPreSessionData(inRoomId roomId: String) -> Bool {
+        if preSessionShellRoomIds.contains(roomId) {
+            return true
+        }
         if roomDocument.measuredInstances.contains(where: { $0.roomId == roomId && preSessionInstanceIds.contains($0.id) }) {
             return true
         }

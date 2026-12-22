@@ -958,7 +958,14 @@ public final class LiveSurfaceMeshManager {
         let usableTop = max(floorStrip + 0.02, hh - 0.02)
         let localCenterY = 0.5 * (floorStrip + usableTop)
         let localHalfY = max(0.01, 0.5 * (usableTop - floorStrip))
-        let innerExt = SIMD3<Float>(max(0.01, hw - 0.015), localHalfY, max(0.01, hd - 0.015))
+        let insetX = max(0.015, 2.0 * max(0.0, widthStdMeters) * sc)
+        let insetY = max(0.015, 2.0 * max(0.0, heightStdMeters) * sc)
+        let insetZ = max(0.015, 2.0 * max(0.0, depthStdMeters) * sc)
+        let innerExt = SIMD3<Float>(
+            max(0.005, hw - insetX),
+            max(0.005, localHalfY - insetY),
+            max(0.005, hd - insetZ)
+        )
         let outerExt = SIMD3<Float>(hw + marginX, localHalfY + marginY, hd + marginZ)
 
         func toBoxLocal(_ p: SIMD3<Float>) -> SIMD3<Float> {
