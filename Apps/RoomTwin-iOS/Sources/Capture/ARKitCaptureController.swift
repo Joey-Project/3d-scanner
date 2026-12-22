@@ -185,6 +185,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     // --- Top-Level Mode: Single Object Scan | Full-Room Scan | Interactive AR Placement ---
     private var hasExplicitPlacementTarget: Bool = false
+    private var hasEstablishedRoomFloorFrame: Bool = false
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
 
@@ -239,6 +240,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public var placementDepthMeters: Double = 0.38
     @Published public var placementWidthStdMeters: Double = 0.012
     @Published public var placementHeightStdMeters: Double = 0.012
+    @Published public var placementDepthObserved: Bool = true
     @Published public var placementHasUnboundedUnknownFace: Bool = false
     @Published public var placementDepthStdMeters: Double = 0.012
     @Published public var placementRigidity: ObjectRigidity = .articulated
@@ -1807,16 +1809,30 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         rigidity: ObjectRigidity,
         opticalKind: SurfaceOpticalKind? = nil
     ) {
-        let roomFromAR = arFromRoomTransform.inverted()
         let centerAR = snapshot.primitive.centerWorld
         let baseAR = SIMD3<Double>(centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+        let activeRoomId = roomDocument.activeRoomId
+        // If no room floor frame has been established yet in this session, anchor the vertical origin to
+        // the first object's AR base (or live floor estimate) instead of clamping a negative AR Y to 0,
+        // so subsequent autoMeasureRoomShellFromLiDAR() rebasing preserves true physical elevation!
+        if !hasEstablishedRoomFloorFrame
+            && !roomDocument.measuredInstances.contains(where: { $0.roomId == activeRoomId })
+        {
+            let initialFloorY =
+                meshManager.estimateNearestFloorY(
+                    near: SIMD3<Float>(Float(baseAR.x), Float(baseAR.y), Float(baseAR.z))
+                ).map(Double.init) ?? baseAR.y
+            arFromRoomTransform.ty = initialFloorY
+            roomFloorYWorld = initialFloorY
+            hasEstablishedRoomFloorFrame = true
+        }
+        let roomFromAR = arFromRoomTransform.inverted()
         let baseRoom = roomFromAR.apply(to: baseAR)
         let centerRoom = baseRoom
         let floorY = max(0.0, baseRoom.y)
         let yawRoom = snapshot.primitive.yawRadians + roomFromAR.yawRadians
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "物体" : name
 
-        let activeRoomId = roomDocument.activeRoomId
         let resolvedOptical = opticalKind ?? snapshot.surfaceOpticalKind
         let resolvedDepth = snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.04
 
@@ -1839,6 +1855,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             inst.widthStdMeters = snapshot.primitive.widthStdMeters
             inst.heightStdMeters = snapshot.primitive.heightStdMeters
             inst.depthStdMeters = snapshot.primitive.depthStdMeters
+            inst.depthObserved = snapshot.shape.depthObserved
             inst.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
             inst.swingClearanceMeters = rigidity == .articulated ? 0.45 : 0.0
             inst.swingOpenEnabled = rigidity == .articulated
@@ -1891,6 +1908,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 updated.widthStdMeters = snapshot.primitive.widthStdMeters
                 updated.heightStdMeters = snapshot.primitive.heightStdMeters
                 updated.depthStdMeters = snapshot.primitive.depthStdMeters
+                updated.depthObserved = snapshot.shape.depthObserved
                 updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
                 updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
                 roomDocument.measuredInstances[existingIdx] = updated
@@ -1916,6 +1934,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             widthStdMeters: snapshot.primitive.widthStdMeters,
             heightStdMeters: snapshot.primitive.heightStdMeters,
             depthStdMeters: snapshot.primitive.depthStdMeters,
+            depthObserved: snapshot.shape.depthObserved,
             hasUnboundedUnknownFace: snapshot.primitive.hasUnboundedUnknownFace,
             swingClearanceMeters: rigidity == .articulated ? 0.45 : 0.0,
             swingOpenEnabled: rigidity == .articulated,
@@ -2010,6 +2029,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         roomFloorYWorld = extracted.floorYWorld
         arFromRoomTransform = newARFromRoom
+        hasEstablishedRoomFloorFrame = true
         let roomFromAR = newRoomFromAR
 
         // Convert confirmed AR 3D opening frames into persistent room coordinates
@@ -2125,6 +2145,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         roomDocument.activeRoomId = submapId
         arFromRoomTransform = Transform4DoF()
+        hasEstablishedRoomFloorFrame = false
         currentSessionRigidAnchors.removeAll()
         saveRoomDocument()
     }
@@ -2364,6 +2385,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = snapshot.primitive.depthStdMeters
         placementRigidity = rigidity
         placementOpticalKind = opticalKind
+        placementDepthObserved = snapshot.shape.depthObserved
         placementHasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
         placementSwingMeters = rigidity == .articulated ? 0.42 : 0.0
         placementShowSwing = (rigidity == .articulated)
@@ -2844,6 +2866,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             placementDepthStdMeters = prim.depthStdMeters
             placementRigidity = .static
             placementOpticalKind = activeOpticalKind
+            placementDepthObserved = activeShape?.depthObserved ?? true
             placementHasUnboundedUnknownFace = prim.hasUnboundedUnknownFace
             placementSwingMeters = 0.0
             placementShowSwing = false
@@ -2880,6 +2903,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = 0.012
         placementRigidity = swing > 0.05 ? .articulated : .static
         placementOpticalKind = .standard
+        placementDepthObserved = true
         placementHasUnboundedUnknownFace = false
         placementSwingMeters = swing
         placementShowSwing = swing > 0.05
@@ -2899,6 +2923,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementDepthStdMeters = asset.primitive.depthStdMeters
         placementRigidity = asset.rigidity
         placementOpticalKind = asset.surfaceOpticalKind
+        placementDepthObserved = asset.fittedShape?.depthObserved ?? true
         placementHasUnboundedUnknownFace = asset.primitive.hasUnboundedUnknownFace
         placementSwingMeters = asset.rigidity == .articulated ? max(0.40, asset.articulatedSwingMeters) : asset.articulatedSwingMeters
         placementShowSwing = asset.rigidity == .articulated
@@ -3066,15 +3091,44 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
 
         if showVirtualSlotOverlay {
-            let scaledWidthMM = placementWidthMeters * Double(sc) * 1000.0
-            let scaledWidthStdMM = placementWidthStdMeters * Double(sc) * 1000.0
-            let slotClearanceMM = slotWidthMM - scaledWidthMM - requiredMarginMM
-            if slotClearanceMM < 0 {
-                combinedStatus = .fail
-                message = String(format: "✕ 超出凹槽宽 %.0fmm", abs(slotClearanceMM))
-            } else if slotClearanceMM < scaledWidthStdMM * 2.0 && combinedStatus == .pass {
-                combinedStatus = .marginalNeedsRemeasure
-                message = String(format: "⚠ 凹槽临界（余量 %.0fmm 在 ±2σ 内）", slotClearanceMM)
+            let scaledWidthM = placementWidthMeters * Double(sc)
+            let scaledWidthStdM = max(0.0005, placementWidthStdMeters * Double(sc))
+            let slotStdM = max(0.0005, slotStdMM / 1000.0)
+            let cov = sharedScaleCorrelation ? (0.65 * slotStdM * scaledWidthStdM) : 0.0
+            let slotRes = geometryEngine.evaluateClearance1D(
+                slotWidthMeters: slotWidthMM / 1000.0,
+                slotStdMeters: slotStdM,
+                objectWidthMeters: scaledWidthM,
+                objectStdMeters: scaledWidthStdM,
+                covarianceMetersSq: cov,
+                requiredMarginMeters: requiredMarginMM / 1000.0,
+                hasUnboundedUnknownSurface: placementHasUnboundedUnknownFace
+            )
+            // Combine slot 1D probabilistic clearance verdict with live 3D mesh collision verdict (strictest wins)
+            func severity(_ s: FitDecisionStatus) -> Int {
+                switch s {
+                case .fail: return 3
+                case .blockedByUnknown: return 2
+                case .marginalNeedsRemeasure: return 1
+                case .pass: return 0
+                }
+            }
+            if severity(slotRes.decision) > severity(combinedStatus) {
+                combinedStatus = slotRes.decision
+                switch slotRes.decision {
+                case .fail:
+                    message = String(
+                        format: "✕ 凹槽确定放不下（余量 %+.0f±%.0fmm · P=%.0f%%）",
+                        slotRes.expectedClearanceMeters * 1000.0, slotRes.clearanceStdDevMeters * 1000.0, slotRes.passProbability * 100.0)
+                case .blockedByUnknown:
+                    message = "⚠ 物体含未观测面，凹槽拟合已阻断"
+                case .marginalNeedsRemeasure:
+                    message = String(
+                        format: "⚠ 凹槽临界不确定（余量 %+.0f±%.0fmm · P=%.0f%%）",
+                        slotRes.expectedClearanceMeters * 1000.0, slotRes.clearanceStdDevMeters * 1000.0, slotRes.passProbability * 100.0)
+                case .pass:
+                    break
+                }
             }
         }
         if placementHasUnboundedUnknownFace && combinedStatus != .fail {
@@ -3113,6 +3167,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             widthStdMeters: placementWidthStdMeters * sc,
             heightStdMeters: placementHeightStdMeters * sc,
             depthStdMeters: placementDepthStdMeters * sc,
+            depthObserved: placementDepthObserved,
             hasUnboundedUnknownFace: placementHasUnboundedUnknownFace,
             swingClearanceMeters: placementSwingMeters * sc,
             swingOpenEnabled: placementShowSwing

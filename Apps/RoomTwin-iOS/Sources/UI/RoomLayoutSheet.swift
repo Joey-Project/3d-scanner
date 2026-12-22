@@ -28,7 +28,8 @@ struct RoomLayoutWorkbenchView: View {
         case .measured:
             return capture.roomDocument.measuredInstances.filter { $0.roomId == activeRoom.id }
         case .design:
-            return capture.roomDocument.designLayouts.first { $0.id == capture.roomDocument.activeLayoutId }?.instances ?? []
+            return (capture.roomDocument.designLayouts.first { $0.id == capture.roomDocument.activeLayoutId }?.instances ?? [])
+                .filter { $0.roomId == activeRoom.id }
         }
     }
 

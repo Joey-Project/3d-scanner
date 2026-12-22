@@ -19,6 +19,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
     public var widthStdMeters: Double
     public var heightStdMeters: Double
     public var depthStdMeters: Double
+    public var depthObserved: Bool
     public var hasUnboundedUnknownFace: Bool
     /// Optional articulated front swing clearance (e.g. cabinet door / drawer opening arc in meters).
     public var swingClearanceMeters: Double
@@ -43,6 +44,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         widthStdMeters: Double = 0.01,
         heightStdMeters: Double = 0.01,
         depthStdMeters: Double = 0.01,
+        depthObserved: Bool = true,
         hasUnboundedUnknownFace: Bool = false,
         swingClearanceMeters: Double = 0,
         swingOpenEnabled: Bool = false,
@@ -65,6 +67,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         self.widthStdMeters = widthStdMeters
         self.heightStdMeters = heightStdMeters
         self.depthStdMeters = depthStdMeters
+        self.depthObserved = depthObserved
         self.hasUnboundedUnknownFace = hasUnboundedUnknownFace
         self.swingClearanceMeters = swingClearanceMeters
         self.swingOpenEnabled = swingOpenEnabled
@@ -90,6 +93,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         widthStdMeters = try c.decode(Double.self, forKey: .widthStdMeters)
         heightStdMeters = try c.decode(Double.self, forKey: .heightStdMeters)
         depthStdMeters = try c.decode(Double.self, forKey: .depthStdMeters)
+        depthObserved = try c.decodeIfPresent(Bool.self, forKey: .depthObserved) ?? true
         hasUnboundedUnknownFace = try c.decode(Bool.self, forKey: .hasUnboundedUnknownFace)
         swingClearanceMeters = try c.decode(Double.self, forKey: .swingClearanceMeters)
         swingOpenEnabled = try c.decode(Bool.self, forKey: .swingOpenEnabled)
@@ -114,6 +118,7 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
             widthStdMeters: asset.primitive.widthStdMeters,
             heightStdMeters: asset.primitive.heightStdMeters,
             depthStdMeters: asset.primitive.depthStdMeters,
+            depthObserved: asset.fittedShape?.depthObserved ?? true,
             hasUnboundedUnknownFace: asset.primitive.hasUnboundedUnknownFace,
             swingClearanceMeters: asset.rigidity == .articulated ? max(0.35, asset.articulatedSwingMeters) : asset.articulatedSwingMeters,
             swingOpenEnabled: asset.rigidity == .articulated

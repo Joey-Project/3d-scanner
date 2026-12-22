@@ -1417,6 +1417,16 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(decoded.objectCount, 1)
         XCTAssertEqual(decoded.items.first?.name, "玄关鞋柜")
 
+        // Single-surface planar instance with placeholder 0.04m depth must export depthObserved == false!
+        let planarInst = RoomObjectInstance(
+            id: "door-1", assetId: "d", name: "入户门", roomId: room.id,
+            widthMeters: 0.90, heightMeters: 2.05, depthMeters: 0.04,
+            depthObserved: false, hasUnboundedUnknownFace: true
+        )
+        let planarJSON = try RoomGeometryExporter.exportJSONReport(title: "PlanarReport", instances: [planarInst])
+        let planarDecoded = try JSONDecoder().decode(ExportedReportSummary.self, from: planarJSON)
+        XCTAssertEqual(planarDecoded.items.first?.depthObserved, false)
+
         // 3. LOD 1 room context overlay emits dashed skeleton segments for same-room objects and culls LOD 2
         let farInst = RoomObjectInstance(
             id: "far", assetId: "a", name: "远房床", roomId: "other",
