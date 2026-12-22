@@ -801,6 +801,9 @@ public final class LiveSurfaceMeshManager {
         widthMeters: Float,
         heightMeters: Float,
         depthMeters: Float,
+        widthStdMeters: Float = 0.01,
+        heightStdMeters: Float = 0.01,
+        depthStdMeters: Float = 0.01,
         yawRadians: Float,
         pitchRadians: Float = 0,
         rollRadians: Float = 0,
@@ -820,8 +823,11 @@ public final class LiveSurfaceMeshManager {
         let hw = max(0.03, widthMeters * 0.5 * sc)
         let hh = max(0.03, heightMeters * sc)
         let hd = max(0.03, depthMeters * 0.5 * sc)
+        let marginX = max(marginMeters, 2.0 * max(0.0, widthStdMeters) * sc)
+        let marginY = max(marginMeters, 2.0 * max(0.0, heightStdMeters) * sc)
+        let marginZ = max(marginMeters, 2.0 * max(0.0, depthStdMeters) * sc)
         let boxCenterWorld = baseCenter + axY * (hh * 0.5)
-        let boundRadius = simd_length(SIMD3<Float>(hw + marginMeters, hh * 0.5 + marginMeters, hd + marginMeters))
+        let boundRadius = simd_length(SIMD3<Float>(hw + marginX, hh * 0.5 + marginY, hd + marginZ))
         let coverageRadius = boundRadius + 0.65
 
         let floorStrip = min(0.06, hh * 0.2)
@@ -829,7 +835,7 @@ public final class LiveSurfaceMeshManager {
         let localCenterY = 0.5 * (floorStrip + usableTop)
         let localHalfY = max(0.01, 0.5 * (usableTop - floorStrip))
         let innerExt = SIMD3<Float>(max(0.01, hw - 0.015), localHalfY, max(0.01, hd - 0.015))
-        let outerExt = SIMD3<Float>(hw + marginMeters, localHalfY + marginMeters, hd + marginMeters)
+        let outerExt = SIMD3<Float>(hw + marginX, localHalfY + marginY, hd + marginZ)
 
         func toBoxLocal(_ p: SIMD3<Float>) -> SIMD3<Float> {
             let rel = p - baseCenter
@@ -884,6 +890,10 @@ public final class LiveSurfaceMeshManager {
         }
         if hardHits >= 3 {
             return (.fail, hardHits)
+        }
+        if hardHits > 0 {
+            // Even 1-2 small solid intersections must NEVER return .pass — treat as marginal!
+            return (.marginalNeedsRemeasure, hardHits)
         }
         if coverageTriangles < 6 {
             // No supporting LiDAR mesh around this placement pose yet -> cannot claim it fits!

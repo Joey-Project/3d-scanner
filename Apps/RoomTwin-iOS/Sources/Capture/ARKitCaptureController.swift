@@ -186,6 +186,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     // --- Top-Level Mode: Single Object Scan | Full-Room Scan | Interactive AR Placement ---
     private var hasExplicitPlacementTarget: Bool = false
     private var hasEstablishedRoomFloorFrame: Bool = false
+    private var preSessionInstanceIds: Set<String> = []
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
 
@@ -450,6 +451,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         self.libraryAssets = (try? assetStore.loadAll()) ?? []
         self.calibrationTools = (try? toolkitStore.loadAll()) ?? CalibrationTargetRecord.defaultEverydayPresets()
         self.roomDocument = (try? roomStore.load()) ?? RoomPlanDocument()
+        self.preSessionInstanceIds = Set(self.roomDocument.measuredInstances.map(\.id))
         if let first = calibrationTools.first {
             self.selectedToolId = first.id
         }
@@ -1866,7 +1868,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             inst.swingOpenEnabled = rigidity == .articulated
             inst.lastObservedEpochId = "epoch-\(currentEpochIndex)"
             roomDocument.measuredInstances[sameIdx] = inst
-            if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+            if preSessionInstanceIds.contains(inst.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
                 currentSessionRigidAnchors[inst.id] = SIMD3<Double>(
                     centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
             } else {
@@ -1888,7 +1890,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 && abs(item.depthMeters - resolvedDepth) < 0.15
         }) {
             let existing = roomDocument.measuredInstances[existingIdx]
-            if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+            if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
                 currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
                     centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
             }
@@ -1947,10 +1949,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastObservedEpochId: "epoch-\(currentEpochIndex)"
         )
         roomDocument.measuredInstances.append(newInst)
-        if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
-            currentSessionRigidAnchors[newInst.id] = SIMD3<Double>(
-                centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
-        }
+        // Newly created current-session objects are NOT pre-session registration references;
+        // do NOT insert them into currentSessionRigidAnchors!
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
             activeFocusInstanceId: nil,
@@ -2113,7 +2113,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// Requires >= 2 genuinely matched current-session rigid anchor observations before running 4-DoF RANSAC.
     public func attemptRoomRelocalizationTier1() {
         let rigidSaved = RoomLODManager.rigidLocalizationAnchors(
-            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
+            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId
+        ).filter { preSessionInstanceIds.contains($0.id) }
         let worldAnchors = rigidSaved.map {
             RigidAnchorObservation(anchorId: $0.id, position: SIMD3<Double>($0.xMeters, $0.yMeters, $0.zMeters))
         }
@@ -3085,6 +3086,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             widthMeters: Float(placementWidthMeters),
             heightMeters: Float(placementHeightMeters),
             depthMeters: Float(placementDepthMeters),
+            widthStdMeters: Float(placementWidthStdMeters),
+            heightStdMeters: Float(placementHeightStdMeters),
+            depthStdMeters: Float(placementDepthStdMeters),
             yawRadians: placementYawRadians,
             pitchRadians: placementPitchRadians,
             rollRadians: placementRollRadians,
