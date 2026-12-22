@@ -3312,6 +3312,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                     combinedStatus = .marginalNeedsRemeasure
                     message = String(format: "⚠ 开门/抽屉扫掠区（%.0fcm）受阻，请留足开启空间", placementSwingMeters * Double(sc) * 100.0)
                 }
+            } else if swingCheck.status == .blockedByUnknown {
+                if combinedStatus == .pass || combinedStatus == .marginalNeedsRemeasure {
+                    combinedStatus = .blockedByUnknown
+                    message = "⚠ 前方开门/抽屉扫掠区尚未扫到 LiDAR 网格，请先扫过前方空间"
+                }
             }
         }
 
