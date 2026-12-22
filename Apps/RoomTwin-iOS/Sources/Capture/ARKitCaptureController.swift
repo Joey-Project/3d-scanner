@@ -2257,14 +2257,47 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             )
             roomDocument.rooms.append(isolatedRoom)
         }
+        // Migrate any unaligned instances created earlier in THIS session from the saved room into the
+        // isolated submap (keeping pre-session saved instances in the original room completely untouched!).
+        let oldARFromRoom = arFromRoomTransform
+        let submapTf = Transform4DoF(tx: 0, ty: oldARFromRoom.ty, tz: 0, yawRadians: 0)
+        let submapFromAR = submapTf.inverted()
+        let deltaYaw = oldARFromRoom.yawRadians - submapTf.yawRadians
+        for i in roomDocument.measuredInstances.indices
+        where currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id) {
+            let inst = roomDocument.measuredInstances[i]
+            let pSub = submapFromAR.apply(to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
+            roomDocument.measuredInstances[i].roomId = submapId
+            roomDocument.measuredInstances[i].xMeters = pSub.x
+            roomDocument.measuredInstances[i].yMeters = max(0.0, pSub.y)
+            roomDocument.measuredInstances[i].zMeters = pSub.z
+            roomDocument.measuredInstances[i].yawRadians += deltaYaw
+        }
+        for lIdx in roomDocument.designLayouts.indices {
+            for i in roomDocument.designLayouts[lIdx].instances.indices
+            where currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id) {
+                let inst = roomDocument.designLayouts[lIdx].instances[i]
+                let pSub = submapFromAR.apply(to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
+                roomDocument.designLayouts[lIdx].instances[i].roomId = submapId
+                roomDocument.designLayouts[lIdx].instances[i].xMeters = pSub.x
+                roomDocument.designLayouts[lIdx].instances[i].yMeters = max(0.0, pSub.y)
+                roomDocument.designLayouts[lIdx].instances[i].zMeters = pSub.z
+                roomDocument.designLayouts[lIdx].instances[i].yawRadians += deltaYaw
+            }
+        }
         roomDocument.activeRoomId = submapId
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
             activeFocusInstanceId: nil,
             activeRoomId: submapId
         )
-        arFromRoomTransform = Transform4DoF()
-        hasEstablishedRoomFloorFrame = false
+        arFromRoomTransform = submapTf
+        roomFloorYWorld = submapTf.ty
+        arFromRoomByRoomId[submapId] = submapTf
+        hasEstablishedRoomFloorFrame = (abs(submapTf.ty) > 1e-6)
+        if hasEstablishedRoomFloorFrame {
+            establishedFloorFrameRoomIds.insert(submapId)
+        }
         pendingChangeEvent = nil
         pendingChangeObservation = nil
         currentSessionRigidAnchors.removeAll()
@@ -2566,7 +2599,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 shape: snap.shape,
                 primitive: snap.primitive,
                 opticalKind: snap.surfaceOpticalKind,
-                keyframe: kf
+                keyframe: kf,
+                existingImage: snap.bakedTextures.faceImages[face]
             )
         else {
             lastStatusMessage = "补拍矫正失败，请稍微后退重新对准该面"

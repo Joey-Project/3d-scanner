@@ -645,7 +645,8 @@ public enum SurfaceTextureBaker {
         shape: FittedShapeState,
         primitive: PrimitiveBoxState,
         opticalKind: SurfaceOpticalKind,
-        keyframe: CameraTextureKeyframe
+        keyframe: CameraTextureKeyframe,
+        existingImage: UIImage? = nil
     ) -> UIImage? {
         let c = SIMD3<Float>(
             Float(primitive.centerWorld.x), Float(primitive.centerWorld.y), Float(primitive.centerWorld.z))
@@ -698,9 +699,10 @@ public enum SurfaceTextureBaker {
         if shape.detectedKind == .cylinder && face == .frontPosZ {
             let r = Float(max(0.02, shape.cylinderRadiusMeters > 0 ? shape.cylinderRadiusMeters : primitive.widthMeters * 0.5))
             let h = Float(max(0.04, shape.cylinderHeightMeters > 0 ? shape.cylinderHeightMeters : primitive.heightMeters))
+            // Preserve the existing 360° cylindrical atlas for unobserved back/side texels while updating the newly retaken arc!
             if let cylAtlas = bakeCylindricalSideAtlas(
                 center: c, axX: axX, axY: axY, axZ: axZ, radius: r, height: h,
-                keyframes: [keyframe], fallbackImage: fallback, depthToleranceMeters: 0.16
+                keyframes: [keyframe], fallbackImage: existingImage ?? fallback, depthToleranceMeters: 0.16
             ) {
                 return opticalKind.rejectsInteriorDepth ? tintOpticalOverlay(image: cylAtlas, kind: opticalKind) : cylAtlas
             }
