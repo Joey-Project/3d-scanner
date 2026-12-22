@@ -412,6 +412,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var fpsWindowFrames: Int = 0
     private var frameCounter: Int = 0
     private var currentPixelBuffer: CVPixelBuffer?
+    private var currentDepthMap: CVPixelBuffer?
     private var latestCameraTransform: simd_float4x4 = matrix_identity_float4x4
     private var latestCameraIntrinsics: simd_float3x3 = matrix_identity_float3x3
     private var latestPortraitViewMatrix: simd_float4x4 = matrix_identity_float4x4
@@ -1834,7 +1835,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "物体" : name
 
         let resolvedOptical = opticalKind ?? snapshot.surfaceOpticalKind
-        let resolvedDepth = snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.04
+        let isHorizPlanar = snapshot.shape.detectedKind == .planar && abs(snapshot.shape.planeNormalY) >= 0.5
+        // For horizontal planes (tabletops), primitive.depthMeters is a measured horizontal footprint axis
+        // while thickness is along Y; only substitute placeholder depth for vertical single-surface scans!
+        let resolvedDepth =
+            (snapshot.shape.depthObserved || isHorizPlanar) ? snapshot.primitive.depthMeters : 0.04
 
         // If this exact snapshot was already added to the measured room (e.g. re-saving after metadata edits),
         // update the existing instance in place instead of creating a duplicate!
@@ -1872,13 +1877,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             return
         }
 
-        // Check if this physically coincides with an existing saved measured object (require BOTH spatial
-        // proximity AND similar footprint so two different default-named cabinets or adjacent distinct items
-        // NEVER overwrite each other!):
+        // Check if this physically coincides with an existing saved measured object (require 3D spatial proximity
+        // including elevation + similar footprint so vertically stacked or adjacent distinct items NEVER collide!):
         // Record raw current-session AR observation for Tier 1 relocalization without overwriting saved room coords.
         if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
             item.roomId == activeRoomId
                 && hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.35
+                && abs(item.yMeters - floorY) < 0.25
                 && abs(item.widthMeters - snapshot.primitive.widthMeters) < 0.15
                 && abs(item.depthMeters - resolvedDepth) < 0.15
         }) {
@@ -2055,15 +2060,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             roomDocument.rooms[idx].heightMeters = extracted.heightMeters
             roomDocument.rooms[idx].footprintPolygon = extracted.polygonRoomXZ
             roomDocument.rooms[idx].footprintStyle = roomFootprintStyle
-            if !openingRecords.isEmpty {
+            if hasExplicitlyClearedRoomOpenings {
+                // User explicitly cleared/undid openings -> replace persisted openings with current markers (possibly empty)
                 roomDocument.rooms[idx].openings = openingRecords
                 hasExplicitlyClearedRoomOpenings = false
-            } else if hasExplicitlyClearedRoomOpenings {
-                // User explicitly cleared/undid all openings -> persist empty list rather than retaining stale ones!
-                roomDocument.rooms[idx].openings = []
-                hasExplicitlyClearedRoomOpenings = false
             } else {
-                // Rebase previously persisted openings into the updated room coordinate origin
+                // Rebase all previously persisted openings into the updated room coordinate origin first,
+                // then merge any newly marked session openings without discarding saved openings!
                 for oIdx in roomDocument.rooms[idx].openings.indices {
                     let op = roomDocument.rooms[idx].openings[oIdx]
                     let sNew = rebasePoint(SIMD3<Double>(op.startX, op.floorOffsetMeters, op.startZ))
@@ -2073,6 +2076,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                     roomDocument.rooms[idx].openings[oIdx].endX = eNew.x
                     roomDocument.rooms[idx].openings[oIdx].endZ = eNew.z
                     roomDocument.rooms[idx].openings[oIdx].floorOffsetMeters = max(0.0, sNew.y)
+                }
+                for newOp in openingRecords {
+                    if let matchIdx = roomDocument.rooms[idx].openings.firstIndex(where: {
+                        simd_distance($0.centerXZ, newOp.centerXZ) < 0.35
+                    }) {
+                        roomDocument.rooms[idx].openings[matchIdx] = newOp
+                    } else {
+                        roomDocument.rooms[idx].openings.append(newOp)
+                    }
                 }
             }
             saveRoomDocument()
@@ -2347,7 +2359,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
         }
 
-        let depthMap = session.currentFrame?.sceneDepth?.depthMap
+        let depthMap = currentDepthMap
         guard
             let kf = SurfaceTextureBaker.makeKeyframe(
                 pixelBuffer: pb,
@@ -2379,7 +2391,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementTargetName = name.isEmpty ? "当前成品" : name
         placementWidthMeters = snapshot.primitive.widthMeters
         placementHeightMeters = snapshot.primitive.heightMeters
-        placementDepthMeters = max(0.05, snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.05)
+        let isHorizPlanar = snapshot.shape.detectedKind == .planar && abs(snapshot.shape.planeNormalY) >= 0.5
+        placementDepthMeters =
+            max(0.05, (snapshot.shape.depthObserved || isHorizPlanar) ? snapshot.primitive.depthMeters : 0.05)
         placementWidthStdMeters = snapshot.primitive.widthStdMeters
         placementHeightStdMeters = snapshot.primitive.heightStdMeters
         placementDepthStdMeters = snapshot.primitive.depthStdMeters
@@ -2427,7 +2441,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = "暂无实时相机画面，请稍候重试"
             return
         }
-        let depthMap = session.currentFrame?.sceneDepth?.depthMap
+        let depthMap = currentDepthMap
         guard
             let kf = SurfaceTextureBaker.makeKeyframe(
                 pixelBuffer: pb,
@@ -3481,6 +3495,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let frameTs = frame.timestamp
         let pbBox = UncheckedPixelBufferBox(buffer: frame.capturedImage)
+        let depthBox = frame.sceneDepth.map { UncheckedPixelBufferBox(buffer: $0.depthMap) }
         let camTransform = frame.camera.transform
         let camIntrinsics = frame.camera.intrinsics
         let portraitView = frame.camera.viewMatrix(for: .portrait)
@@ -3521,6 +3536,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.currentPixelBuffer = pbBox.buffer
+            self.currentDepthMap = depthBox?.buffer
             self.latestCameraTransform = camTransform
             self.latestCameraIntrinsics = camIntrinsics
             self.latestPortraitViewMatrix = portraitView

@@ -625,7 +625,7 @@ public final class LiveSurfaceMeshManager {
         let binStep: Float = 0.05
         let numBins = max(10, Int(ceil(maxH / binStep)))
         var wallBinCounts = [Int](repeating: 0, count: numBins)
-        var maxScannedYRel: Float = 0
+        var ceilingAboveCount = 0
 
         for chunk in chunks.values {
             if hypot(chunk.boundsCenter.x - midXZ.x, chunk.boundsCenter.z - midXZ.z) > width + chunk.boundsRadius + 0.6 {
@@ -638,10 +638,13 @@ public final class LiveSurfaceMeshManager {
                 if u < width * 0.16 || u > width * 0.84 { continue }
                 let nDist = abs(simd_dot(SIMD3<Float>(rel.x, 0, rel.z), nAxis))
                 if nDist > 0.16 { continue }
-                if rel.y > maxScannedYRel { maxScannedYRel = rel.y }
 
-                // Count vertical wall triangles aligned with the opening wall plane
                 let fn = chunk.faceNormals[tIdx]
+                if fn.y < -0.70 && rel.y >= maxH - 0.18 {
+                    ceilingAboveCount += 1
+                    continue
+                }
+                // Count vertical wall triangles aligned with the opening wall plane
                 guard abs(fn.y) < 0.35 else { continue }
                 let hBin = Int(floor(rel.y / binStep))
                 if hBin >= 0 && hBin < numBins {
@@ -653,15 +656,18 @@ public final class LiveSurfaceMeshManager {
         if kind == .doorway {
             // Search upward from 1.55m for the real doorway lintel (first wall band reappearing across the doorway span)
             let startBin = min(numBins - 1, Int(floor(1.55 / binStep)))
+            var upperWallTriangles = 0
             for b in startBin..<numBins {
+                upperWallTriangles += wallBinCounts[b]
                 let localDensity = wallBinCounts[b] + (b + 1 < numBins ? wallBinCounts[b + 1] : 0)
                 if localDensity >= 3 {
                     let lintelH = Float(b) * binStep
                     return (floorY, max(1.65, min(maxH, lintelH)), true)
                 }
             }
-            // If ceiling above 2.3m was scanned cleanly without lintel -> ceiling-height passage!
-            if maxScannedYRel >= maxH - 0.15 && maxH >= 2.15 {
+            // Only confirm a ceiling-height passage when genuine downward-facing ceiling coverage (>= 6 triangles)
+            // spans above the opening with zero wall triangles in the lintel zone!
+            if ceilingAboveCount >= 6 && upperWallTriangles == 0 && maxH >= 2.15 {
                 return (floorY, maxH, true)
             }
             // Upper wall not scanned yet -> report assumed fallback height so AR draws dashed top bar & asks user to look up!
