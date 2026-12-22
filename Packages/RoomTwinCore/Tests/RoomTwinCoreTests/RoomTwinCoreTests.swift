@@ -1470,6 +1470,32 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertTrue(doorRoomOBJ.contains("Opening_1_Lintel_"))
         XCTAssertTrue(doorRoomOBJ.contains("_Seg1"))
         XCTAssertTrue(doorRoomOBJ.contains("_Seg2"))
+        // Verify exported room floor triangles face strictly upward (+Y) into the room interior!
+        var floorVerts: [SIMD3<Double>] = []
+        var inFloor = false
+        var floorTriChecked = 0
+        for line in doorRoomOBJ.split(separator: "\n") {
+            if line.hasPrefix("o RoomFloor_") {
+                inFloor = true
+                continue
+            } else if line.hasPrefix("o ") {
+                inFloor = false
+            }
+            let parts = line.split(separator: " ")
+            if parts.first == "v", parts.count == 4,
+                let x = Double(parts[1]), let y = Double(parts[2]), let z = Double(parts[3])
+            {
+                floorVerts.append(SIMD3(x, y, z))
+            } else if inFloor, parts.first == "f", parts.count == 4,
+                let i0 = Int(parts[1]), let i1 = Int(parts[2]), let i2 = Int(parts[3])
+            {
+                let e1 = floorVerts[i1 - 1] - floorVerts[i0 - 1]
+                let e2 = floorVerts[i2 - 1] - floorVerts[i0 - 1]
+                XCTAssertGreaterThan(simd_cross(e1, e2).y, 0.0)
+                floorTriChecked += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(floorTriChecked, 2)
 
         // 6d. Pairwise vertical uncertainty: cabinet ending at 1.00 ± 0.02m below shelf starting at 1.01m -> marginal!
         let lowCab = RoomObjectInstance(

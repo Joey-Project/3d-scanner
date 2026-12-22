@@ -107,9 +107,10 @@ public enum RoomGeometryExporter {
                 lines.append(String(format: "v %.5f 0.00000 %.5f", pt.x, pt.y))
             }
             // Ear-clipping triangulation so concave U-shaped / L-shaped corridor floors render 100% accurately in Quick Look!
+            // Reverse XZ-CCW winding to (i0, i2, i1) so Y-up triangle normals point strictly upward (+Y) into the room!
             let tris = earClipTriangulate(poly)
             for (i0, i1, i2) in tris {
-                lines.append("f \(baseV + i0) \(baseV + i1) \(baseV + i2)")
+                lines.append("f \(baseV + i0) \(baseV + i2) \(baseV + i1)")
             }
             nextV += poly.count
 

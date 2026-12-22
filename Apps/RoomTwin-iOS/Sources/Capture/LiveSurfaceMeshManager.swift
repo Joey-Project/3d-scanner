@@ -807,6 +807,18 @@ public final class LiveSurfaceMeshManager {
         let boundRadius = simd_length(SIMD3<Float>(hw + marginMeters, hh * 0.5 + marginMeters, hd + marginMeters))
         let coverageRadius = boundRadius + 0.65
 
+        let floorStrip = min(0.06, hh * 0.2)
+        let usableTop = max(floorStrip + 0.02, hh - 0.02)
+        let localCenterY = 0.5 * (floorStrip + usableTop)
+        let localHalfY = max(0.01, 0.5 * (usableTop - floorStrip))
+        let innerExt = SIMD3<Float>(max(0.01, hw - 0.015), localHalfY, max(0.01, hd - 0.015))
+        let outerExt = SIMD3<Float>(hw + marginMeters, localHalfY + marginMeters, hd + marginMeters)
+
+        func toBoxLocal(_ p: SIMD3<Float>) -> SIMD3<Float> {
+            let rel = p - baseCenter
+            return SIMD3<Float>(simd_dot(rel, axX), simd_dot(rel, axY) - localCenterY, simd_dot(rel, axZ))
+        }
+
         var hardHits = 0
         var nearHits = 0
         var coverageTriangles = 0
@@ -817,24 +829,39 @@ public final class LiveSurfaceMeshManager {
             if distToChunk > coverageRadius + chunk.boundsRadius {
                 continue
             }
-            for (tIdx, _) in chunk.triangles.enumerated() {
+            for (tIdx, tri) in chunk.triangles.enumerated() {
                 let fc = chunk.faceCentroids[tIdx]
                 if simd_distance(fc, boxCenterWorld) <= coverageRadius {
                     coverageTriangles += 1
                 }
                 if distToChunk > boundRadius + chunk.boundsRadius { continue }
-                let rel = fc - baseCenter
-                let ly = simd_dot(rel, axY)
-                // Ignore floor strip directly beneath the bottom face (and slight top clearance)
-                let floorStrip = min(0.06, hh * 0.2)
-                if ly < floorStrip || ly > hh - 0.02 { continue }
-                let lx = abs(simd_dot(rel, axX))
-                let lz = abs(simd_dot(rel, axZ))
-                if lx < hw - 0.015 && lz < hd - 0.015 {
-                    hardHits += 1
-                    if hardHits >= 8 { return (.fail, hardHits) }
-                } else if lx < hw + marginMeters && lz < hd + marginMeters {
-                    nearHits += 1
+                let v0 = toBoxLocal(chunk.vertices[tri.0])
+                let v1 = toBoxLocal(chunk.vertices[tri.1])
+                let v2 = toBoxLocal(chunk.vertices[tri.2])
+
+                // Fast conservative AABB rejection against outer envelope before full 13-axis SAT
+                let tMin = simd_min(v0, simd_min(v1, v2))
+                let tMax = simd_max(v0, simd_max(v1, v2))
+                if tMax.x < -outerExt.x || tMin.x > outerExt.x
+                    || tMax.y < -outerExt.y || tMin.y > outerExt.y
+                    || tMax.z < -outerExt.z || tMin.z > outerExt.z
+                {
+                    continue
+                }
+
+                // Ignore purely flat floor triangles right at the bottom strip
+                if abs(simd_dot(chunk.faceNormals[tIdx], axY)) > 0.90 && tMax.y < -localHalfY + 0.02 {
+                    continue
+                }
+
+                if Self.triangleIntersectsAABB(v0: v0, v1: v1, v2: v2, halfExtents: innerExt) {
+                    // Large tessellated wall/plane triangle (>= 0.04 m^2) counts immediately as a solid obstruction!
+                    let triArea = 0.5 * simd_length(simd_cross(v1 - v0, v2 - v0))
+                    hardHits += (triArea >= 0.04) ? 3 : 1
+                    if hardHits >= 3 { return (.fail, hardHits) }
+                } else if Self.triangleIntersectsAABB(v0: v0, v1: v1, v2: v2, halfExtents: outerExt) {
+                    let triArea = 0.5 * simd_length(simd_cross(v1 - v0, v2 - v0))
+                    nearHits += (triArea >= 0.04) ? 6 : 1
                 }
             }
         }
@@ -849,6 +876,45 @@ public final class LiveSurfaceMeshManager {
             return (.marginalNeedsRemeasure, nearHits)
         }
         return (.pass, 0)
+    }
+
+    /// Exact Akenine-Möller 13-axis Separating Axis Theorem test for triangle (v0, v1, v2) vs origin-centered AABB.
+    private static func triangleIntersectsAABB(
+        v0: SIMD3<Float>, v1: SIMD3<Float>, v2: SIMD3<Float>, halfExtents e: SIMD3<Float>
+    ) -> Bool {
+        // 1. 3 AABB face normals (X, Y, Z)
+        let tMin = simd_min(v0, simd_min(v1, v2))
+        let tMax = simd_max(v0, simd_max(v1, v2))
+        if tMax.x < -e.x || tMin.x > e.x || tMax.y < -e.y || tMin.y > e.y || tMax.z < -e.z || tMin.z > e.z {
+            return false
+        }
+        // 2. Triangle plane normal
+        let f0 = v1 - v0
+        let f1 = v2 - v1
+        let f2 = v0 - v2
+        let n = simd_cross(f0, f1)
+        let d = simd_dot(n, v0)
+        let rPlane = e.x * abs(n.x) + e.y * abs(n.y) + e.z * abs(n.z)
+        if abs(d) > rPlane { return false }
+
+        // 3. 9 edge cross-product axes
+        let edges = (f0, f1, f2)
+        let axes: [SIMD3<Float>] = [
+            SIMD3(0, -edges.0.z, edges.0.y), SIMD3(0, -edges.1.z, edges.1.y), SIMD3(0, -edges.2.z, edges.2.y),
+            SIMD3(edges.0.z, 0, -edges.0.x), SIMD3(edges.1.z, 0, -edges.1.x), SIMD3(edges.2.z, 0, -edges.2.x),
+            SIMD3(-edges.0.y, edges.0.x, 0), SIMD3(-edges.1.y, edges.1.x, 0), SIMD3(-edges.2.y, edges.2.x, 0),
+        ]
+        for a in axes {
+            if simd_length_squared(a) < 1e-10 { continue }
+            let p0 = simd_dot(v0, a)
+            let p1 = simd_dot(v1, a)
+            let p2 = simd_dot(v2, a)
+            let r = e.x * abs(a.x) + e.y * abs(a.y) + e.z * abs(a.z)
+            if max(p0, max(p1, p2)) < -r || min(p0, min(p1, p2)) > r {
+                return false
+            }
+        }
+        return true
     }
 
     public func upsert(meshAnchors: [ARMeshAnchor]) {

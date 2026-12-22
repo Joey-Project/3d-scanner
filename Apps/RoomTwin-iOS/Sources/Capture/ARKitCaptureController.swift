@@ -238,6 +238,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public var placementHeightMeters: Double = 1.05
     @Published public var placementDepthMeters: Double = 0.38
     @Published public var placementWidthStdMeters: Double = 0.012
+    @Published public var placementHeightStdMeters: Double = 0.012
     @Published public var placementHasUnboundedUnknownFace: Bool = false
     @Published public var placementDepthStdMeters: Double = 0.012
     @Published public var placementRigidity: ObjectRigidity = .articulated
@@ -2100,8 +2101,32 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if res.outcome == .tier1AutoStaticAligned {
             arFromRoomTransform = res.transformWorldFromSubmap.inverted()
             roomFloorYWorld = arFromRoomTransform.ty
+        } else if res.outcome == .tier3IndependentSubmap {
+            isolateSessionIntoIndependentSubmap(submapId: res.submapId)
         }
         lastStatusMessage = res.reason
+    }
+
+    /// Creates and activates an isolated independent submap room whenever Tier 1 or Tier 2 registration fails,
+    /// guaranteeing subsequent scans never overwrite or corrupt previously saved rooms!
+    private func isolateSessionIntoIndependentSubmap(submapId: String) {
+        let existingSaved = roomDocument.measuredInstances.contains { $0.roomId == roomDocument.activeRoomId }
+        guard existingSaved else { return }
+        if !roomDocument.rooms.contains(where: { $0.id == submapId }) {
+            let shortTag = String(submapId.suffix(6))
+            let isolatedRoom = RoomShellRecord(
+                id: submapId,
+                name: "独立子图 \(shortTag)",
+                widthMeters: 4.0,
+                depthMeters: 4.0,
+                heightMeters: 2.6
+            )
+            roomDocument.rooms.append(isolatedRoom)
+        }
+        roomDocument.activeRoomId = submapId
+        arFromRoomTransform = Transform4DoF()
+        currentSessionRigidAnchors.removeAll()
+        saveRoomDocument()
     }
 
     public func beginTier2CornerRelocalization() {
@@ -2182,6 +2207,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             if res.outcome == .tier2HumanAssistedAligned {
                 arFromRoomTransform = res.transformWorldFromSubmap.inverted()
                 roomFloorYWorld = arFromRoomTransform.ty
+            } else if res.outcome == .tier3IndependentSubmap {
+                isolateSessionIntoIndependentSubmap(submapId: res.submapId)
             }
             isTier2CornerPickMode = false
             tier2PickedARCorners.removeAll()
@@ -2330,6 +2357,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementHeightMeters = snapshot.primitive.heightMeters
         placementDepthMeters = max(0.05, snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.05)
         placementWidthStdMeters = snapshot.primitive.widthStdMeters
+        placementHeightStdMeters = snapshot.primitive.heightStdMeters
         placementDepthStdMeters = snapshot.primitive.depthStdMeters
         placementRigidity = rigidity
         placementOpticalKind = opticalKind
@@ -2809,6 +2837,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             placementHeightMeters = prim.heightMeters
             placementDepthMeters = max(0.06, prim.depthMeters)
             placementWidthStdMeters = prim.widthStdMeters
+            placementHeightStdMeters = prim.heightStdMeters
             placementDepthStdMeters = prim.depthStdMeters
             placementRigidity = .static
             placementOpticalKind = activeOpticalKind
@@ -2844,6 +2873,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementHeightMeters = height
         placementDepthMeters = depth
         placementWidthStdMeters = 0.012
+        placementHeightStdMeters = 0.012
         placementDepthStdMeters = 0.012
         placementRigidity = swing > 0.05 ? .articulated : .static
         placementOpticalKind = .standard
@@ -2862,6 +2892,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementHeightMeters = asset.primitive.heightMeters
         placementDepthMeters = max(0.05, asset.primitive.depthMeters)
         placementWidthStdMeters = asset.primitive.widthStdMeters
+        placementHeightStdMeters = asset.primitive.heightStdMeters
         placementDepthStdMeters = asset.primitive.depthStdMeters
         placementRigidity = asset.rigidity
         placementOpticalKind = asset.surfaceOpticalKind
@@ -3073,7 +3104,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             heightMeters: placementHeightMeters * sc,
             depthMeters: placementDepthMeters * sc,
             widthStdMeters: placementWidthStdMeters * sc,
-            heightStdMeters: placementWidthStdMeters * sc,
+            heightStdMeters: placementHeightStdMeters * sc,
             depthStdMeters: placementDepthStdMeters * sc,
             hasUnboundedUnknownFace: placementHasUnboundedUnknownFace,
             swingClearanceMeters: placementSwingMeters * sc,
