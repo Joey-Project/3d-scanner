@@ -1975,10 +1975,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             observedYawRadians: obs.yaw,
             epochId: "epoch-\(currentEpochIndex)"
         )
-        if choice == .rejectAsScanOutlier || choice == .markArticulated || choice == .markSoft {
-            // Exclude explicitly rejected or non-rigid observations from the Tier 1 registration pool!
-            currentSessionRigidAnchors.removeValue(forKey: event.instanceId)
-        }
+        // Any resolved change (moved, articulated/soft, or scan outlier) invalidates its pre-session stationary
+        // anchor correspondence so it cannot bias Tier 1 cross-session registration!
+        currentSessionRigidAnchors.removeValue(forKey: event.instanceId)
+        preSessionInstanceIds.remove(event.instanceId)
         saveRoomDocument()
         pendingChangeEvent = nil
         pendingChangeObservation = nil
@@ -2101,12 +2101,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         return msg
     }
 
-    /// Copies all Measured Room objects into the active virtual Design Layout without mutating Measured World.
+    /// Copies all Measured Room objects in the active room into the active virtual Design Layout
+    /// without mutating Measured World or erasing design instances belonging to other rooms/submaps.
     public func syncMeasuredRoomToActiveDesignLayout() {
         guard let lIdx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) else { return }
-        roomDocument.designLayouts[lIdx].instances = roomDocument.measuredInstances.filter { $0.roomId == roomDocument.activeRoomId }
+        let otherRooms = roomDocument.designLayouts[lIdx].instances.filter { $0.roomId != roomDocument.activeRoomId }
+        let activeMeasured = roomDocument.measuredInstances.filter { $0.roomId == roomDocument.activeRoomId }
+        roomDocument.designLayouts[lIdx].instances = otherRooms + activeMeasured
         saveRoomDocument()
-        lastStatusMessage = "已将 \(roomDocument.designLayouts[lIdx].instances.count) 件实测物体复制到虚拟排布方案"
+        lastStatusMessage = "已将当前房间 \(activeMeasured.count) 件实测物体复制到虚拟排布方案（保留其他房间方案）"
     }
 
     /// Tier 1 Automatic Static-Only Relocalization (excludes articulated doors, soft curtains & mirrors/glass).
@@ -3106,6 +3109,35 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             message = "⚠ 周边尚未扫到真实 LiDAR 网格，请先扫过地面与墙面再判碰撞"
         case .pass:
             message = "✓ 空间充足，此处放得下"
+        }
+
+        // Check enabled front opening/drawer swing clearance envelope (+Z local forward) against live LiDAR obstacles!
+        if placementShowSwing, placementSwingMeters > 0.02, combinedStatus != .fail {
+            let qRot =
+                simd_quatf(angle: placementYawRadians, axis: SIMD3<Float>(0, 1, 0))
+                * simd_quatf(angle: placementPitchRadians, axis: SIMD3<Float>(1, 0, 0))
+                * simd_quatf(angle: placementRollRadians, axis: SIMD3<Float>(0, 0, 1))
+            let fwdZ = qRot.act(SIMD3<Float>(0, 0, 1))
+            let swingOffset = Float(placementDepthMeters + placementSwingMeters) * 0.5 * sc
+            let swingCheck = meshManager.checkOBBCollisionWithLiveMesh(
+                baseCenter: placementBaseCenter + fwdZ * swingOffset,
+                widthMeters: Float(placementWidthMeters),
+                heightMeters: Float(placementHeightMeters),
+                depthMeters: Float(placementSwingMeters),
+                widthStdMeters: Float(placementWidthStdMeters),
+                heightStdMeters: Float(placementHeightStdMeters),
+                depthStdMeters: 0.015,
+                yawRadians: placementYawRadians,
+                pitchRadians: placementPitchRadians,
+                rollRadians: placementRollRadians,
+                scaleFactor: sc
+            )
+            if swingCheck.status == .fail || swingCheck.status == .marginalNeedsRemeasure {
+                if combinedStatus == .pass {
+                    combinedStatus = .marginalNeedsRemeasure
+                    message = String(format: "⚠ 开门/抽屉扫掠区（%.0fcm）受阻，请留足开启空间", placementSwingMeters * Double(sc) * 100.0)
+                }
+            }
         }
 
         if showVirtualSlotOverlay {
