@@ -981,6 +981,49 @@ final class RoomTwinCoreTests: XCTestCase {
         let afterLeftSnap = trimSnapEng.ingestDepthPoints(
             full6Pts, cameraWorldPos: SIMD3(-1.0, 0.0, -1.2), depthNoiseMeters: 0.014)
         XCTAssertEqual(afterLeftSnap.widthMeters, 0.590, accuracy: 0.004)
+
+        // 19. Scale calibration after a physical face trim (-50mm) must match subsequent refit (600*1.20 - 50 = 670mm)!
+        let trimCalEng = GeometryEngineBridge()
+        _ = trimCalEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        _ = trimCalEng.trimFace(.rightPosX, deltaMeters: -0.050)
+        let afterCal = trimCalEng.applyScaleCalibration(scaleFactor: 1.20, relativeScaleStd: 0.003, provenanceRootHash: 931)
+        let afterCalRefit = trimCalEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(afterCal.widthMeters, 0.670, accuracy: 0.004)
+        XCTAssertEqual(afterCalRefit.widthMeters, afterCal.widthMeters, accuracy: 0.004)
+
+        // 20. Explicit face hypothesis (+30mm protrusion) added AFTER manual 750mm dimension must survive refit (780mm)!
+        let manHypEng = GeometryEngineBridge()
+        _ = manHypEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        _ = manHypEng.applyManualDimension(axis: 0, measuredMeters: 0.750, instrumentStdMeters: 0.001)
+        let afterProtrude = manHypEng.setFaceHypothesis(face: .rightPosX, hypothesis: .protruding, offsetMeters: 0.030)
+        XCTAssertEqual(afterProtrude.widthMeters, 0.780, accuracy: 0.001)
+        let afterManHypRefit = manHypEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(afterManHypRefit.boxState.widthMeters, 0.780, accuracy: 0.002)
+        XCTAssertEqual(afterManHypRefit.planeWidthMeters, 0.780, accuracy: 0.002)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

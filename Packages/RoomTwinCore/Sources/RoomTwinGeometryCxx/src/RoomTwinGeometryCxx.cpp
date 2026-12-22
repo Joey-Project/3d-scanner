@@ -643,10 +643,20 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyScaleCalibration(double scaleFac
                 negF.observability == FaceObservabilityCode::UserMeasured) {
                 continue;
             }
-            const double center = 0.5 * (posF.coordinate + negF.coordinate);
-            const double half = std::max(0.005, 0.5 * (posF.coordinate - negF.coordinate) * deltaScale);
-            posF.coordinate = center + half;
-            negF.coordinate = center - half;
+            const double rawPos = posF.coordinate - posF.userTrimOffset;
+            const double rawNeg = negF.coordinate - negF.userTrimOffset;
+            const double rawCenter = 0.5 * (rawPos + rawNeg);
+            const double rawHalf = std::max(0.005, 0.5 * (rawPos - rawNeg) * deltaScale);
+            const double scaledPos = rawCenter + rawHalf + posF.userTrimOffset;
+            const double scaledNeg = rawCenter - rawHalf + negF.userTrimOffset;
+            if (scaledPos - scaledNeg >= 0.01) {
+                posF.coordinate = scaledPos;
+                negF.coordinate = scaledNeg;
+            } else {
+                const double mid = 0.5 * (scaledPos + scaledNeg);
+                posF.coordinate = mid + 0.005;
+                negF.coordinate = mid - 0.005;
+            }
         }
     }
 
@@ -1590,27 +1600,33 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                 const double mid = 0.5 * (impl_->faces[pIdx].coordinate + impl_->faces[nIdx].coordinate);
                 impl_->faces[pIdx].coordinate = mid + 0.5 * measuredSpan;
                 impl_->faces[nIdx].coordinate = mid - 0.5 * measuredSpan;
-                impl_->faces[pIdx].observability = FaceObservabilityCode::UserMeasured;
-                impl_->faces[nIdx].observability = FaceObservabilityCode::UserMeasured;
+                if (!priorFaces[pIdx].userAuthoredHypothesis) {
+                    impl_->faces[pIdx].observability = FaceObservabilityCode::UserMeasured;
+                    // Clear only automatic UnboundedUnknown markers; preserve explicit user-authored hypotheses!
+                    impl_->faces[pIdx].hypothesis = FaceHypothesisCode::FlatDefault;
+                    impl_->faces[pIdx].hypothesisOffset = 0.0;
+                }
+                if (!priorFaces[nIdx].userAuthoredHypothesis) {
+                    impl_->faces[nIdx].observability = FaceObservabilityCode::UserMeasured;
+                    impl_->faces[nIdx].hypothesis = FaceHypothesisCode::FlatDefault;
+                    impl_->faces[nIdx].hypothesisOffset = 0.0;
+                }
                 impl_->faces[pIdx].information = priorFaces[pIdx].information;
                 impl_->faces[nIdx].information = priorFaces[nIdx].information;
                 impl_->faces[pIdx].minStdFloor = priorFaces[pIdx].minStdFloor;
                 impl_->faces[nIdx].minStdFloor = priorFaces[nIdx].minStdFloor;
-                // Keep manually resolved axis free of automatic UnboundedUnknown markers across refits!
-                impl_->faces[pIdx].hypothesis = FaceHypothesisCode::FlatDefault;
-                impl_->faces[pIdx].hypothesisOffset = 0.0;
-                impl_->faces[nIdx].hypothesis = FaceHypothesisCode::FlatDefault;
-                impl_->faces[nIdx].hypothesisOffset = 0.0;
+                const double effectiveSpan = std::max(0.01, measuredSpan + impl_->faces[pIdx].hypothesisOffset +
+                                                                impl_->faces[nIdx].hypothesisOffset);
                 if (a == 0) {
-                    finalPlaneW = measuredSpan;
-                    finalCylRadius = 0.5 * measuredSpan;
+                    finalPlaneW = effectiveSpan;
+                    finalCylRadius = 0.5 * effectiveSpan;
                 } else if (a == 1) {
                     if (!isHorizontalPlanar) {
-                        finalPlaneH = measuredSpan;
+                        finalPlaneH = effectiveSpan;
                     }
-                    finalCylHeight = measuredSpan;
+                    finalCylHeight = effectiveSpan;
                 } else if (a == 2 && isHorizontalPlanar) {
-                    finalPlaneH = measuredSpan;
+                    finalPlaneH = effectiveSpan;
                 }
             }
         }
