@@ -1,101 +1,335 @@
 import RoomTwinCore
+import SceneKit
 import SwiftUI
+import UIKit
 import simd
 
-/// Step 3 Closed-Loop Finished Object Review Sheet:
-/// Interactive 1-finger 3D orbit wireframe preview + full dimension/uncertainty report
-/// + face observability provenance + direct save to Personal Library + quick 4-state slot fit.
+/// Clean Full-Bleed Step 3 Finished 3D Model Viewer:
+/// - Smooth 3-axis trackball + Z-roll + pinch zoom (decoupled from 60Hz ARKit ticks so gestures NEVER reset!)
+/// - One button to toggle Textured vs Geometry view
+/// - One button to toggle between Virtual 3D Preview Space and Real-World AR Placement
+/// - Compact `ⓘ` Info button for dimensions, observability, slot fit, rigidity/material, and naming
+/// - Clean bottom Return-to-Refine and Confirm-Save actions (Save & Export modal appears only after Confirm!)
 public struct CompletedObjectReviewSheet: View {
     public let snapshot: CompletedObjectSnapshot
-    @ObservedObject public var capture: ARKitCaptureController
+    /// Intentionally NOT `@ObservedObject` so 60Hz ARKit telemetry updates never reset SceneKit camera/rotation!
+    public let capture: ARKitCaptureController
     public var onDismissToRefine: () -> Void
     public var onStartNextObject: () -> Void
 
     @State private var objectName: String = ""
     @State private var rigidity: ObjectRigidity = .static
+    @State private var surfaceOpticalKind: SurfaceOpticalKind = .standard
     @State private var isReferenceItem: Bool = false
-    @State private var yawAngle: Float = 0.55
-    @State private var pitchAngle: Float = 0.35
+    @State private var addToMeasuredRoom: Bool = true
+    @State private var previewMode: Model3DPreviewMode = .texturedBox
+    @State private var trimTopCM: Double = 0.0
+    @State private var resetTrigger: Int = 0
+    @State private var selectedRetakeFace: PrimitiveFace?
+
+    @State private var showInfoSheet: Bool = false
+    @State private var showSaveConfirmSheet: Bool = false
     @State private var savedAssetId: String?
     @State private var savedName: String = ""
     @State private var savedRigidity: ObjectRigidity = .static
+    @State private var savedOpticalKind: SurfaceOpticalKind = .standard
     @State private var savedIsReferenceItem: Bool = false
     @State private var saveErrorMessage: String?
+    @State private var exportedOBJURL: URL?
+    @State private var exportedUSDZURL: URL?
+
+    // Local slot width copy for Info sheet quick check (decoupled from live ARKit loop)
+    @State private var infoSlotWidthMM: Double = 620.0
 
     private var isSavedUpToDate: Bool {
         savedAssetId != nil
             && savedName == objectName
             && savedRigidity == rigidity
+            && savedOpticalKind == surfaceOpticalKind
             && savedIsReferenceItem == isReferenceItem
     }
 
     public var body: some View {
+        ZStack {
+            // Full-bleed dark studio background
+            LinearGradient(
+                colors: [Color(red: 0.08, green: 0.10, blue: 0.15), Color(red: 0.02, green: 0.03, blue: 0.06)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            // Full-screen 3-axis interactive SceneKit canvas (tap any face to retake its photo texture!)
+            Interactive3AxisSceneView(
+                shape: snapshot.shape,
+                primitive: snapshot.primitive,
+                textures: snapshot.bakedTextures,
+                opticalKind: surfaceOpticalKind,
+                previewMode: previewMode,
+                realMesh: snapshot.realScannedMesh,
+                realMeshVertexColors: snapshot.realMeshVertexColors,
+                trimTopMeters: trimTopCM / 100.0,
+                contourSegments: snapshot.previewContourSegments,
+                resetTrigger: resetTrigger,
+                onTapFace: { face in
+                    selectedRetakeFace = face
+                }
+            )
+            .ignoresSafeArea()
+
+            // Minimal floating HUD
+            VStack {
+                // Top minimal floating bar: Return-to-Refine | Object Name & Compact Dim | Info button
+                HStack(spacing: 10) {
+                    Button {
+                        onDismissToRefine()
+                    } label: {
+                        Label("返回丰富", systemImage: "chevron.left")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .foregroundStyle(.white)
+
+                    Spacer()
+
+                    VStack(spacing: 1) {
+                        Text(objectName.isEmpty ? snapshot.shape.detectedKind.displayName : objectName)
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(snapshot.shape.summaryReadoutMM)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.45), in: Capsule())
+
+                    Spacer()
+
+                    Button {
+                        showInfoSheet = true
+                    } label: {
+                        Image(systemName: "info.circle.fill")
+                            .font(.title3)
+                            .padding(8)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .foregroundStyle(.white)
+                    .accessibilityLabel("模型详情与命名")
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+
+                Spacer()
+
+                // Interactive tap-face photo retake pill (appears when user taps any face on the 3D model!)
+                if let face = selectedRetakeFace {
+                    HStack(spacing: 8) {
+                        Button {
+                            capture.beginFaceTextureRetake(face: face, snapshot: snapshot)
+                        } label: {
+                            Label("补拍「\(face.displayName)」正视图贴图", systemImage: "camera.viewfinder")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.cyan.opacity(0.92), in: Capsule())
+                                .foregroundStyle(.black)
+                        }
+                        Button {
+                            selectedRetakeFace = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
+                    .padding(.bottom, 6)
+                }
+
+                // Subtle gesture hint
+                Text("单击任意面可补拍贴图 · 单指 X/Y · 双指 Z 轴/缩放 · 双击复位")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.38), in: Capsule())
+                    .padding(.bottom, 6)
+
+                // Clean bottom floating action bar: [贴图/真网格/几何] | [AR试放] | [确认保存]
+                HStack(spacing: 10) {
+                    Button {
+                        switch previewMode {
+                        case .texturedBox:
+                            previewMode = snapshot.realScannedMesh.isEmpty ? .geometry : .realMesh
+                        case .realMesh:
+                            previewMode = .geometry
+                        case .geometry:
+                            previewMode = .texturedBox
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(
+                                systemName: previewMode == .texturedBox
+                                    ? "photo.fill"
+                                    : (previewMode == .realMesh ? "square.grid.3x3.topleft.filled" : "cube.transparent")
+                            )
+                            .font(.body)
+                            Text(previewMode.rawValue)
+                                .font(.caption2.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .foregroundStyle(.white)
+
+                    Button {
+                        capture.switchPreviewToARPlacement(
+                            snapshot: snapshot,
+                            name: objectName,
+                            rigidity: rigidity,
+                            opticalKind: surfaceOpticalKind
+                        )
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "arkit")
+                                .font(.body)
+                            Text("AR 试放")
+                                .font(.caption2.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .foregroundStyle(.cyan)
+
+                    Button {
+                        refreshExports()
+                        showSaveConfirmSheet = true
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.body)
+                            Text("确认保存")
+                                .font(.caption2.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.green.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .foregroundStyle(.black)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 16)
+            }
+        }
+        .onAppear {
+            surfaceOpticalKind = snapshot.surfaceOpticalKind
+            if objectName.isEmpty {
+                switch snapshot.surfaceOpticalKind {
+                case .mirror: objectName = "穿衣镜"
+                case .glassWindow: objectName = "玻璃窗"
+                case .glossyMetal: objectName = "金属柜"
+                case .standard:
+                    switch snapshot.shape.detectedKind {
+                    case .planar: objectName = "门 / 平面"
+                    case .cylinder: objectName = "圆柱物体"
+                    case .box, .auto: objectName = "柜体"
+                    case .freeform: objectName = "扫描物体"
+                    }
+                }
+            }
+            infoSlotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
+        }
+        // Info Sheet (rich dimensions, face observability, material/rigidity, slot fit & naming)
+        .sheet(isPresented: $showInfoSheet) {
+            infoDetailSheet
+        }
+        // Save & Export Confirmation Sheet (triggered after pressing "确认保存")
+        .sheet(isPresented: $showSaveConfirmSheet) {
+            saveAndExportSheet
+        }
+    }
+
+    // MARK: - Info Popover Sheet
+
+    private var infoDetailSheet: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 1. Interactive 3D Orbit Wireframe Viewer
-                    Object3DOrbitPreviewCanvas(
-                        shape: snapshot.shape,
-                        contourSegments: snapshot.previewContourSegments,
-                        yaw: yawAngle,
-                        pitch: pitchAngle
-                    )
-                    .frame(height: 240)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(red: 0.07, green: 0.09, blue: 0.14), Color(red: 0.03, green: 0.04, blue: 0.07)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        in: RoundedRectangle(cornerRadius: 16)
-                    )
-                    .overlay(alignment: .bottomLeading) {
-                        Text("单指拖动 360° 旋转检视 · \(snapshot.shape.detectedKind.displayName)")
-                            .font(.caption2.monospaced())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(8)
-                    }
-                    .gesture(
-                        DragGesture()
-                            .onChanged { value in
-                                yawAngle += Float(value.translation.width) * 0.0008
-                                pitchAngle = min(1.2, max(-0.9, pitchAngle + Float(value.translation.height) * 0.0008))
-                            }
-                    )
-
-                    // 2. Dimensions & Uncertainty Card
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("测量结果与不确定性 (±1σ)")
+                        Text("物体名称")
+                            .font(.subheadline.bold())
+                        TextField("如：玄关鞋柜、卧室门、圆凳", text: $objectName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("尺寸与不确定性 (±1σ)")
                             .font(.subheadline.bold())
                         Text(snapshot.shape.summaryReadoutMM)
                             .font(.callout.monospaced().bold())
                             .foregroundStyle(.green)
 
                         if !snapshot.shape.depthObserved {
-                            Label("单面扫描：深度/厚度未观测（可开门补拍侧面或手工录入厚度）", systemImage: "info.circle.fill")
+                            Label("单面扫描：深度/厚度未观测（未伪造厚度）", systemImage: "info.circle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
 
                         HStack(spacing: 12) {
                             Label("\(snapshot.shape.samplePointCount) 表面点", systemImage: "point.3.connected.trianglepath.dotted")
-                            Label("\(snapshot.keyframeCount) 关键帧", systemImage: "camera")
-                            if snapshot.shape.hasUnboundedUnknownFace {
-                                Label("含未知面", systemImage: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.purple)
-                            }
+                            Label("贴图 \(snapshot.bakedTextures.observedFaces.count) 面", systemImage: "photo")
+                            Label("\(snapshot.bakedTextures.keyframeCountUsed) 视角", systemImage: "camera")
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+
+                        // Optional top-clutter height trim slider (slices small items sitting on cabinet top in rule-box mode)
+                        if snapshot.shape.detectedKind != .planar {
+                            Divider()
+                            HStack {
+                                Text(String(format: "顶部去杂物裁剪: -%.0f cm", trimTopCM))
+                                    .font(.caption.monospaced())
+                                Slider(value: $trimTopCM, in: 0...25, step: 1)
+                            }
+                            Text("提示：如需完整保留顶部物品凹凸，可在主预览底部切换到「真实网格」查看并导出。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
 
-                    // 3. Face Observability & Hypothesis Summary
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("物理属性与表面材质")
+                            .font(.subheadline.bold())
+                        Picker("属性", selection: $rigidity) {
+                            Text("刚性静止").tag(ObjectRigidity.static)
+                            Text("可动(门/抽屉)").tag(ObjectRigidity.articulated)
+                            Text("软性材料").tag(ObjectRigidity.soft)
+                        }
+                        .pickerStyle(.segmented)
+
+                        Picker("表面材质", selection: $surfaceOpticalKind) {
+                            ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                                Text(opt.displayName).tag(opt)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if surfaceOpticalKind.excludesFromRigidLocalization {
+                            Label("已标为\(surfaceOpticalKind.displayName)：自动排除出重定位锚点池", systemImage: "sparkles")
+                                .font(.caption2)
+                                .foregroundStyle(.cyan)
+                        }
+                    }
+
                     if snapshot.shape.detectedKind == .box || snapshot.shape.detectedKind == .freeform {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("各面观测状态")
@@ -120,14 +354,16 @@ public struct CompletedObjectReviewSheet: View {
                         }
                     }
 
-                    // 4. Quick 4-State Virtual Slot Fit Check
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("快速虚拟凹槽试放")
+                        Text("快速凹槽宽试算")
                             .font(.subheadline.bold())
                         HStack {
-                            Text(String(format: "目标槽宽 %.0fmm", capture.slotWidthMM))
+                            Text(String(format: "目标槽宽 %.0fmm", infoSlotWidthMM))
                                 .font(.caption.monospaced())
-                            Slider(value: $capture.slotWidthMM, in: 150...2200, step: 5)
+                            Slider(value: $infoSlotWidthMM, in: 150...2200, step: 5)
+                                .onChange(of: infoSlotWidthMM) { _, val in
+                                    capture.slotWidthMM = val
+                                }
                         }
                         if let eval = capture.evaluateSlotFit(
                             for: snapshot.primitive, targetName: objectName.isEmpty ? "当前扫描成品" : objectName)
@@ -136,7 +372,7 @@ public struct CompletedObjectReviewSheet: View {
                             let c: Color = (d == .pass ? .green : (d == .fail ? .red : (d == .blockedByUnknown ? .purple : .orange)))
                             Text(
                                 String(
-                                    format: "%@ · 余量 %.1f±%.1fmm · P(fit)=%.1f%%",
+                                    format: "%@ · 余量 %.1f±%.1fmm · P=%.1f%%",
                                     d.rawValue.uppercased(),
                                     eval.result.expectedClearanceMeters * 1000,
                                     eval.result.clearanceStdDevMeters * 1000,
@@ -149,83 +385,127 @@ public struct CompletedObjectReviewSheet: View {
                     }
                     .padding(12)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-
-                    // 5. Name & Save to Personal Library
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("保存到个人物体库")
-                            .font(.subheadline.bold())
-                        TextField("物体名称（如：玄关鞋柜、卧室门、圆凳）", text: $objectName)
-                            .textFieldStyle(.roundedBorder)
-                        HStack {
-                            Picker("属性", selection: $rigidity) {
-                                Text("刚性静止").tag(ObjectRigidity.static)
-                                Text("可动(门/抽屉)").tag(ObjectRigidity.articulated)
-                                Text("软性材料").tag(ObjectRigidity.soft)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        Toggle("同时登记为个人尺寸参考物", isOn: $isReferenceItem)
-                            .font(.caption)
-
-                        HStack(spacing: 10) {
-                            Button {
-                                _ = saveAsset()
-                            } label: {
-                                Label(
-                                    isSavedUpToDate ? "已保存入库" : (savedAssetId != nil ? "更新已存记录" : "仅保存入库"),
-                                    systemImage: isSavedUpToDate ? "checkmark.circle.fill" : "square.and.arrow.down"
-                                )
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(isSavedUpToDate ? .green : .blue)
-
-                            Button {
-                                let ok = isSavedUpToDate || saveAsset()
-                                if ok {
-                                    onStartNextObject()
-                                }
-                            } label: {
-                                Label("保存并扫下一件", systemImage: "arrow.right.circle.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.green)
-                        }
-                        .font(.subheadline.bold())
-
-                        if let err = saveErrorMessage {
-                            Text(err)
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .padding(12)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
                 .padding(14)
             }
-            .navigationTitle("3/3 · 单体数字孪生成品")
+            .navigationTitle("模型信息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showInfoSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - Save & Export Confirmation Sheet
+
+    private var saveAndExportSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("确认名称并保存")
+                        .font(.subheadline.bold())
+                    TextField("物体名称（如：玄关鞋柜）", text: $objectName)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: objectName) { _, _ in
+                            refreshExports()
+                        }
+                }
+
+                Toggle("按真实 AR 坐标加入当前房间（同屏 LOD 1 可见）", isOn: $addToMeasuredRoom)
+                    .font(.caption)
+                Toggle("同时登记为个人尺寸参考物", isOn: $isReferenceItem)
+                    .font(.caption)
+
+                HStack(spacing: 10) {
+                    Button {
+                        _ = saveAsset()
+                    } label: {
+                        Label(
+                            isSavedUpToDate ? "已保存 ✓" : (savedAssetId != nil ? "更新记录" : "保存入库"),
+                            systemImage: isSavedUpToDate ? "checkmark.circle.fill" : "square.and.arrow.down"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isSavedUpToDate ? .green : .blue)
+
+                    Button {
+                        let ok = isSavedUpToDate || saveAsset()
+                        if ok {
+                            showSaveConfirmSheet = false
+                            onStartNextObject()
+                        }
+                    } label: {
+                        Label("保存并扫下一件", systemImage: "arrow.right.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                }
+                .font(.subheadline.bold())
+
+                if let err = saveErrorMessage {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+
+                Divider()
+
+                Text("导出与分享（可 AirDrop 到 Mac 预览）")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    if let usdzURL = exportedUSDZURL {
+                        ShareLink(item: usdzURL) {
+                            Label("带贴图 (.usdz)", systemImage: "cube.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                    }
+                    if let objURL = exportedOBJURL {
+                        ShareLink(item: objURL) {
+                            Label("纯几何 (.obj)", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .font(.caption.bold())
+
+                Spacer()
+            }
+            .padding(16)
+            .navigationTitle("保存与导出")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("返回继续精校") {
-                        onDismissToRefine()
-                    }
+                    Button("关闭") { showSaveConfirmSheet = false }
                 }
-            }
-            .onAppear {
-                if objectName.isEmpty {
-                    switch snapshot.shape.detectedKind {
-                    case .planar: objectName = "门 / 平面"
-                    case .cylinder: objectName = "圆柱物体"
-                    case .box, .auto: objectName = "柜体 / 家具"
-                    case .freeform: objectName = "自由曲面物体"
-                    }
-                }
-                capture.slotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
             }
         }
+        .presentationDetents([.medium])
+    }
+
+    private func refreshExports() {
+        exportedOBJURL = capture.exportSnapshotToOBJFile(
+            snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+        exportedUSDZURL = SurfaceTextureBaker.exportTexturedUSDZ(
+            shape: snapshot.shape,
+            primitive: snapshot.primitive,
+            textures: snapshot.bakedTextures,
+            opticalKind: surfaceOpticalKind,
+            name: objectName,
+            previewMode: previewMode,
+            realMesh: snapshot.realScannedMesh,
+            realMeshVertexColors: snapshot.realMeshVertexColors,
+            trimTopMeters: trimTopCM / 100.0
+        )
     }
 
     @discardableResult
@@ -236,13 +516,21 @@ public struct CompletedObjectReviewSheet: View {
             name: objectName,
             rigidity: rigidity,
             isReference: isReferenceItem,
+            opticalKind: surfaceOpticalKind,
+            bakedTextures: snapshot.bakedTextures,
             overridePrimitive: snapshot.primitive,
             overrideShape: snapshot.shape
         )
         if ok {
+            if addToMeasuredRoom {
+                capture.addSnapshotToMeasuredRoom(
+                    snapshot: snapshot, name: objectName, rigidity: rigidity, opticalKind: surfaceOpticalKind)
+            }
+            refreshExports()
             savedAssetId = targetId
             savedName = objectName
             savedRigidity = rigidity
+            savedOpticalKind = surfaceOpticalKind
             savedIsReferenceItem = isReferenceItem
             saveErrorMessage = nil
         } else {
@@ -262,124 +550,204 @@ public struct CompletedObjectReviewSheet: View {
     }
 }
 
-/// Pure SwiftUI Canvas 3D orthographic/perspective orbit preview for the finished single object.
-private struct Object3DOrbitPreviewCanvas: View {
+/// True 3-Axis Interactive SceneKit View:
+/// - 1-finger drag: smooth world-space X/Y trackball rotation around object center
+/// - 2-finger twist: smooth Z-axis roll rotation
+/// - 2-finger pinch: smooth zoom
+/// - Double-tap: reset to clean isometric angle
+/// Never recreates the scene on unrelated parent ticks; preserves current 3-axis orientation when toggling Texture <-> Geometry!
+private struct Interactive3AxisSceneView: UIViewRepresentable {
     let shape: FittedShapeState
+    let primitive: PrimitiveBoxState
+    let textures: BakedObjectTextures
+    let opticalKind: SurfaceOpticalKind
+    let previewMode: Model3DPreviewMode
+    let realMesh: RealScannedTriangleMesh
+    let realMeshVertexColors: [SIMD4<Float>]
+    let trimTopMeters: Double
     let contourSegments: [(SIMD3<Float>, SIMD3<Float>)]
-    let yaw: Float
-    let pitch: Float
+    let resetTrigger: Int
+    let onTapFace: (PrimitiveFace) -> Void
 
-    var body: some View {
-        Canvas { ctx, size in
-            let maxDim = max(0.25, Float(max(shape.widthMeters, max(shape.heightMeters, shape.depthMeters))))
-            let scale = Float(min(size.width, size.height)) * 0.62 / maxDim
-            let rotY = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
-            let rotX = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
-            let rot = rotX * rotY
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTapFace: onTapFace)
+    }
 
-            func project(_ p: SIMD3<Float>) -> CGPoint {
-                let r = rot.act(p)
-                let persp: Float = 1.0 / max(0.35, 1.0 - r.z / (maxDim * 3.5))
-                let sx = Float(size.width * 0.5) + r.x * scale * persp
-                let sy = Float(size.height * 0.5) - r.y * scale * persp
-                return CGPoint(x: CGFloat(sx), y: CGFloat(sy))
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.backgroundColor = .clear
+        view.allowsCameraControl = false
+        view.autoenablesDefaultLighting = false
+        view.antialiasingMode = .multisampling4X
+
+        let (scene, root) = SurfaceTextureBaker.buildPreviewScene(
+            shape: shape,
+            primitive: primitive,
+            textures: textures,
+            opticalKind: opticalKind,
+            previewMode: previewMode,
+            realMesh: realMesh,
+            realMeshVertexColors: realMeshVertexColors,
+            trimTopMeters: trimTopMeters,
+            contourSegments: contourSegments
+        )
+        view.scene = scene
+        context.coordinator.modelRoot = root
+        context.coordinator.cameraNode = scene.rootNode.childNode(withName: "RoomTwinPreviewCamera", recursively: false)
+        context.coordinator.defaultCameraZ = context.coordinator.cameraNode?.position.z ?? 1.8
+        context.coordinator.lastPreviewMode = previewMode
+        context.coordinator.lastOpticalKind = opticalKind
+        context.coordinator.lastTrimTop = trimTopMeters
+        context.coordinator.lastResetTrigger = resetTrigger
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+
+        let roll = UIRotationGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRoll(_:)))
+        roll.delegate = context.coordinator
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = context.coordinator
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(roll)
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
+        return view
+    }
+
+    func updateUIView(_ uiView: SCNView, context: Context) {
+        let coord = context.coordinator
+        if coord.lastPreviewMode != previewMode || coord.lastOpticalKind != opticalKind
+            || abs(coord.lastTrimTop - trimTopMeters) > 0.002
+        {
+            let savedOrientation = coord.modelRoot?.simdOrientation
+            let savedCamZ = coord.cameraNode?.position.z
+
+            let (scene, root) = SurfaceTextureBaker.buildPreviewScene(
+                shape: shape,
+                primitive: primitive,
+                textures: textures,
+                opticalKind: opticalKind,
+                previewMode: previewMode,
+                realMesh: realMesh,
+                realMeshVertexColors: realMeshVertexColors,
+                trimTopMeters: trimTopMeters,
+                contourSegments: contourSegments
+            )
+            if let savedOrientation {
+                root.simdOrientation = savedOrientation
             }
-
-            // 1. Real scanned contour segments transformed into the exact same local fitted frame as the wireframe!
-            if !contourSegments.isEmpty {
-                let toFittedLocal: (SIMD3<Float>) -> SIMD3<Float>
-                if shape.detectedKind == .planar {
-                    let u = shape.planeAxisUWorld
-                    let v = shape.planeAxisVWorld
-                    let n = shape.planeNormalWorld
-                    toFittedLocal = { p in
-                        SIMD3<Float>(simd_dot(p, u), simd_dot(p, v), simd_dot(p, n))
-                    }
-                } else {
-                    let c = Float(cos(-shape.yawRadians))
-                    let s = Float(sin(-shape.yawRadians))
-                    toFittedLocal = { p in
-                        SIMD3<Float>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z)
-                    }
-                }
-                var contourPath = Path()
-                for (a, b) in contourSegments {
-                    contourPath.move(to: project(toFittedLocal(a)))
-                    contourPath.addLine(to: project(toFittedLocal(b)))
-                }
-                ctx.stroke(contourPath, with: .color(.cyan.opacity(0.35)), lineWidth: 1.0)
+            if let cam = scene.rootNode.childNode(withName: "RoomTwinPreviewCamera", recursively: false), let savedCamZ {
+                cam.position.z = savedCamZ
             }
+            uiView.scene = scene
+            coord.modelRoot = root
+            coord.cameraNode = scene.rootNode.childNode(withName: "RoomTwinPreviewCamera", recursively: false)
+            coord.lastPreviewMode = previewMode
+            coord.lastOpticalKind = opticalKind
+            coord.lastTrimTop = trimTopMeters
+        }
+        if coord.lastResetTrigger != resetTrigger {
+            coord.resetView()
+            coord.lastResetTrigger = resetTrigger
+        }
+    }
 
-            // 2. Parametric fitted wireframe
-            var primaryPath = Path()
-            let hw = Float(shape.widthMeters * 0.5)
-            let hh = Float(shape.heightMeters * 0.5)
-            let hd = Float(shape.depthMeters * 0.5)
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var modelRoot: SCNNode?
+        weak var cameraNode: SCNNode?
+        var defaultCameraZ: Float = 1.8
+        var lastPreviewMode: Model3DPreviewMode = .texturedBox
+        var lastOpticalKind: SurfaceOpticalKind = .standard
+        var lastTrimTop: Double = 0.0
+        var lastResetTrigger: Int = 0
+        var onTapFace: (PrimitiveFace) -> Void
+        private var lastPanPoint: CGPoint = .zero
 
-            switch shape.detectedKind {
-            case .planar:
-                let pw = Float(shape.planeWidthMeters * 0.5)
-                let ph = Float(shape.planeHeightMeters * 0.5)
-                let corners = [
-                    SIMD3<Float>(-pw, -ph, 0), SIMD3<Float>(pw, -ph, 0),
-                    SIMD3<Float>(pw, ph, 0), SIMD3<Float>(-pw, ph, 0),
-                ]
-                for i in 0..<4 {
-                    primaryPath.move(to: project(corners[i]))
-                    primaryPath.addLine(to: project(corners[(i + 1) % 4]))
-                }
-                ctx.stroke(primaryPath, with: .color(.green), lineWidth: 2.5)
+        init(onTapFace: @escaping (PrimitiveFace) -> Void) {
+            self.onTapFace = onTapFace
+        }
 
-            case .cylinder:
-                let r = Float(shape.cylinderRadiusMeters)
-                let ch = Float(shape.cylinderHeightMeters * 0.5)
-                let segs = 32
-                for i in 0..<segs {
-                    let a0 = Float(i) / Float(segs) * 2.0 * Float.pi
-                    let a1 = Float(i + 1) / Float(segs) * 2.0 * Float.pi
-                    let t0 = SIMD3<Float>(cos(a0) * r, ch, sin(a0) * r)
-                    let t1 = SIMD3<Float>(cos(a1) * r, ch, sin(a1) * r)
-                    let b0 = SIMD3<Float>(cos(a0) * r, -ch, sin(a0) * r)
-                    let b1 = SIMD3<Float>(cos(a1) * r, -ch, sin(a1) * r)
-                    primaryPath.move(to: project(t0))
-                    primaryPath.addLine(to: project(t1))
-                    primaryPath.move(to: project(b0))
-                    primaryPath.addLine(to: project(b1))
-                    if i % 8 == 0 {
-                        primaryPath.move(to: project(b0))
-                        primaryPath.addLine(to: project(t0))
-                    }
-                }
-                ctx.stroke(primaryPath, with: .color(.green), lineWidth: 2.2)
-
-            case .box, .freeform, .auto:
-                if !shape.depthObserved {
-                    let corners = [
-                        SIMD3<Float>(-hw, -hh, 0), SIMD3<Float>(hw, -hh, 0),
-                        SIMD3<Float>(hw, hh, 0), SIMD3<Float>(-hw, hh, 0),
-                    ]
-                    for i in 0..<4 {
-                        primaryPath.move(to: project(corners[i]))
-                        primaryPath.addLine(to: project(corners[(i + 1) % 4]))
-                    }
-                    ctx.stroke(primaryPath, with: .color(.green), lineWidth: 2.4)
-                } else {
-                    let c: [SIMD3<Float>] = [
-                        SIMD3(-hw, -hh, -hd), SIMD3(hw, -hh, -hd), SIMD3(hw, hh, -hd), SIMD3(-hw, hh, -hd),
-                        SIMD3(-hw, -hh, hd), SIMD3(hw, -hh, hd), SIMD3(hw, hh, hd), SIMD3(-hw, hh, hd),
-                    ]
-                    let edges = [
-                        (0, 1), (1, 2), (2, 3), (3, 0),
-                        (4, 5), (5, 6), (6, 7), (7, 4),
-                        (0, 4), (1, 5), (2, 6), (3, 7),
-                    ]
-                    for (a, b) in edges {
-                        primaryPath.move(to: project(c[a]))
-                        primaryPath.addLine(to: project(c[b]))
-                    }
-                    ctx.stroke(primaryPath, with: .color(shape.detectedKind == .freeform ? .mint : .green), lineWidth: 2.2)
-                }
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard let scnView = gesture.view as? SCNView else { return }
+            let pt = gesture.location(in: scnView)
+            let hits = scnView.hitTest(pt, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue])
+            guard let first = hits.first else { return }
+            // SCNBox element order: 0:+Z Front, 1:+X Right, 2:-Z Back, 3:-X Left, 4:+Y Top, 5:-Y Bottom
+            let faceOrder: [PrimitiveFace] = [.frontPosZ, .rightPosX, .backNegZ, .leftNegX, .topPosY, .bottomNegY]
+            let idx = first.geometryIndex
+            if idx >= 0 && idx < faceOrder.count {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onTapFace(faceOrder[idx])
             }
+        }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let root = modelRoot, let view = gesture.view else { return }
+            let pt = gesture.location(in: view)
+            if gesture.state == .began {
+                lastPanPoint = pt
+                return
+            }
+            let dx = Float(pt.x - lastPanPoint.x)
+            let dy = Float(pt.y - lastPanPoint.y)
+            lastPanPoint = pt
+
+            // Screen-space trackball: horizontal drag rotates around screen Y, vertical drag rotates around screen X!
+            let yawQ = simd_quatf(angle: dx * 0.011, axis: SIMD3<Float>(0, 1, 0))
+            let pitchQ = simd_quatf(angle: dy * 0.011, axis: SIMD3<Float>(1, 0, 0))
+            root.simdOrientation = simd_normalize(yawQ * pitchQ * root.simdOrientation)
+        }
+
+        @objc func handleRoll(_ gesture: UIRotationGestureRecognizer) {
+            guard let root = modelRoot else { return }
+            if gesture.state == .changed {
+                let rollQ = simd_quatf(angle: Float(-gesture.rotation), axis: SIMD3<Float>(0, 0, 1))
+                root.simdOrientation = simd_normalize(rollQ * root.simdOrientation)
+                gesture.rotation = 0
+            }
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard let cam = cameraNode else { return }
+            if gesture.state == .changed {
+                let nextZ = cam.position.z / Float(max(0.25, gesture.scale))
+                cam.position.z = min(8.0, max(0.30, nextZ))
+                gesture.scale = 1.0
+            }
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            resetView()
+        }
+
+        func resetView() {
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.25
+            modelRoot?.simdOrientation =
+                simd_quatf(angle: 0.28, axis: SIMD3<Float>(1, 0, 0))
+                * simd_quatf(angle: -0.48, axis: SIMD3<Float>(0, 1, 0))
+            cameraNode?.position.z = defaultCameraZ
+            SCNTransaction.commit()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Allow simultaneous 2-finger pinch (zoom) + twist (Z-axis roll)!
+            return (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIRotationGestureRecognizer)
+                || (gestureRecognizer is UIRotationGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer)
         }
     }
 }

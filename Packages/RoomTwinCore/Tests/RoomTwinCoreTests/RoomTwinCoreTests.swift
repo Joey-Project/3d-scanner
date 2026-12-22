@@ -1217,4 +1217,352 @@ final class RoomTwinCoreTests: XCTestCase {
         // Log-luma contrast keeps shadowed sharpness within 20% of bright sharpness despite 2x luminance drop.
         XCTAssertLessThan(abs(brightScore - shadowScore) / max(1e-4, brightScore), 0.20)
     }
+
+    func testS2RoomLODChangeDetectionAndThreeTierSubmapFallback() throws {
+        // 1. Focus-ROI LOD 0/1/2 assignment & non-rigid anchor isolation
+        let sofa = RoomObjectInstance(
+            id: "sofa", assetId: "a1", name: "沙发", roomId: "living", rigidity: .static, widthMeters: 2.0, heightMeters: 0.85,
+            depthMeters: 0.90)
+        let door = RoomObjectInstance(
+            id: "door", assetId: "a2", name: "入户门", roomId: "living", rigidity: .articulated, widthMeters: 0.90, heightMeters: 2.05,
+            depthMeters: 0.06,
+            swingClearanceMeters: 0.85, swingOpenEnabled: true)
+        let curtain = RoomObjectInstance(
+            id: "curtain", assetId: "a3", name: "窗帘", roomId: "living", rigidity: .soft, widthMeters: 1.8, heightMeters: 2.4,
+            depthMeters: 0.15)
+        let bed = RoomObjectInstance(
+            id: "bed", assetId: "a4", name: "床", roomId: "bedroom", rigidity: .static, widthMeters: 1.8, heightMeters: 0.55,
+            depthMeters: 2.0)
+
+        let lodAssigned = RoomLODManager.assignLODs(
+            instances: [sofa, door, curtain, bed], activeFocusInstanceId: "sofa", activeRoomId: "living")
+        XCTAssertEqual(lodAssigned.first { $0.id == "sofa" }?.focusLOD, .lod0ActiveFocus)
+        XCTAssertEqual(lodAssigned.first { $0.id == "door" }?.focusLOD, .lod1RoomContext)
+        XCTAssertEqual(lodAssigned.first { $0.id == "bed" }?.focusLOD, .lod2Background)
+
+        let rigidAnchors = RoomLODManager.rigidLocalizationAnchors(from: lodAssigned, inRoomId: "living")
+        XCTAssertEqual(rigidAnchors.map(\.id), ["sofa"])  // door (.articulated) & curtain (.soft) strictly excluded!
+
+        // 2. ChangeDetectionEngine flags hinged door rotation as `.markArticulated`
+        let change = try XCTUnwrap(
+            ChangeDetectionEngine.detectChange(previous: door, newPositionWorld: SIMD3(0.05, 0, 0.04), newYawRadians: 0.65)
+        )
+        XCTAssertEqual(change.suggestedChoice, .markArticulated)
+
+        // 3. 3-Tier Submap Registration Fallback Ladder
+        let gt = Transform4DoF(tx: 1.2, ty: 0.0, tz: -0.5, yawRadians: 0.52)
+        let worldPts: [SIMD3<Double>] = [SIMD3(0, 0, 0), SIMD3(2, 0, 0), SIMD3(2, 0, 2), SIMD3(0, 0, 2)]
+        let invYaw = -gt.yawRadians
+        let invRot: (SIMD3<Double>) -> SIMD3<Double> = { p in
+            let d = p - SIMD3(gt.tx, gt.ty, gt.tz)
+            return SIMD3(cos(invYaw) * d.x + sin(invYaw) * d.z, d.y, -sin(invYaw) * d.x + cos(invYaw) * d.z)
+        }
+        let worldAnchors = worldPts.enumerated().map { idx, p in
+            RigidAnchorObservation(anchorId: "w\(idx)", position: p)
+        }
+        // Include 3 static stationary anchors + 1 moved anchor (epochStatus = .moved) + 1 articulated door
+        var submapAnchors = worldPts.prefix(3).enumerated().map { idx, p in
+            RigidAnchorObservation(anchorId: "w\(idx)", position: invRot(p))
+        }
+        submapAnchors.append(RigidAnchorObservation(anchorId: "w3", position: SIMD3(9.0, 0, 9.0), epochStatus: .moved))
+
+        let tier1 = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "sub-2", submapAnchors: submapAnchors, worldAnchors: worldAnchors)
+        XCTAssertEqual(tier1.outcome, .tier1AutoStaticAligned)
+        XCTAssertEqual(tier1.transformWorldFromSubmap.tx, gt.tx, accuracy: 1e-4)
+        XCTAssertEqual(tier1.transformWorldFromSubmap.yawRadians, gt.yawRadians, accuracy: 1e-4)
+
+        // When all anchors were moved, Tier 1 MUST refuse to force merge and safely fall back to Tier 3 Independent Submap!
+        let movedOnly = submapAnchors.map {
+            RigidAnchorObservation(anchorId: $0.anchorId, position: $0.position, epochStatus: .moved)
+        }
+        let tier3 = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "sub-3", submapAnchors: movedOnly, worldAnchors: worldAnchors)
+        XCTAssertEqual(tier3.outcome, .tier3IndependentSubmap)
+
+        // Tier 2 manual 2-point correspondence recovers exact 4-DoF transform
+        let tier2 = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
+            submapId: "sub-3",
+            pickedSubmapPoints: [invRot(worldPts[0]), invRot(worldPts[2])],
+            pickedWorldPoints: [worldPts[0], worldPts[2]]
+        )
+        XCTAssertEqual(tier2.outcome, .tier2HumanAssistedAligned)
+        XCTAssertLessThan(tier2.inlierRMSE, 1e-4)
+    }
+
+    func testS2ProbabilisticLayoutCollisionDoorSwingAndCorridorLTurn() {
+        let room = RoomShellRecord(widthMeters: 3.0, depthMeters: 4.0, heightMeters: 2.6, wallStdMeters: 0.01)
+
+        // Shoe cabinet near wall + coffee table placed right inside cabinet's open door swing sweep (+Z)
+        let cabinet = RoomObjectInstance(
+            id: "cab", assetId: "a1", name: "鞋柜",
+            xMeters: 0.0, zMeters: -1.60,
+            widthMeters: 1.0, heightMeters: 1.0, depthMeters: 0.40,
+            widthStdMeters: 0.01, heightStdMeters: 0.01, depthStdMeters: 0.01,
+            swingClearanceMeters: 0.45, swingOpenEnabled: true
+        )
+        let benchInSwing = RoomObjectInstance(
+            id: "bench", assetId: "a2", name: "换鞋凳",
+            xMeters: 0.0, zMeters: -1.05,  // Solid bodies have 15cm gap, but inside cabinet's 45cm door swing!
+            widthMeters: 0.80, heightMeters: 0.45, depthMeters: 0.35,
+            widthStdMeters: 0.01, heightStdMeters: 0.01, depthStdMeters: 0.01
+        )
+        let reports = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [cabinet, benchInSwing])
+        // Inner bounds don't collide, but Outer bound + door swing sweep overlaps -> marginalNeedsRemeasure!
+        XCTAssertEqual(reports["cab"]?.status, .marginalNeedsRemeasure)
+
+        // Moving bench 60cm further back clears swing sweep -> pass!
+        var benchClear = benchInSwing
+        benchClear.zMeters = -0.35
+        let clearReports = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [cabinet, benchClear])
+        XCTAssertEqual(clearReports["cab"]?.status, .pass)
+        XCTAssertEqual(clearReports["bench"]?.status, .pass)
+
+        // Corridor L-Turn Moving Path Check:
+        // Two 1.0m corridors -> exact L_max for width 0.50m is ~1.83m.
+        // 1.50m x 0.50m cabinet passes easily; 2.20m x 0.50m sofa definitely fails!
+        let passTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 1.50, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.01
+        )
+        XCTAssertEqual(passTurn.status, .pass)
+
+        let failTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 2.20, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.01
+        )
+        XCTAssertEqual(failTurn.status, .fail)
+
+        let unknownTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 1.50, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.50, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, hasUnboundedUnknownFace: true
+        )
+        XCTAssertEqual(unknownTurn.status, .blockedByUnknown)
+    }
+
+    func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {
+        // 1. ActiveExperimentPlanner prioritizes unblocking unknown faces first, then ruler/baseline refinement
+        let engine = GeometryEngineBridge()
+        engine.initializeActivePrimitive(centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        let snapUnknown = engine.setFaceHypothesis(face: .backNegZ, hypothesis: .unboundedUnknown)
+        let recsBlocked = ActiveExperimentPlanner.recommend(
+            primitive: snapUnknown, fittedShape: nil, fitDecision: .blockedByUnknown)
+        XCTAssertEqual(recsBlocked.first?.kind, .confirmWallFlushOrBackFace)
+
+        let snapFlush = engine.setFaceHypothesis(face: .backNegZ, hypothesis: .flatDefault)
+        let recsLowBaseline = ActiveExperimentPlanner.recommend(
+            primitive: snapFlush, fittedShape: nil, fitDecision: .marginalNeedsRemeasure)
+        XCTAssertEqual(recsLowBaseline.first?.kind, .applyRulerOrCardScale)
+
+        // 2. RoomGeometryExporter produces valid Wavefront OBJ (vertices + faces) and JSON report
+        let asset = PersonalObjectAsset(
+            name: "玄关鞋柜", rigidity: .articulated, primitive: snapFlush)
+        let assetOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .box, depthObserved: true)
+        XCTAssertTrue(assetOBJ.contains("v "))
+        XCTAssertTrue(assetOBJ.contains("f "))
+
+        let room = RoomShellRecord(widthMeters: 3.5, depthMeters: 4.2, heightMeters: 2.6)
+        let inst = RoomObjectInstance.from(asset: asset, roomId: room.id, x: 0.2, z: -1.5)
+        let roomOBJ = RoomGeometryExporter.exportRoomOBJ(room: room, instances: [inst])
+        XCTAssertTrue(roomOBJ.contains("RoomFloor_"))
+        XCTAssertTrue(roomOBJ.contains("Item_1_"))
+
+        let jsonReport = try RoomGeometryExporter.exportJSONReport(title: "TestReport", instances: [inst])
+        let decoded = try JSONDecoder().decode(ExportedReportSummary.self, from: jsonReport)
+        XCTAssertEqual(decoded.objectCount, 1)
+        XCTAssertEqual(decoded.items.first?.name, "玄关鞋柜")
+
+        // 3. LOD 1 room context overlay emits dashed skeleton segments for same-room objects and culls LOD 2
+        let farInst = RoomObjectInstance(
+            id: "far", assetId: "a", name: "远房床", roomId: "other",
+            widthMeters: 2.0, heightMeters: 0.5, depthMeters: 2.0, focusLOD: .lod2Background)
+        let geom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: nil,
+            roomContextInstances: [inst, farInst],
+            arSessionFromRoomTransform: Transform4DoF(tx: 0.5, ty: 0, tz: -0.2, yawRadians: 0.25)
+        )
+        XCTAssertGreaterThan(geom.lineVertices.count, 40)
+        // Verify Transform4DoF inverse round-trip
+        let tf = Transform4DoF(tx: 1.3, ty: -0.4, tz: 2.1, yawRadians: 0.72)
+        let pt = SIMD3<Double>(0.8, 0.5, -1.7)
+        let back = tf.inverted().apply(to: tf.apply(to: pt))
+        XCTAssertEqual(simd_distance(pt, back), 0.0, accuracy: 1e-9)
+    }
+
+    func testSpecialOpticalSurfaceMirrorGlassDepthFilterAndAnchorExclusion() {
+        // 1. Mirror / Glass Window point filter rejects phantom behind-mirror / outdoor depth returns!
+        var mirrorPoints: [SIMD3<Double>] = []
+        // True mirror frame plane at z = -1.50m (camera at z = 0)
+        for ix in 0..<6 {
+            for iy in 0..<4 {
+                mirrorPoints.append(SIMD3(-0.3 + Double(ix) * 0.12, -0.6 + Double(iy) * 0.4, -1.50))
+            }
+        }
+        // Phantom reflection returns 0.8m–1.4m behind the mirror (z = -2.3m .. -2.9m)
+        for k in 0..<8 {
+            mirrorPoints.append(SIMD3(0.0, -0.2 + Double(k) * 0.08, -2.30 - Double(k) * 0.07))
+        }
+
+        let filtered = OpticalSurfacePointFilter.filterPoints(
+            mirrorPoints,
+            seedWorldPos: SIMD3(0, 0, -1.50),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            opticalKind: .mirror,
+            cameraWorldPos: SIMD3(0, 0, 0)
+        )
+        XCTAssertEqual(filtered.count, 24)
+        XCTAssertTrue(filtered.allSatisfy { abs($0.z - (-1.50)) < 0.06 })
+
+        // 2. Mirrors and Glass Windows are strictly excluded from rigid relocalization anchors even when `.static`!
+        let wall = RoomObjectInstance(
+            id: "wall-cab", assetId: "a1", name: "书柜", roomId: "r1", rigidity: .static, surfaceOpticalKind: .standard,
+            widthMeters: 1.0, heightMeters: 2.0, depthMeters: 0.35)
+        let mirror = RoomObjectInstance(
+            id: "mirror", assetId: "a2", name: "穿衣镜", roomId: "r1", rigidity: .static, surfaceOpticalKind: .mirror,
+            widthMeters: 0.6, heightMeters: 1.7, depthMeters: 0.03)
+        let window = RoomObjectInstance(
+            id: "win", assetId: "a3", name: "落地窗", roomId: "r1", rigidity: .static, surfaceOpticalKind: .glassWindow,
+            widthMeters: 2.2, heightMeters: 2.4, depthMeters: 0.05)
+
+        let anchors = RoomLODManager.rigidLocalizationAnchors(from: [wall, mirror, window], inRoomId: "r1")
+        XCTAssertEqual(anchors.map(\.id), ["wall-cab"])
+
+        // 3. Mirror planar overlay emits extra specular reflection diagonal strokes
+        let engine = GeometryEngineBridge()
+        let fit = engine.fitMultiShape(
+            worldPoints: filtered,
+            seedWorldPos: SIMD3(0, 0, -1.50),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 0, 0)
+        )
+        let stdGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: fit.boxState, fittedShape: fit, showUncertaintyShell: false, surfaceOpticalKind: .standard)
+        let mirrorGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: fit.boxState, fittedShape: fit, showUncertaintyShell: false, surfaceOpticalKind: .mirror)
+        XCTAssertGreaterThan(mirrorGeom.overlayUnoccludedLineVertices.count, stdGeom.overlayUnoccludedLineVertices.count)
+
+        // 4. Full-Room Shell Wireframe & Independent AR Placement Ghost render even when active `primitive` is nil!
+        let shell = RoomShellOverlayPreview(
+            centerXZ: SIMD2<Float>(0, -1.5), floorY: 0, widthMeters: 3.6, depthMeters: 4.4, heightMeters: 2.6,
+            openingPositionsWorld: [SIMD3<Float>(0, 1.0, -3.7)])
+        let ghost = ARPlacementGhostState(
+            baseCenterWorld: SIMD3<Float>(0.2, 0, -1.4),
+            widthMeters: 1.2, heightMeters: 1.05, depthMeters: 0.38,
+            yawRadians: 0.35, isAnchored: true, collisionStatus: .pass,
+            swingClearanceMeters: 0.42, showSwingArc: true, slotWidthMeters: 1.30)
+        let roomAndPlacementGeom = PrimitiveOverlayGeometryBuilder.build(
+            primitive: nil,
+            roomShellPreview: shell,
+            arPlacementGhost: ghost
+        )
+        XCTAssertGreaterThan(roomAndPlacementGeom.overlayUnoccludedLineVertices.count, 80)
+        XCTAssertEqual(roomAndPlacementGeom.pointVertices.count, 1)  // Opening beacon point
+    }
+
+    func testManhattanYawOnLShapedCabinetAndConcaveUShapedCorridorFootprint() throws {
+        // 1. L-shaped partial scan of a shoe cabinet rotated by 32° (only Front + Left side scanned!).
+        // Old XZ PCA tilted diagonally (~35°) and misclassified as Freeform; Manhattan 90° fit must recover Box & true dimensions!
+        let trueYaw = 32.0 * Double.pi / 180.0
+        let c = cos(trueYaw), s = sin(trueYaw)
+        let center = SIMD3<Double>(0.0, 0.5, -1.6)
+        func toW(_ lx: Double, _ ly: Double, _ lz: Double) -> SIMD3<Double> {
+            center + SIMD3(c * lx + s * lz, ly, -s * lx + c * lz)
+        }
+        var lPts: [SIMD3<Double>] = []
+        let w = 0.86, h = 1.05, d = 0.38
+        // Front face (+Z = +d/2)
+        for ix in 0..<10 {
+            for iy in 0..<8 {
+                let lx = -w * 0.5 + (Double(ix) / 9.0) * w
+                let ly = -h * 0.5 + (Double(iy) / 7.0) * h
+                lPts.append(toW(lx, ly, d * 0.5))
+            }
+        }
+        // Left face (-X = -w/2)
+        for iz in 0..<6 {
+            for iy in 0..<8 {
+                let lz = -d * 0.5 + (Double(iz) / 5.0) * d
+                let ly = -h * 0.5 + (Double(iy) / 7.0) * h
+                lPts.append(toW(-w * 0.5, ly, lz))
+            }
+        }
+        // Top face (with a tiny clutter bump on top)
+        for ix in 0..<6 {
+            for iz in 0..<4 {
+                let lx = -w * 0.5 + (Double(ix) / 5.0) * w
+                let lz = -d * 0.5 + (Double(iz) / 3.0) * d
+                lPts.append(toW(lx, h * 0.5, lz))
+            }
+        }
+        let engine = GeometryEngineBridge()
+        let fit = engine.fitMultiShape(
+            worldPoints: lPts,
+            seedWorldPos: toW(0, 0, d * 0.5),
+            seedNormalWorld: SIMD3(s, 0, c),
+            requestedKind: .auto,
+            cameraWorldPos: toW(-0.6, 0.2, 1.4)
+        )
+        XCTAssertEqual(fit.detectedKind, .box)
+        let dims = [fit.widthMeters, fit.depthMeters].sorted()
+        XCTAssertEqual(dims[0], 0.38, accuracy: 0.04)
+        XCTAssertEqual(dims[1], 0.86, accuracy: 0.04)
+
+        // 2. Concave U-shaped ("凹字形") corridor footprint extraction & polygon collision check!
+        // Corridor spans x in [-2.5, 2.5], z in [-2.0, 2.0], EXCEPT middle cutout x in [-1.0, 1.0], z in [-0.2, 2.0] is solid wall!
+        var floorPts: [SIMD3<Double>] = []
+        var wallPts: [SIMD3<Double>] = []
+        for ix in 0..<50 {
+            let x = -2.5 + Double(ix) * 0.10
+            for iz in 0..<40 {
+                let z = -2.0 + Double(iz) * 0.10
+                let inCutout = (x > -1.0 && x < 1.0 && z > -0.2)
+                if !inCutout {
+                    floorPts.append(SIMD3(x, 0.0, z))
+                }
+            }
+        }
+        wallPts.append(contentsOf: [SIMD3(-2.5, 2.5, -2.0), SIMD3(2.5, 2.5, 2.0)])
+
+        let extracted = try XCTUnwrap(
+            RoomFootprintExtractor.extract(
+                floorPointsWorld: floorPts,
+                wallPointsWorld: wallPts,
+                allYsWorld: [0.0, 2.55],
+                style: .orthogonalPolygon
+            )
+        )
+        // Must have >= 6 vertices for a concave U-shape (NOT collapsed to a 4-vertex rectangle!)
+        XCTAssertGreaterThanOrEqual(extracted.polygonRoomXZ.count, 6)
+
+        let room = RoomShellRecord(
+            widthMeters: extracted.widthMeters,
+            depthMeters: extracted.depthMeters,
+            heightMeters: extracted.heightMeters,
+            footprintPolygon: extracted.polygonRoomXZ,
+            footprintStyle: .orthogonalPolygon,
+            openings: [
+                RoomOpeningRecord(kind: .doorway, label: "入户门", startX: -2.5, startZ: 0.5, endX: -2.5, endZ: 1.4)
+            ]
+        )
+        // Furniture inside the left corridor arm (x = -1.75, z = 0.8) -> PASS!
+        let insideArm = RoomObjectInstance(
+            id: "arm", assetId: "a1", name: "鞋柜", xMeters: -1.75, zMeters: 0.8,
+            widthMeters: 0.6, heightMeters: 1.0, depthMeters: 0.35)
+        // Furniture placed inside the concave U cutout (x = 0.0, z = 1.0) -> MUST FAIL!
+        let insideCutout = RoomObjectInstance(
+            id: "cutout", assetId: "a2", name: "非法穿墙柜", xMeters: 0.0, zMeters: 1.0,
+            widthMeters: 0.6, heightMeters: 1.0, depthMeters: 0.35)
+        let reports = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [insideArm, insideCutout])
+        XCTAssertEqual(reports["arm"]?.status, .pass)
+        XCTAssertEqual(reports["cutout"]?.status, .fail)
+
+        // Room OBJ export includes actual polygon walls and marked opening
+        let obj = RoomGeometryExporter.exportRoomOBJ(room: room, instances: [insideArm])
+        XCTAssertTrue(obj.contains("RoomWall_6"))
+        XCTAssertTrue(obj.contains("Opening_1_"))
+    }
 }

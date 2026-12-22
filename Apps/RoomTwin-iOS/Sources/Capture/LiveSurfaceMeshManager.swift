@@ -30,6 +30,28 @@ public struct BrushStrokeRecord: Sendable {
     public var isErase: Bool
 }
 
+/// Real scanned LiDAR surface triangle mesh for an object (preserves true 3D surface relief / tabletop items).
+public struct RealScannedTriangleMesh: Sendable {
+    public var localVertices: [SIMD3<Float>]
+    public var worldVertices: [SIMD3<Float>]
+    public var normals: [SIMD3<Float>]
+    public var indices: [UInt32]
+
+    public init(
+        localVertices: [SIMD3<Float>] = [],
+        worldVertices: [SIMD3<Float>] = [],
+        normals: [SIMD3<Float>] = [],
+        indices: [UInt32] = []
+    ) {
+        self.localVertices = localVertices
+        self.worldVertices = worldVertices
+        self.normals = normals
+        self.indices = indices
+    }
+
+    public var isEmpty: Bool { indices.count < 3 }
+}
+
 /// Manages real-time ARKit LiDAR Scene Reconstruction meshes (`ARMeshAnchor`) and Simulator demo meshes.
 /// Supports three intuitive scoping methods without fixed-radius single-point cutoffs:
 /// 1. Brush Paint (default): hold to spray-paint any real surface (full 2m door, 3 sides of a shoe cabinet, or a cylinder).
@@ -163,25 +185,121 @@ public final class LiveSurfaceMeshManager {
         }
     }
 
-    /// Collects all real mesh surface points currently painted by the user's brush (unlimited span — handles full 2m doors & cabinets!).
-    public func collectBrushPaintedPoints() -> [SIMD3<Double>] {
+    /// Collects all real mesh surface points currently painted by the user's brush.
+    /// When `excludeBackgroundWallAndFloor` is true (default for 3D furniture like cabinets against walls),
+    /// automatically detects room-scale background walls & floor continuing outside the painted object
+    /// and strips stray wall/floor brush bleed BEFORE box fitting!
+    public func collectBrushPaintedPoints(excludeBackgroundWallAndFloor: Bool = true) -> [SIMD3<Double>] {
         guard !paintedVoxels.isEmpty, !chunks.isEmpty else { return [] }
-        var out: [SIMD3<Double>] = []
-        out.reserveCapacity(900)
+
+        var rawPoints: [(pos: SIMD3<Float>, normal: SIMD3<Float>)] = []
+        rawPoints.reserveCapacity(1400)
+        var minPainted = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var maxPainted = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
 
         for chunk in chunks.values {
             for (tIdx, tri) in chunk.triangles.enumerated() {
                 let fc = chunk.faceCentroids[tIdx]
                 guard isPointPainted(fc) else { continue }
+                let n = chunk.faceNormals[tIdx]
                 let p0 = chunk.vertices[tri.0]
-                out.append(SIMD3<Double>(Double(p0.x), Double(p0.y), Double(p0.z)))
-                if out.count < 1600 {
+                rawPoints.append((p0, n))
+                minPainted = simd_min(minPainted, p0)
+                maxPainted = simd_max(maxPainted, p0)
+                if rawPoints.count < 1800 {
                     let p1 = chunk.vertices[tri.1]
-                    out.append(SIMD3<Double>(Double(p1.x), Double(p1.y), Double(p1.z)))
+                    rawPoints.append((p1, n))
                 }
             }
         }
-        return Self.downsamplePoints(out, maxCount: 950)
+        guard !rawPoints.isEmpty else { return [] }
+
+        if !excludeBackgroundWallAndFloor || rawPoints.count < 30 {
+            return Self.downsamplePoints(
+                rawPoints.map { SIMD3<Double>(Double($0.pos.x), Double($0.pos.y), Double($0.pos.z)) },
+                maxCount: 950
+            )
+        }
+
+        // 1. Estimate true room floor elevation near painted object to strip stray floor bleed (< +2.5cm)
+        let centerPainted = (minPainted + maxPainted) * 0.5
+        let floorY = estimateNearestFloorY(near: centerPainted)
+
+        // 2. Detect large room-scale background wall planes that continue far OUTSIDE the painted selection!
+        // Any vertical plane with >= 60 unpainted triangles extending > 0.45m outside the painted box is a room wall.
+        struct WallPlane {
+            let normal: SIMD3<Float>
+            let d: Float  // dot(n, p)
+        }
+        var unpaintedWallSamples: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
+        for chunk in chunks.values {
+            if simd_distance(chunk.boundsCenter, centerPainted) > 3.5 + chunk.boundsRadius { continue }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let n = chunk.faceNormals[tIdx]
+                guard abs(n.y) < 0.25 else { continue }
+                let fc = chunk.faceCentroids[tIdx]
+                if isPointPainted(fc) { continue }
+                let outsideBox =
+                    fc.x < minPainted.x - 0.12 || fc.x > maxPainted.x + 0.12
+                    || fc.y > maxPainted.y + 0.18
+                    || fc.z < minPainted.z - 0.12 || fc.z > maxPainted.z + 0.12
+                if outsideBox && simd_distance(fc, centerPainted) < 3.2 {
+                    unpaintedWallSamples.append((fc, simd_normalize(SIMD3<Float>(n.x, 0, n.z))))
+                }
+            }
+        }
+
+        // Bucket unpainted background wall samples by (angleBin 15°, offsetBin 8cm)
+        var wallBuckets: [Int: (nSum: SIMD3<Float>, dSum: Float, count: Int)] = [:]
+        for s in unpaintedWallSamples {
+            var n = s.n
+            // Canonicalize normal hemisphere so +n and -n map to same wall plane
+            if n.x < 0 || (abs(n.x) < 1e-4 && n.z < 0) { n = -n }
+            let ang = atan2(n.z, n.x)  // [-pi/2, pi/2]
+            let angBin = Int(floor((ang + Float.pi * 0.5) / (Float.pi / 12.0)))
+            let d = simd_dot(n, s.p)
+            let dBin = Int(floor(d / 0.08))
+            let key = angBin * 10000 + dBin
+            var cur = wallBuckets[key] ?? (SIMD3<Float>.zero, 0, 0)
+            cur.nSum += n
+            cur.dSum += d
+            cur.count += 1
+            wallBuckets[key] = cur
+        }
+        let backgroundWalls: [WallPlane] = wallBuckets.values.compactMap { b in
+            guard b.count >= 45, simd_length(b.nSum) > 1e-3 else { return nil }
+            let n = simd_normalize(b.nSum)
+            return WallPlane(normal: n, d: b.dSum / Float(b.count))
+        }
+
+        // Filter out stray painted floor triangles & background wall bleed triangles
+        var filtered: [SIMD3<Double>] = []
+        filtered.reserveCapacity(rawPoints.count)
+        for item in rawPoints {
+            if let fy = floorY, item.normal.y > 0.85, item.pos.y < fy + 0.028 {
+                continue
+            }
+            var onBackgroundWall = false
+            if abs(item.normal.y) < 0.35 {
+                let pn = simd_normalize(SIMD3<Float>(item.normal.x, 0, item.normal.z))
+                for wall in backgroundWalls {
+                    if abs(simd_dot(pn, wall.normal)) > 0.90 && abs(simd_dot(wall.normal, item.pos) - wall.d) < 0.045 {
+                        onBackgroundWall = true
+                        break
+                    }
+                }
+            }
+            if !onBackgroundWall {
+                filtered.append(SIMD3<Double>(Double(item.pos.x), Double(item.pos.y), Double(item.pos.z)))
+            }
+        }
+
+        // Safety guard: never drop everything if user explicitly painted a flat wall/door
+        let finalPts =
+            filtered.count >= 24
+            ? filtered
+            : rawPoints.map { SIMD3<Double>(Double($0.pos.x), Double($0.pos.y), Double($0.pos.z)) }
+        return Self.downsamplePoints(finalPts, maxCount: 950)
     }
 
     /// Collects all real mesh surface points strictly inside a 2-corner or 3-corner user-defined prism
@@ -336,6 +454,223 @@ public final class LiveSurfaceMeshManager {
         return segs
     }
 
+    /// Extracts the real LiDAR triangle mesh for the scoped object (preserving genuine 3D surface relief & tabletop items!).
+    public func extractSelectedObjectTriangleMesh(
+        corners: [SIMD3<Float>],
+        useBrushSelection: Bool,
+        centerWorld: SIMD3<Float>,
+        yawRadians: Float
+    ) -> RealScannedTriangleMesh {
+        var localVerts: [SIMD3<Float>] = []
+        var worldVerts: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        let maxTris = 2800
+
+        let c = cos(-yawRadians)
+        let s = sin(-yawRadians)
+        func toLocal(_ pW: SIMD3<Float>) -> SIMD3<Float> {
+            let d = pW - centerWorld
+            return SIMD3<Float>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z)
+        }
+        func normToLocal(_ nW: SIMD3<Float>) -> SIMD3<Float> {
+            simd_normalize(SIMD3<Float>(c * nW.x + s * nW.z, nW.y, -s * nW.x + c * nW.z))
+        }
+
+        var triCount = 0
+        outer: for chunk in chunks.values {
+            for (tIdx, tri) in chunk.triangles.enumerated() {
+                if triCount >= maxTris { break outer }
+                let fc = chunk.faceCentroids[tIdx]
+                let included: Bool
+                if useBrushSelection {
+                    included = isPointPainted(fc)
+                } else if corners.count >= 2 {
+                    let minC = corners.reduce(SIMD3<Float>(repeating: .greatestFiniteMagnitude), simd_min) - SIMD3<Float>(repeating: 0.35)
+                    let maxC = corners.reduce(SIMD3<Float>(repeating: -.greatestFiniteMagnitude), simd_max) + SIMD3<Float>(repeating: 0.35)
+                    included =
+                        fc.x >= minC.x && fc.x <= maxC.x && fc.y >= minC.y && fc.y <= maxC.y && fc.z >= minC.z && fc.z <= maxC.z
+                } else {
+                    included = false
+                }
+                guard included else { continue }
+
+                let p0 = chunk.vertices[tri.0]
+                let p1 = chunk.vertices[tri.1]
+                let p2 = chunk.vertices[tri.2]
+                let nLocal = normToLocal(chunk.faceNormals[tIdx])
+                let baseIdx = UInt32(localVerts.count)
+
+                worldVerts.append(p0)
+                worldVerts.append(p1)
+                worldVerts.append(p2)
+                localVerts.append(toLocal(p0))
+                localVerts.append(toLocal(p1))
+                localVerts.append(toLocal(p2))
+                normals.append(nLocal)
+                normals.append(nLocal)
+                normals.append(nLocal)
+                indices.append(baseIdx)
+                indices.append(baseIdx + 1)
+                indices.append(baseIdx + 2)
+                triCount += 1
+            }
+        }
+        return RealScannedTriangleMesh(
+            localVertices: localVerts,
+            worldVertices: worldVerts,
+            normals: normals,
+            indices: indices
+        )
+    }
+
+    /// Extracts true non-rectangular room footprint polygon (L-shaped, U-shaped / 凹字形, or curved) from live LiDAR triangles!
+    public func extractRoomFootprint(style: RoomFootprintStyle) -> ExtractedRoomFootprint? {
+        var floorPts: [SIMD3<Double>] = []
+        var wallPts: [SIMD3<Double>] = []
+        var wallNormals: [SIMD3<Double>] = []
+        var allYs: [Double] = []
+        floorPts.reserveCapacity(1500)
+        wallPts.reserveCapacity(1500)
+        wallNormals.reserveCapacity(1500)
+
+        for chunk in chunks.values {
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let c = chunk.faceCentroids[tIdx]
+                let n = chunk.faceNormals[tIdx]
+                let pD = SIMD3<Double>(Double(c.x), Double(c.y), Double(c.z))
+                allYs.append(pD.y)
+                if n.y > 0.78 {
+                    floorPts.append(pD)
+                } else if abs(n.y) < 0.35 {
+                    wallPts.append(pD)
+                    wallNormals.append(SIMD3<Double>(Double(n.x), Double(n.y), Double(n.z)))
+                }
+            }
+        }
+        return RoomFootprintExtractor.extract(
+            floorPointsWorld: floorPts,
+            wallPointsWorld: wallPts,
+            wallNormalsWorld: wallNormals,
+            allYsWorld: allYs,
+            style: style
+        )
+    }
+
+    /// Finds the true lowest horizontal floor surface elevation near `nearWorldPos` (ignoring elevated tabletops/shelves).
+    public func estimateNearestFloorY(near nearWorldPos: SIMD3<Float>) -> Float? {
+        var floorYs: [Float] = []
+        floorYs.reserveCapacity(512)
+        for chunk in chunks.values {
+            if simd_distance(chunk.boundsCenter, nearWorldPos) > 4.5 + chunk.boundsRadius { continue }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let n = chunk.faceNormals[tIdx]
+                guard n.y > 0.85 else { continue }
+                let c = chunk.faceCentroids[tIdx]
+                if hypot(c.x - nearWorldPos.x, c.z - nearWorldPos.z) <= 3.5 {
+                    floorYs.append(c.y)
+                }
+            }
+        }
+        guard floorYs.count >= 6 else { return nil }
+        floorYs.sort()
+        // 10th percentile robustly selects the true room floor even when tables/desks are nearby!
+        let idx = min(floorYs.count - 1, max(0, Int(Double(floorYs.count - 1) * 0.10)))
+        return floorYs[idx]
+    }
+
+    /// Infers true doorway lintel (门头过梁) or window sill/header height directly from the vertical LiDAR wall slice
+    /// between `startXZ` and `endXZ`, returning `heightObserved = false` if the upper wall hasn't been scanned yet!
+    public func detectOpeningHeightFromWallSlice(
+        kind: RoomOpeningKind,
+        startWorld: SIMD3<Float>,
+        endWorld: SIMD3<Float>,
+        floorY: Float,
+        ceilingY: Float,
+        referencePointY: Float
+    ) -> (baseY: Float, heightMeters: Float, heightObserved: Bool) {
+        let span = SIMD3<Float>(endWorld.x - startWorld.x, 0, endWorld.z - startWorld.z)
+        let width = simd_length(span)
+        guard width >= 0.18 else {
+            return (floorY, kind == .doorway ? 2.05 : 1.20, false)
+        }
+        let uAxis = span / width
+        let nAxis = SIMD3<Float>(-uAxis.z, 0, uAxis.x)
+        let midXZ = SIMD3<Float>((startWorld.x + endWorld.x) * 0.5, floorY, (startWorld.z + endWorld.z) * 0.5)
+
+        let maxH = max(2.2, min(4.0, ceilingY - floorY))
+        let binStep: Float = 0.05
+        let numBins = max(10, Int(ceil(maxH / binStep)))
+        var wallBinCounts = [Int](repeating: 0, count: numBins)
+        var maxScannedYRel: Float = 0
+
+        for chunk in chunks.values {
+            if hypot(chunk.boundsCenter.x - midXZ.x, chunk.boundsCenter.z - midXZ.z) > width + chunk.boundsRadius + 0.6 {
+                continue
+            }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let fc = chunk.faceCentroids[tIdx]
+                let rel = SIMD3<Float>(fc.x - startWorld.x, fc.y - floorY, fc.z - startWorld.z)
+                let u = simd_dot(SIMD3<Float>(rel.x, 0, rel.z), uAxis)
+                if u < width * 0.16 || u > width * 0.84 { continue }
+                let nDist = abs(simd_dot(SIMD3<Float>(rel.x, 0, rel.z), nAxis))
+                if nDist > 0.16 { continue }
+                if rel.y > maxScannedYRel { maxScannedYRel = rel.y }
+
+                // Count vertical wall triangles aligned with the opening wall plane
+                let fn = chunk.faceNormals[tIdx]
+                guard abs(fn.y) < 0.35 else { continue }
+                let hBin = Int(floor(rel.y / binStep))
+                if hBin >= 0 && hBin < numBins {
+                    wallBinCounts[hBin] += 1
+                }
+            }
+        }
+
+        if kind == .doorway {
+            // Search upward from 1.55m for the real doorway lintel (first wall band reappearing across the doorway span)
+            let startBin = min(numBins - 1, Int(floor(1.55 / binStep)))
+            for b in startBin..<numBins {
+                let localDensity = wallBinCounts[b] + (b + 1 < numBins ? wallBinCounts[b + 1] : 0)
+                if localDensity >= 3 {
+                    let lintelH = Float(b) * binStep
+                    return (floorY, max(1.65, min(maxH, lintelH)), true)
+                }
+            }
+            // If ceiling above 2.3m was scanned cleanly without lintel -> ceiling-height passage!
+            if maxScannedYRel >= maxH - 0.15 && maxH >= 2.15 {
+                return (floorY, maxH, true)
+            }
+            // Upper wall not scanned yet -> report assumed fallback height so AR draws dashed top bar & asks user to look up!
+            return (floorY, min(maxH, 2.05), false)
+        } else {
+            // Window: search down from referenceY for solid sill wall and up for solid header wall
+            let refRel = max(0.3, min(maxH - 0.2, referencePointY - floorY))
+            let refBin = min(numBins - 1, max(1, Int(floor(refRel / binStep))))
+
+            var foundSillRel: Float?
+            for b in stride(from: refBin - 1, through: 0, by: -1) {
+                if wallBinCounts[b] >= 2 {
+                    foundSillRel = Float(b + 1) * binStep
+                    break
+                }
+            }
+            var foundHeaderRel: Float?
+            for b in (refBin + 2)..<numBins {
+                if wallBinCounts[b] >= 2 {
+                    foundHeaderRel = Float(b) * binStep
+                    break
+                }
+            }
+            if let sill = foundSillRel, let hdr = foundHeaderRel, hdr - sill >= 0.35 {
+                return (floorY + sill, hdr - sill, true)
+            }
+            let estBase = floorY + (foundSillRel ?? max(0.65, refRel - 0.45))
+            let estH = min(maxH - (estBase - floorY), max(0.50, (foundHeaderRel ?? (estBase - floorY + 1.20)) - (estBase - floorY)))
+            return (estBase, estH, false)
+        }
+    }
+
     private func collectWorldAABBPoints(minP: SIMD3<Float>, maxP: SIMD3<Float>) -> [SIMD3<Double>] {
         var out: [SIMD3<Double>] = []
         for chunk in chunks.values {
@@ -377,6 +712,107 @@ public final class LiveSurfaceMeshManager {
             out.append(pts[i])
         }
         return out
+    }
+
+    /// Estimates real room shell dimensions (width, depth, height, floorY, centerXZ) from live LiDAR `ARMeshAnchor` triangles.
+    public func estimateRoomShellFromMesh() -> (width: Double, depth: Double, height: Double, floorY: Double, centerXZ: SIMD2<Double>)? {
+        var wallXs: [Double] = []
+        var wallZs: [Double] = []
+        var floorYs: [Double] = []
+        var allYs: [Double] = []
+
+        for chunk in chunks.values {
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let c = chunk.faceCentroids[tIdx]
+                let n = chunk.faceNormals[tIdx]
+                allYs.append(Double(c.y))
+                if abs(n.y) > 0.85 {
+                    floorYs.append(Double(c.y))
+                } else if abs(n.y) < 0.35 {
+                    wallXs.append(Double(c.x))
+                    wallZs.append(Double(c.z))
+                }
+            }
+        }
+
+        guard wallXs.count >= 12, wallZs.count >= 12, !allYs.isEmpty else {
+            return nil
+        }
+
+        wallXs.sort()
+        wallZs.sort()
+        allYs.sort()
+        floorYs.sort()
+
+        func pct(_ arr: [Double], _ p: Double) -> Double {
+            guard !arr.isEmpty else { return 0 }
+            let idx = min(arr.count - 1, max(0, Int(Double(arr.count - 1) * p)))
+            return arr[idx]
+        }
+
+        let minX = pct(wallXs, 0.02)
+        let maxX = pct(wallXs, 0.98)
+        let minZ = pct(wallZs, 0.02)
+        let maxZ = pct(wallZs, 0.98)
+        let floorY = floorYs.isEmpty ? pct(allYs, 0.05) : pct(floorYs, 0.15)
+        let ceilY = pct(allYs, 0.98)
+
+        let width = max(1.2, min(12.0, maxX - minX))
+        let depth = max(1.2, min(12.0, maxZ - minZ))
+        let height = max(2.0, min(4.2, ceilY - floorY))
+        return (
+            width: width, depth: depth, height: height, floorY: floorY, centerXZ: SIMD2<Double>((minX + maxX) * 0.5, (minZ + maxZ) * 0.5)
+        )
+    }
+
+    /// Checks whether a placed furniture OBB at `baseCenter` (floor/surface contact center) collides with
+    /// real scanned LiDAR walls or existing objects (ignoring the flat floor slab under the base!).
+    public func checkOBBCollisionWithLiveMesh(
+        baseCenter: SIMD3<Float>,
+        widthMeters: Float,
+        heightMeters: Float,
+        depthMeters: Float,
+        yawRadians: Float,
+        marginMeters: Float = 0.04
+    ) -> (status: FitDecisionStatus, collidingPointCount: Int) {
+        let c = cos(yawRadians)
+        let s = sin(yawRadians)
+        let axX = SIMD3<Float>(c, 0, -s)
+        let axZ = SIMD3<Float>(s, 0, c)
+        let hw = max(0.03, widthMeters * 0.5)
+        let hd = max(0.03, depthMeters * 0.5)
+        let boundRadius = hypot(hw + marginMeters, hd + marginMeters) + heightMeters
+
+        var hardHits = 0
+        var nearHits = 0
+
+        for chunk in chunks.values {
+            let chunkCenter = chunk.boundsCenter
+            if simd_distance(chunkCenter, baseCenter + SIMD3<Float>(0, heightMeters * 0.5, 0)) > boundRadius + chunk.boundsRadius {
+                continue
+            }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let fc = chunk.faceCentroids[tIdx]
+                let dy = fc.y - baseCenter.y
+                if dy < 0.06 || dy > heightMeters - 0.02 { continue }
+                let rel = fc - baseCenter
+                let lx = abs(simd_dot(rel, axX))
+                let lz = abs(simd_dot(rel, axZ))
+                if lx < hw - 0.015 && lz < hd - 0.015 {
+                    hardHits += 1
+                    if hardHits >= 8 { return (.fail, hardHits) }
+                } else if lx < hw + marginMeters && lz < hd + marginMeters {
+                    nearHits += 1
+                }
+            }
+        }
+        if hardHits >= 3 {
+            return (.fail, hardHits)
+        }
+        if nearHits >= 6 {
+            return (.marginalNeedsRemeasure, nearHits)
+        }
+        return (.pass, 0)
     }
 
     public func upsert(meshAnchors: [ARMeshAnchor]) {
