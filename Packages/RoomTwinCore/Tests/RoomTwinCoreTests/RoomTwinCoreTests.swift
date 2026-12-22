@@ -869,6 +869,40 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(sqRefit45.widthMeters, 0.590, accuracy: 0.010)
         XCTAssertEqual(sqRefit45.depthMeters, 0.600, accuracy: 0.010)
+
+        // 12. Repeated empty-observation FP64 solves must keep BOTH width AND std strictly idempotent (no recursive inflation)!
+        let repEngine = GeometryEngineBridge()
+        repEngine.initializeActivePrimitive(
+            centerWorld: SIMD3(0, 0, -1.2), yawRadians: 0, extentsMeters: SIMD3(0.60, 0.80, 0.40))
+        let repScale = [FactorGraphScaleInput(measuredScale: 1.04, relativeStdDev: 0.02, provenanceRootHash: 901)]
+        let rep1 = repEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: repScale)
+        var repLast = rep1
+        for _ in 0..<5 {
+            repLast = repEngine.refineFactorGraphFP64(faceObservations: [], lengthObservations: [], scaleObservations: repScale)
+        }
+        XCTAssertEqual(repLast.widthMeters, rep1.widthMeters, accuracy: 1e-6)
+        XCTAssertEqual(repLast.widthStdMeters, rep1.widthStdMeters, accuracy: 1e-6)
+
+        // 13. Side-profile flatness after 1.04x ruler calibration must evaluate samples in the calibrated frame (0mm RMS)!
+        _ = sqEngine.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.002, provenanceRootHash: 902)
+        let flatCal = sqEngine.evaluateFaceFlatness(face: .frontPosZ, worldPoints: sqPts)
+        XCTAssertGreaterThan(flatCal.sampleCount, 10)
+        XCTAssertLessThan(flatCal.rmsMeters, 0.002)
+        XCTAssertFalse(flatCal.hasSignificantBump)
+
+        // 14. Single-plane points requested as Box or Freeform must NOT fabricate observed depth (rawDepthSpan == 0)!
+        for reqKind in [FittedShapeKind.box, FittedShapeKind.freeform] {
+            let singleEng = GeometryEngineBridge()
+            let singleFit = singleEng.fitMultiShape(
+                worldPoints: planePts,
+                seedWorldPos: SIMD3(0, 0, -1.20),
+                seedNormalWorld: SIMD3(0, 0, 1),
+                requestedKind: reqKind,
+                cameraWorldPos: cam
+            )
+            XCTAssertFalse(singleFit.depthObserved)
+            XCTAssertTrue(singleFit.hasUnboundedUnknownFace)
+        }
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

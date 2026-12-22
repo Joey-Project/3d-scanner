@@ -84,6 +84,9 @@ struct FaceAccumulator {
     double minStdFloor = 0.0015; // LiDAR+RGB single-object floor without ruler
     bool userAuthoredHypothesis = false;
     double userTrimOffset = 0.0;
+    bool hasFP64Baseline = false;
+    double fp64BaselineInfo = 1.0 / (0.045 * 0.045);
+    double fp64BaselineScale = 1.0;
 
     double stdDev() const {
         const double raw = 1.0 / std::sqrt(std::max(information, 1e-6));
@@ -493,6 +496,7 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
                 f.information = totalInfo;
             }
             f.observationCount += 1;
+            f.hasFP64Baseline = false;
         }
     }
 
@@ -519,6 +523,8 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::applyManualDimension(int32_t axis, do
     // Replace precision alongside the value so a less-precise replacement never inherits an earlier tighter floor.
     posFace.information = infoEach;
     negFace.information = infoEach;
+    posFace.hasFP64Baseline = false;
+    negFace.hasFP64Baseline = false;
     posFace.minStdFloor = stdEach;
     negFace.minStdFloor = stdEach;
     posFace.observability = FaceObservabilityCode::UserMeasured;
@@ -746,6 +752,21 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
     const double zMax = impl_->faces[4].coordinate;
     const double zMin = impl_->faces[5].coordinate;
     const double planeCoord = impl_->faces[idx].coordinate;
+    const double midX = 0.5 * (xMin + xMax);
+    const double midY = 0.5 * (yMin + yMax);
+    const double midZ = 0.5 * (zMin + zMax);
+    const double sx = (impl_->faces[0].observability == FaceObservabilityCode::UserMeasured ||
+                       impl_->faces[1].observability == FaceObservabilityCode::UserMeasured)
+                          ? 1.0
+                          : impl_->appliedScaleFactor;
+    const double sy = (impl_->faces[2].observability == FaceObservabilityCode::UserMeasured ||
+                       impl_->faces[3].observability == FaceObservabilityCode::UserMeasured)
+                          ? 1.0
+                          : impl_->appliedScaleFactor;
+    const double sz = (impl_->faces[4].observability == FaceObservabilityCode::UserMeasured ||
+                       impl_->faces[5].observability == FaceObservabilityCode::UserMeasured)
+                          ? 1.0
+                          : impl_->appliedScaleFactor;
 
     double sumSq = 0.0;
     double maxProtrusion = 0.0;
@@ -756,7 +777,10 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
     constexpr double kSlab = 0.08;
 
     for (int32_t i = 0; i < pointCount; ++i) {
-        const Vec3d lp = impl_->worldToLocal(worldPoints[i]);
+        const Vec3d lpRaw = impl_->worldToLocal(worldPoints[i]);
+        // Transform raw sensor samples into the primitive's calibrated scale frame so ruler calibration
+        // itself is never misreported as a surface protrusion or recess!
+        const Vec3d lp{midX + (lpRaw.x - midX) * sx, midY + (lpRaw.y - midY) * sy, midZ + (lpRaw.z - midZ) * sz};
         bool inFootprint = false;
         double residual = 0.0; // positive = protruding outward, negative = recessed inward
         double minAdjacentDist = 1e9;
@@ -1436,20 +1460,23 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             impl_->faces[i].observationCount = 0;
         }
     }
-    // Check for genuine opposing-surface evidence (front AND back faces observed) so thin 3D solids
-    // (e.g. a 40 mm box with all 6 sides scanned) are never confused with single-surface unobserved-depth scans!
+    // Check for genuine opposing-surface evidence (distinct front AND back faces separated in real un-clamped Z)
+    // so single-plane scans never pass as observed depth even when Box or Freeform is explicitly requested!
+    const double rawDepthSpan = lzMax - lzMin;
     int32_t nearFrontZCount = 0;
     int32_t nearBackZCount = 0;
-    if (boxD >= 0.020) {
-        const double band = std::min(0.012, 0.30 * boxD);
+    if (rawDepthSpan >= 0.020) {
+        const double band = std::min(0.012, 0.30 * rawDepthSpan);
         for (double zVal : lzs) {
-            if (std::abs(zVal - lzMax) <= band)
+            const bool nearFront = std::abs(zVal - lzMax) <= band;
+            const bool nearBack = std::abs(zVal - lzMin) <= band;
+            if (nearFront && !nearBack)
                 nearFrontZCount += 1;
-            if (std::abs(zVal - lzMin) <= band)
+            else if (nearBack && !nearFront)
                 nearBackZCount += 1;
         }
     }
-    const bool hasOpposingDepthFaces = (boxD >= 0.020 && nearFrontZCount >= 6 && nearBackZCount >= 6);
+    const bool hasOpposingDepthFaces = (rawDepthSpan >= 0.020 && nearFrontZCount >= 6 && nearBackZCount >= 6);
     const bool isUnobservedSingleSurface =
         (chosen == ShapeKind::Planar) || (isSinglePlanarSurface && !hasOpposingDepthFaces);
 
@@ -1788,6 +1815,16 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
     }
 
+    // Snapshot baseline face precision before solving so repeated empty-observation FP64 solves
+    // preserve the exact baseline measurement covariance instead of recursively weakening prior information!
+    for (int f = 0; f < 6; ++f) {
+        if (!impl_->faces[f].hasFP64Baseline) {
+            impl_->faces[f].fp64BaselineInfo = std::max(1.0 / (0.045 * 0.045), impl_->faces[f].information);
+            impl_->faces[f].fp64BaselineScale = priorAppliedScale;
+            impl_->faces[f].hasFP64Baseline = true;
+        }
+    }
+
     auto assemble = [&](const double state[7], double H[7][7], double g[7], double& totalCost, int32_t& outliers) {
         for (int i = 0; i < 7; ++i) {
             g[i] = 0.0;
@@ -1819,11 +1856,12 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             }
         };
 
-        // 1. Weak gauge/prior on existing face estimates so unobserved faces remain well-conditioned.
+        // 1. Gauge/prior on baseline face precision (transformed to current scale frame without recursive halving).
         for (int f = 0; f < 6; ++f) {
             double J[7] = {};
             J[f] = 1.0;
-            const double priorInfo = std::max(1.0 / (0.045 * 0.045), impl_->faces[f].information * 0.5);
+            const double scaleRatio = priorAppliedScale / std::max(0.1, impl_->faces[f].fp64BaselineScale);
+            const double priorInfo = std::max(1e-6, impl_->faces[f].fp64BaselineInfo / (scaleRatio * scaleRatio));
             addFactor(J, state[f] - impl_->faces[f].coordinate, priorInfo, 1e6);
         }
         // LiDAR baseline scale prior: ~1.5% relative std anchored to original sensor scale 1.0
@@ -1969,6 +2007,20 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
                 }
             }
             dimCov[r][c] = sum;
+        }
+    }
+
+    // If new face observations arrived in this solve, fold their refined precision into the stored baseline
+    // for those observed faces so future empty-observation re-solves retain the improved accuracy cleanly!
+    bool faceReceivedObs[6] = {};
+    for (int32_t k = 0; k < faceObsCount; ++k) {
+        faceReceivedObs[std::clamp(faceObs[k].faceIndex, 0, 5)] = true;
+    }
+    for (int f = 0; f < 6; ++f) {
+        if (faceReceivedObs[f]) {
+            impl_->faces[f].fp64BaselineInfo = std::max(1.0 / (0.045 * 0.045), 1.0 / std::max(1e-8, cov[f][f]));
+            impl_->faces[f].fp64BaselineScale = priorAppliedScale;
+            impl_->faces[f].hasFP64Baseline = true;
         }
     }
 
