@@ -195,8 +195,18 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var preAlignmentOriginalPoses: [String: (x: Double, y: Double, z: Double, yaw: Double)] = [:]
     private var submapShadowForOriginalId: [String: String] = [:]
     private var relocalizationTargetBySubmapId: [String: String] = [:]
+    private var fallbackSubmapIdBySourceRoomId: [String: String] = [:]
     private var pendingRelocalizationTargetRoomId: String? {
         relocalizationTargetBySubmapId[roomDocument.activeRoomId]
+    }
+    private func fallbackSubmapId(for sourceRoomId: String) -> String {
+        let rootRoomId = relocalizationTargetBySubmapId[sourceRoomId] ?? sourceRoomId
+        if let existing = fallbackSubmapIdBySourceRoomId[rootRoomId] {
+            return existing
+        }
+        let id = "submap-\(sessionId.prefix(6))-\(fallbackSubmapIdBySourceRoomId.count + 1)"
+        fallbackSubmapIdBySourceRoomId[rootRoomId] = id
+        return id
     }
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
@@ -1633,14 +1643,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// Evaluates the 4-state virtual slot fit explicitly against a given primitive (used by Step 3 review sheet).
     public func evaluateSlotFit(
         for primitive: PrimitiveBoxState,
-        targetName: String
+        targetName: String,
+        slotWidthMMOverride: Double? = nil
     ) -> (targetName: String, objectWidthMM: Double, objectStdMM: Double, result: FitAssessmentResult)? {
         guard primitive.initialized else { return nil }
+        let effectiveSlotWidthMM = slotWidthMMOverride ?? slotWidthMM
         let slotStdM = max(0.0005, slotStdMM / 1000.0)
         let objStdM = max(0.0005, primitive.widthStdMeters)
         let cov = sharedScaleCorrelation ? (0.65 * slotStdM * objStdM) : 0.0
         let res = geometryEngine.evaluateClearance1D(
-            slotWidthMeters: slotWidthMM / 1000.0,
+            slotWidthMeters: effectiveSlotWidthMM / 1000.0,
             slotStdMeters: slotStdM,
             objectWidthMeters: primitive.widthMeters,
             objectStdMeters: objStdM,
@@ -2100,7 +2112,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         // that has NOT been aligned to this AR session yet, isolate the newly measured shell into an
         // independent submap rather than rebasing saved objects through an unverified identity transform!
         if !hasEstablishedRoomFloorFrame && hasPreSessionData(inRoomId: roomDocument.activeRoomId) {
-            isolateSessionIntoIndependentSubmap(submapId: "submap-\(sessionId.prefix(6))")
+            isolateSessionIntoIndependentSubmap(submapId: fallbackSubmapId(for: roomDocument.activeRoomId))
         }
         let oldARFromRoom = arFromRoomTransform
         let newARFromRoom = Transform4DoF(
@@ -2280,7 +2292,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
         }
         let res = SubmapRegistrationEngine.attemptTier1AutoAlignment(
-            submapId: "submap-\(sessionId.prefix(6))",
+            submapId: fallbackSubmapId(for: targetRoomId),
             submapAnchors: currentObs,
             worldAnchors: worldAnchors
         )
@@ -2592,7 +2604,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             let targetRoomId = pendingRelocalizationTargetRoomId ?? roomDocument.activeRoomId
             let roomTargets = tier2TargetFeatures.prefix(2).map(\.worldPoint)
             let res = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
-                submapId: "submap-\(sessionId.prefix(6))",
+                submapId: fallbackSubmapId(for: targetRoomId),
                 pickedSubmapPoints: Array(tier2PickedARCorners.prefix(2)),
                 pickedWorldPoints: Array(roomTargets)
             )

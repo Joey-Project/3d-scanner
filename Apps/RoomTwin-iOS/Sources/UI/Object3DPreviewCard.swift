@@ -265,6 +265,7 @@ public struct CompletedObjectReviewSheet: View {
                 }
             }
             infoSlotWidthMM = max(150, min(2200, (snapshot.shape.widthMeters * 1000.0) + 25.0))
+            capture.slotWidthMM = infoSlotWidthMM
         }
         // Info Sheet (rich dimensions, face observability, material/rigidity, slot fit & naming)
         .sheet(isPresented: $showInfoSheet) {
@@ -387,8 +388,10 @@ public struct CompletedObjectReviewSheet: View {
                                 }
                         }
                         if let eval = capture.evaluateSlotFit(
-                            for: snapshot.primitive, targetName: objectName.isEmpty ? "当前扫描成品" : objectName)
-                        {
+                            for: snapshot.primitive,
+                            targetName: objectName.isEmpty ? "当前扫描成品" : objectName,
+                            slotWidthMMOverride: infoSlotWidthMM
+                        ) {
                             let d = eval.result.decision
                             let c: Color = (d == .pass ? .green : (d == .fail ? .red : (d == .blockedByUnknown ? .purple : .orange)))
                             Text(
