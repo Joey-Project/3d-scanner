@@ -1350,6 +1350,39 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(uncertainWidthTurn.status, .marginalNeedsRemeasure)
         XCTAssertGreaterThan(uncertainWidthTurn.passProbability, 0.01)
+
+        // Translation-only route: a 0.99m square in 1.00m x 1.00m corridors can slide without rotating (marginal, NOT fail!)
+        let slideSquare = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 0.99, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.99, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.010
+        )
+        XCTAssertEqual(slideSquare.status, .marginalNeedsRemeasure)
+        let smallSquare = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 0.90, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 0.90, objectWidthStdMeters: 0.008,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.010
+        )
+        XCTAssertEqual(smallSquare.status, .pass)
+
+        // Concave inward wall notch approaching middle of a wide cabinet edge within 10mm (< 16mm wall margin) -> marginal!
+        let notchRoom = RoomShellRecord(
+            widthMeters: 4.0, depthMeters: 4.0, heightMeters: 2.6, wallStdMeters: 0.008,
+            footprintPolygon: [
+                RoomPoint2D(x: -2.0, z: -2.0), RoomPoint2D(x: 2.0, z: -2.0),
+                RoomPoint2D(x: 2.0, z: 2.0), RoomPoint2D(x: 0.2, z: 2.0),
+                RoomPoint2D(x: 0.2, z: 0.01), RoomPoint2D(x: -0.2, z: 0.01),
+                RoomPoint2D(x: -0.2, z: 2.0), RoomPoint2D(x: -2.0, z: 2.0),
+            ]
+        )
+        let wideCabinet = RoomObjectInstance(
+            id: "wide", assetId: "w", name: "长柜", roomId: notchRoom.id,
+            xMeters: 0.0, yMeters: 0.0, zMeters: -0.20,
+            widthMeters: 2.0, heightMeters: 0.8, depthMeters: 0.40,
+            widthStdMeters: 0.001, heightStdMeters: 0.001, depthStdMeters: 0.001
+        )
+        let notchRep = LayoutCollisionEngine.evaluateRoomLayout(room: notchRoom, instances: [wideCabinet])
+        XCTAssertEqual(notchRep["wide"]?.status, .marginalNeedsRemeasure)
     }
 
     func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {

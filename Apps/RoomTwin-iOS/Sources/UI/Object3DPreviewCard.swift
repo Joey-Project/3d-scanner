@@ -726,8 +726,16 @@ private struct Interactive3AxisSceneView: UIViewRepresentable {
             let pt = gesture.location(in: scnView)
             let hits = scnView.hitTest(pt, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue])
             guard let first = hits.first else { return }
-            // SCNBox element order: 0:+Z Front, 1:+X Right, 2:-Z Back, 3:-X Left, 4:+Y Top, 5:-Y Bottom
-            let faceOrder: [PrimitiveFace] = [.frontPosZ, .rightPosX, .backNegZ, .leftNegX, .topPosY, .bottomNegY]
+            let faceOrder: [PrimitiveFace]
+            if first.node.geometry is SCNCylinder {
+                // SCNCylinder element order: 0: Side wall (Front), 1: Top cap, 2: Bottom cap
+                faceOrder = [.frontPosZ, .topPosY, .bottomNegY]
+            } else if first.node.geometry is SCNBox {
+                // SCNBox element order: 0:+Z Front, 1:+X Right, 2:-Z Back, 3:-X Left, 4:+Y Top, 5:-Y Bottom
+                faceOrder = [.frontPosZ, .rightPosX, .backNegZ, .leftNegX, .topPosY, .bottomNegY]
+            } else {
+                return
+            }
             let idx = first.geometryIndex
             if idx >= 0 && idx < faceOrder.count {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()

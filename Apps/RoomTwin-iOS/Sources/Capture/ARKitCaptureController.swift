@@ -3074,6 +3074,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 message = String(format: "⚠ 凹槽临界（余量 %.0fmm 在 ±2σ 内）", slotClearanceMM)
             }
         }
+        if placementHasUnboundedUnknownFace && combinedStatus != .fail {
+            combinedStatus = .blockedByUnknown
+            message = "⚠ 物体含未观测面，无法给出确定可行结论（请先补拍或确认背面假设）"
+        }
         placementCollisionStatus = combinedStatus
         placementCollisionMessage = message
     }

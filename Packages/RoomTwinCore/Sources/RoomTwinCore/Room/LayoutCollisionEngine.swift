@@ -152,12 +152,27 @@ public enum LayoutCollisionEngine {
             )
         }
 
+        // 0. Check translation-only route (sliding through the L-intersection without rotating!)
+        // Valid whenever both dimensions fit inside the two corridors in either orientation.
+        func evalSlide(alongC1 d1: Double, std1: Double, alongC2 d2: Double, std2: Double) -> (gap: Double, std: Double, prob: Double) {
+            let g1 = corridor1Meters - d1
+            let sd1 = max(1e-4, hypot(std1, sC))
+            let p1 = 0.5 * erfc(-(g1 / sd1) / sqrt(2.0))
+            let g2 = corridor2Meters - d2
+            let sd2 = max(1e-4, hypot(std2, sC))
+            let p2 = 0.5 * erfc(-(g2 / sd2) / sqrt(2.0))
+            return (p1 <= p2) ? (g1, sd1, p1) : (g2, sd2, p2)
+        }
+        let slideA = evalSlide(alongC1: objWidth, std1: sW, alongC2: objLength, std2: sL)
+        let slideB = evalSlide(alongC1: objLength, std1: sL, alongC2: objWidth, std2: sW)
+        let bestSlide = (slideA.prob >= slideB.prob) ? slideA : slideB
+
         // Evaluate straight-width clearance WITH uncertainty propagation before checking the L-turn!
         let minCorridor = min(corridor1Meters, corridor2Meters)
         let widthGap = minCorridor - objWidth
         let widthStd = max(1e-4, hypot(sW, sC))
         let widthProb = 0.5 * erfc(-(widthGap / widthStd) / sqrt(2.0))
-        if widthProb <= 0.01 {
+        if widthProb <= 0.01 && bestSlide.prob <= 0.01 {
             return CorridorTurnAssessment(
                 status: .fail,
                 minClearanceMeters: widthGap,
@@ -169,14 +184,19 @@ public enum LayoutCollisionEngine {
             )
         }
         if objWidth >= minCorridor {
+            let useSlide = bestSlide.prob > widthProb
+            let p = useSlide ? bestSlide.prob : widthProb
+            let g = useSlide ? bestSlide.gap : widthGap
+            let sd = useSlide ? bestSlide.std : widthStd
+            let st: FitDecisionStatus = (p >= 0.99) ? .pass : (p <= 0.01 ? .fail : .marginalNeedsRemeasure)
             return CorridorTurnAssessment(
-                status: .marginalNeedsRemeasure,
-                minClearanceMeters: widthGap,
-                clearanceStdMeters: widthStd,
-                passProbability: widthProb,
+                status: st,
+                minClearanceMeters: g,
+                clearanceStdMeters: sd,
+                passProbability: p,
                 summaryText: String(
                     format: "直行宽度临界：物体宽 %.0fmm vs 走廊 %.0fmm（余量 %+.0f±%.0fmm · P=%.1f%%）",
-                    objWidth * 1000, minCorridor * 1000, widthGap * 1000, widthStd * 1000, widthProb * 100)
+                    objWidth * 1000, minCorridor * 1000, g * 1000, sd * 1000, p * 100)
             )
         }
 
@@ -204,10 +224,15 @@ public enum LayoutCollisionEngine {
         let stdDev = sqrt(max(1e-9, variance))
         let turnProb = 0.5 * erfc(-(clearance / stdDev) / sqrt(2.0))
 
-        // Respect the tighter of straight-width feasibility and L-turn feasibility!
-        let prob = min(turnProb, widthProb)
-        let effectiveClearance = (widthProb < turnProb) ? widthGap : clearance
-        let effectiveStd = (widthProb < turnProb) ? widthStd : stdDev
+        // Movers can choose EITHER a 90° pivot turn OR pure translation (when both sides clear the corridors)
+        let pivotProb = min(turnProb, widthProb)
+        let pivotGap = (widthProb < turnProb) ? widthGap : clearance
+        let pivotStd = (widthProb < turnProb) ? widthStd : stdDev
+
+        let useSlide = bestSlide.prob > pivotProb
+        let prob = useSlide ? bestSlide.prob : pivotProb
+        let effectiveClearance = useSlide ? bestSlide.gap : pivotGap
+        let effectiveStd = useSlide ? bestSlide.std : pivotStd
 
         let status: FitDecisionStatus
         if prob >= 0.99 {
@@ -274,7 +299,7 @@ public enum LayoutCollisionEngine {
                 return true
             }
         }
-        // 2. No OBB edge may cross a concave room wall segment
+        // 2. No OBB edge may cross a room wall segment OR approach closer than insetMargin (handles inward concave notches!)
         let n = polygon.count
         for i in 0..<4 {
             let a1 = corners[i]
@@ -285,9 +310,26 @@ public enum LayoutCollisionEngine {
                 if segmentsProperlyIntersect(a1, a2, b1, b2) {
                     return true
                 }
+                if insetMargin > 0 {
+                    let segDist = min(
+                        min(pointToSegmentDistance(a1, b1, b2), pointToSegmentDistance(a2, b1, b2)),
+                        min(pointToSegmentDistance(b1, a1, a2), pointToSegmentDistance(b2, a1, a2))
+                    )
+                    if segDist < insetMargin {
+                        return true
+                    }
+                }
             }
         }
         return false
+    }
+
+    private static func pointToSegmentDistance(_ p: SIMD2<Double>, _ a: SIMD2<Double>, _ b: SIMD2<Double>) -> Double {
+        let ab = b - a
+        let lenSq = simd_dot(ab, ab)
+        if lenSq < 1e-12 { return simd_distance(p, a) }
+        let t = max(0.0, min(1.0, simd_dot(p - a, ab) / lenSq))
+        return simd_distance(p, a + ab * t)
     }
 
     private static func pointInPolygon(_ p: SIMD2<Double>, polygon: [SIMD2<Double>]) -> Bool {
