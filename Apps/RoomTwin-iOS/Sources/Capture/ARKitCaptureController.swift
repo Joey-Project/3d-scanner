@@ -706,9 +706,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func beginBrushStroke() {
         guard !isBrushPaintingActive else { return }
-        if !isBrushEraserMode {
-            meshManager.beginNewPaintStroke()
-        }
+        meshManager.beginNewPaintStroke(isErase: isBrushEraserMode)
         isBrushPaintingActive = true
         applyBrushSampleAtCurrentReticle()
         let haptic = UIImpactFeedbackGenerator(style: .light)

@@ -204,17 +204,37 @@ struct RoomTwinCLI {
                 report.scaleStdDev
             )
         )
+        let reportWidthM: Double
+        let reportWidthStdM: Double
+        let reportHeightM: Double
+        let reportHeightStdM: Double
         let depthText: String
-        if let shape = lastFittedShape, !shape.depthObserved {
+        if let shape = lastFittedShape, shape.detectedKind == .planar {
+            let isHoriz = abs(shape.planeNormalY) >= 0.5
+            let oldBoxW = max(1e-4, shape.boxState.widthMeters)
+            let oldBoxH = max(1e-4, isHoriz ? shape.boxState.depthMeters : shape.boxState.heightMeters)
+            let newBoxH = isHoriz ? report.depthMeters : report.heightMeters
+            reportWidthM = max(0.01, shape.planeWidthMeters * (report.widthMeters / oldBoxW))
+            reportHeightM = max(0.01, shape.planeHeightMeters * (newBoxH / oldBoxH))
+            reportWidthStdM = report.widthStdMeters
+            reportHeightStdM = isHoriz ? report.depthStdMeters : report.heightStdMeters
             depthText = "unknown (single-surface)"
         } else {
-            depthText = String(format: "%.1f±%.1fmm", report.depthMeters * 1000, report.depthStdMeters * 1000)
+            reportWidthM = report.widthMeters
+            reportWidthStdM = report.widthStdMeters
+            reportHeightM = report.heightMeters
+            reportHeightStdM = report.heightStdMeters
+            if let shape = lastFittedShape, !shape.depthObserved {
+                depthText = "unknown (single-surface)"
+            } else {
+                depthText = String(format: "%.1f±%.1fmm", report.depthMeters * 1000, report.depthStdMeters * 1000)
+            }
         }
         print(
             String(
                 format: "  W=%.1f±%.1fmm  H=%.1f±%.1fmm  D=%@",
-                report.widthMeters * 1000, report.widthStdMeters * 1000,
-                report.heightMeters * 1000, report.heightStdMeters * 1000,
+                reportWidthM * 1000, reportWidthStdM * 1000,
+                reportHeightM * 1000, reportHeightStdM * 1000,
                 depthText
             )
         )

@@ -40,9 +40,13 @@ public final class LiveSurfaceMeshManager {
     private var chunks: [UUID: CachedMeshChunk] = [:]
     private var totalTriangleCount: Int = 0
 
-    // Persistent brush selection stored as 6cm spatial voxels + stroke history for instant Undo.
+    // Persistent brush selection stored as 6cm spatial voxels + stroke history (paint & erase) for instant Undo.
+    private struct PaintStrokeDelta {
+        var isErase: Bool
+        var voxels: [VoxelKey]
+    }
     private var paintedVoxels: Set<VoxelKey> = []
-    private var strokeHistory: [[VoxelKey]] = []
+    private var strokeHistory: [PaintStrokeDelta] = []
     private let paintVoxelSizeMeters: Float = 0.06
 
     public init() {}
@@ -59,11 +63,11 @@ public final class LiveSurfaceMeshManager {
     }
 
     public var paintedVoxelCount: Int { paintedVoxels.count }
-    public var canUndoPaintStroke: Bool { !strokeHistory.isEmpty }
+    public var canUndoPaintStroke: Bool { strokeHistory.contains { !$0.voxels.isEmpty } }
     public var scannedTriangleCount: Int { totalTriangleCount }
 
-    public func beginNewPaintStroke() {
-        strokeHistory.append([])
+    public func beginNewPaintStroke(isErase: Bool = false) {
+        strokeHistory.append(PaintStrokeDelta(isErase: isErase, voxels: []))
         if strokeHistory.count > 40 {
             strokeHistory.removeFirst()
         }
@@ -84,11 +88,11 @@ public final class LiveSurfaceMeshManager {
         let refN = simd_length(surfaceNormal) > 1e-4 ? simd_normalize(surfaceNormal) : SIMD3<Float>(0, 0, 1)
         var touchedCount = 0
 
-        if strokeHistory.isEmpty && !isErase {
-            strokeHistory.append([])
+        if strokeHistory.isEmpty || strokeHistory[strokeHistory.count - 1].isErase != isErase {
+            beginNewPaintStroke(isErase: isErase)
         }
 
-        // Paint directly from live mesh triangles near the reticle brush.
+        // Paint or erase directly from live mesh triangles near the reticle brush.
         for chunk in chunks.values {
             if simd_distance(chunk.boundsCenter, worldPos) > r + chunk.boundsRadius + 0.15 {
                 continue
@@ -103,44 +107,57 @@ public final class LiveSurfaceMeshManager {
                 let vk = voxelKey(for: fc)
                 if isErase {
                     if paintedVoxels.remove(vk) != nil {
+                        strokeHistory[strokeHistory.count - 1].voxels.append(vk)
                         touchedCount += 1
                     }
                 } else {
                     if paintedVoxels.insert(vk).inserted {
-                        strokeHistory[strokeHistory.count - 1].append(vk)
+                        strokeHistory[strokeHistory.count - 1].voxels.append(vk)
                         touchedCount += 1
                     }
                 }
             }
         }
 
-        // Always mark the reticle hit voxel itself so painting works smoothly even before mesh finalizes a corner.
+        // Always mark/erase the reticle hit voxel itself so painting works smoothly even before mesh finalizes a corner.
         let centerKey = voxelKey(for: worldPos)
         if isErase {
-            paintedVoxels.remove(centerKey)
+            if paintedVoxels.remove(centerKey) != nil {
+                strokeHistory[strokeHistory.count - 1].voxels.append(centerKey)
+                touchedCount += 1
+            }
         } else if paintedVoxels.insert(centerKey).inserted {
-            strokeHistory[strokeHistory.count - 1].append(centerKey)
+            strokeHistory[strokeHistory.count - 1].voxels.append(centerKey)
             touchedCount += 1
         }
         return touchedCount
     }
 
     public func undoLastPaintStroke() {
-        guard let last = strokeHistory.popLast() else { return }
-        for k in last {
-            paintedVoxels.remove(k)
+        while let last = strokeHistory.popLast() {
+            if last.voxels.isEmpty { continue }
+            if last.isErase {
+                for k in last.voxels {
+                    paintedVoxels.insert(k)
+                }
+            } else {
+                for k in last.voxels {
+                    paintedVoxels.remove(k)
+                }
+            }
+            return
         }
     }
 
     /// Pre-paints the entire synthetic demo mesh in Simulator so the full closed loop can be tested immediately.
     public func paintAllDemoChunks() {
         clearPaintSelection()
-        beginNewPaintStroke()
+        beginNewPaintStroke(isErase: false)
         for chunk in chunks.values {
             for fc in chunk.faceCentroids {
                 let vk = voxelKey(for: fc)
                 if paintedVoxels.insert(vk).inserted {
-                    strokeHistory[strokeHistory.count - 1].append(vk)
+                    strokeHistory[strokeHistory.count - 1].voxels.append(vk)
                 }
             }
         }
