@@ -71,21 +71,21 @@ public enum OpticalSurfacePointFilter {
         let signedDists = points.map { simd_dot($0 - seedWorldPos, n) }
         let seedCluster = signedDists.filter { $0 >= -0.065 && $0 <= 0.065 }.sorted()
         let frontRef: Double
-        if seedCluster.count >= 6 {
+        if !seedCluster.isEmpty {
             frontRef = seedCluster[seedCluster.count / 2]
         } else {
-            // Fallback when seed landed inside transparent glass: anchor to the front-most physical cluster (92nd pct)
+            // Fallback only if zero points exist near the seeded pane: use the front-most cluster (92nd pct)
             let sorted = signedDists.sorted()
             let frontIdx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * 0.92)))
             frontRef = sorted[frontIdx]
         }
 
-        // Keep points within [-0.055m, +0.065m] of the front frame plane; discard deep behind-mirror / outdoor spikes!
-        let filtered = zip(points, signedDists).compactMap { pt, d -> SIMD3<Double>? in
+        // Keep ONLY points within [-0.055m, +0.065m] of the front frame plane; NEVER fall back to
+        // returning rejected behind-mirror / through-window phantom points when support is insufficient!
+        return zip(points, signedDists).compactMap { pt, d -> SIMD3<Double>? in
             let rel = d - frontRef
             return (rel >= -0.055 && rel <= 0.065) ? pt : nil
         }
-        return filtered.count >= 6 ? filtered : points
     }
 }
 

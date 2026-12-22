@@ -268,8 +268,30 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// Preserved finished snapshot & editable metadata draft across Virtual 3D Preview <-> AR Placement / Face Retake!
     @Published public var suspendedReviewSnapshot: CompletedObjectSnapshot?
     public var suspendedReviewDraft: ObjectReviewDraft?
+    private struct RoomOpeningEditState {
+        var marked: [RoomOpeningMarker] = []
+        var cleared: Bool = false
+        var removedCentersAR: [SIMD3<Float>] = []
+    }
     private var hasExplicitlyClearedRoomOpenings: Bool = false
     private var removedOpeningCentersAR: [SIMD3<Float>] = []
+    private var openingEditStateByRoomId: [String: RoomOpeningEditState] = [:]
+
+    private func switchRoomOpeningEditState(from oldRoomId: String, to newRoomId: String) {
+        guard oldRoomId != newRoomId else { return }
+        openingEditStateByRoomId[oldRoomId] = RoomOpeningEditState(
+            marked: markedRoomOpenings,
+            cleared: hasExplicitlyClearedRoomOpenings,
+            removedCentersAR: removedOpeningCentersAR
+        )
+        let incoming = openingEditStateByRoomId[newRoomId] ?? RoomOpeningEditState()
+        markedRoomOpenings = incoming.marked
+        hasExplicitlyClearedRoomOpenings = incoming.cleared
+        removedOpeningCentersAR = incoming.removedCentersAR
+        pendingOpeningPointsWorld.removeAll()
+        openingBrushSamplesWorld.removeAll()
+        isOpeningBrushActive = false
+    }
     /// Active single-face direct photo retake mode (launched from 3D Preview tap on any face).
     @Published public var faceRetakeTarget: PrimitiveFace?
     private var faceRetakeSnapshot: CompletedObjectSnapshot?
@@ -2130,6 +2152,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             arFromRoomByRoomId[oldId] = arFromRoomTransform
             establishedFloorFrameRoomIds.insert(oldId)
         }
+        switchRoomOpeningEditState(from: oldId, to: id)
         roomDocument.activeRoomId = id
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
@@ -2223,6 +2246,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
         }
 
+        switchRoomOpeningEditState(from: sourceRoomId, to: targetRoomId)
         roomDocument.activeRoomId = targetRoomId
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
@@ -2294,6 +2318,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 roomDocument.designLayouts[lIdx].instances[i].yawRadians += deltaYaw
             }
         }
+        switchRoomOpeningEditState(from: currentId, to: submapId)
         roomDocument.activeRoomId = submapId
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,

@@ -1654,6 +1654,20 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(glassFiltered.count, 10)
         XCTAssertTrue(glassFiltered.allSatisfy { abs($0.z + 1.0) < 0.02 })
 
+        // Sparse frame (5 points) + 25 behind-glass wall points must NEVER fall back to returning all 30 phantom points!
+        var sparseGlassPts: [SIMD3<Double>] = []
+        for i in 0..<5 { sparseGlassPts.append(SIMD3(Double(i) * 0.05, 0.0, -1.00)) }
+        for i in 0..<25 { sparseGlassPts.append(SIMD3(Double(i % 5) * 0.05, Double(i / 5) * 0.05, -2.00)) }
+        let sparseFiltered = OpticalSurfacePointFilter.filterPoints(
+            sparseGlassPts,
+            seedWorldPos: SIMD3(0.1, 0.0, -1.00),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            opticalKind: .mirror,
+            cameraWorldPos: SIMD3(0.1, 0.0, 0.0)
+        )
+        XCTAssertLessThan(sparseFiltered.count, 8)
+        XCTAssertTrue(sparseFiltered.allSatisfy { abs($0.z + 1.0) < 0.02 })
+
         // 7. Exported cylinder OBJ has strictly outward-facing winding (positive signed volume)
         let cylOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .cylinder, depthObserved: true)
         var verts: [SIMD3<Double>] = []
