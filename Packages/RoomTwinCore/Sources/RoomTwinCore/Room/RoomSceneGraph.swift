@@ -24,6 +24,8 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
     /// Optional articulated front swing clearance (e.g. cabinet door / drawer opening arc in meters).
     public var swingClearanceMeters: Double
     public var swingOpenEnabled: Bool
+    public var contactMode: PlacementContactMode
+    public var wallContactFace: PlacementWallFace
     public var focusLOD: FocusLODLevel
     public var lastObservedEpochId: String
 
@@ -48,6 +50,8 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         hasUnboundedUnknownFace: Bool = false,
         swingClearanceMeters: Double = 0,
         swingOpenEnabled: Bool = false,
+        contactMode: PlacementContactMode = .floorGravity,
+        wallContactFace: PlacementWallFace = .backNegZ,
         focusLOD: FocusLODLevel = .lod1RoomContext,
         lastObservedEpochId: String = "epoch-1"
     ) {
@@ -71,6 +75,8 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         self.hasUnboundedUnknownFace = hasUnboundedUnknownFace
         self.swingClearanceMeters = swingClearanceMeters
         self.swingOpenEnabled = swingOpenEnabled
+        self.contactMode = contactMode
+        self.wallContactFace = wallContactFace
         self.focusLOD = focusLOD
         self.lastObservedEpochId = lastObservedEpochId
     }
@@ -97,6 +103,8 @@ public struct RoomObjectInstance: Codable, Sendable, Equatable, Identifiable {
         hasUnboundedUnknownFace = try c.decode(Bool.self, forKey: .hasUnboundedUnknownFace)
         swingClearanceMeters = try c.decode(Double.self, forKey: .swingClearanceMeters)
         swingOpenEnabled = try c.decode(Bool.self, forKey: .swingOpenEnabled)
+        contactMode = try c.decodeIfPresent(PlacementContactMode.self, forKey: .contactMode) ?? .floorGravity
+        wallContactFace = try c.decodeIfPresent(PlacementWallFace.self, forKey: .wallContactFace) ?? .backNegZ
         focusLOD = try c.decode(FocusLODLevel.self, forKey: .focusLOD)
         lastObservedEpochId = try c.decode(String.self, forKey: .lastObservedEpochId)
     }

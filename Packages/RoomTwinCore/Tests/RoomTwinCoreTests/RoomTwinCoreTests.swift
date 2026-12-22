@@ -1985,4 +1985,76 @@ final class RoomTwinCoreTests: XCTestCase {
         }
         checkSlabDoesNotSeal(currentObj, objVerts)
     }
+
+    func testS2GravityPlacementWallFaceSnapStackingAndConcaveTriangulation() throws {
+        // 1. Face-selectable wall snapping on North wall (z = -2.0, inward normal = (0, +1))
+        let room = RoomShellRecord(widthMeters: 4.0, depthMeters: 4.0, heightMeters: 2.60)
+        let cabinet = RoomObjectInstance(
+            id: "cab-1", assetId: "a1", name: "玄关鞋柜", roomId: room.id,
+            xMeters: 0.2, yMeters: 0.0, zMeters: -1.4,
+            widthMeters: 1.20, heightMeters: 1.00, depthMeters: 0.40
+        )
+
+        let backSnap = try XCTUnwrap(
+            PlacementGravityEngine.snapToNearestRoomWall(instance: cabinet, room: room, wallFace: .backNegZ, gapMeters: 0.005)
+        )
+        // Center Z = -2.0 + depth/2 + 0.005 = -1.795, yaw = 0 (front +Z faces into room!)
+        XCTAssertEqual(backSnap.zMeters, -1.795, accuracy: 1e-4)
+        XCTAssertEqual(backSnap.yawRadians, 0.0, accuracy: 1e-4)
+
+        let rightSnap = try XCTUnwrap(
+            PlacementGravityEngine.snapToNearestRoomWall(instance: cabinet, room: room, wallFace: .rightPosX, gapMeters: 0.005)
+        )
+        // Side-flush uses width/2 = 0.60 -> center Z = -2.0 + 0.60 + 0.005 = -1.395, yaw = +pi/2!
+        XCTAssertEqual(rightSnap.zMeters, -1.395, accuracy: 1e-4)
+        XCTAssertEqual(rightSnap.yawRadians, Double.pi * 0.5, accuracy: 1e-4)
+
+        // 2. Gravity enforcement: floorGravity never floats; stackOnSupport lands on desk top (0.75m), or floor when moved off!
+        let desk = RoomObjectInstance(
+            id: "desk", assetId: "a2", name: "书桌", roomId: room.id,
+            xMeters: 0.0, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 1.40, heightMeters: 0.75, depthMeters: 0.70
+        )
+        let monitor = RoomObjectInstance(
+            id: "mon", assetId: "a3", name: "收纳箱", roomId: room.id,
+            xMeters: 0.1, yMeters: 1.5, zMeters: 0.05,
+            widthMeters: 0.40, heightMeters: 0.30, depthMeters: 0.30
+        )
+        let floorDrop = PlacementGravityEngine.resolveGravityElevation(
+            for: monitor, among: [desk, monitor], ceilingY: room.heightMeters, mode: .floorGravity)
+        XCTAssertEqual(floorDrop.yMeters, 0.0, accuracy: 1e-6)
+
+        let stacked = PlacementGravityEngine.resolveGravityElevation(
+            for: monitor, among: [desk, monitor], ceilingY: room.heightMeters, mode: .stackOnSupport)
+        XCTAssertTrue(stacked.isStackedOnFurniture)
+        XCTAssertEqual(stacked.yMeters, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(stacked.supportName, "书桌")
+
+        var monitorOffDesk = monitor
+        monitorOffDesk.xMeters = 1.5
+        let droppedOffDesk = PlacementGravityEngine.resolveGravityElevation(
+            for: monitorOffDesk, among: [desk, monitorOffDesk], ceilingY: room.heightMeters, mode: .stackOnSupport)
+        XCTAssertFalse(droppedOffDesk.isStackedOnFurniture)
+        XCTAssertEqual(droppedOffDesk.yMeters, 0.0, accuracy: 1e-6)
+
+        // Wall-mounted mode clamps elevation safely under ceiling
+        let wallMounted = PlacementGravityEngine.resolveGravityElevation(
+            for: monitor, among: [desk, monitor], ceilingY: room.heightMeters, mode: .wallMounted, requestedElevationY: 3.0)
+        XCTAssertEqual(wallMounted.yMeters, 2.30, accuracy: 1e-6)
+
+        // 3. Concave U-shaped polygon ear-clipping triangulation produces exact area (n - 2 = 6 triangles)
+        let uPoly: [SIMD2<Double>] = [
+            SIMD2(-2, -2), SIMD2(2, -2), SIMD2(2, 2), SIMD2(1, 2),
+            SIMD2(1, 0), SIMD2(-1, 0), SIMD2(-1, 2), SIMD2(-2, 2),
+        ]
+        let tris = PlacementGravityEngine.triangulateSimplePolygonXZ(uPoly)
+        XCTAssertEqual(tris.count, uPoly.count - 2)
+        var areaSum = 0.0
+        for (i0, i1, i2) in tris {
+            let a = uPoly[i0], b = uPoly[i1], c = uPoly[i2]
+            areaSum += 0.5 * abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))
+        }
+        // Full 4x4=16 minus 2x2=4 cutout = 12.0 m^2 exactly!
+        XCTAssertEqual(areaSum, 12.0, accuracy: 1e-6)
+    }
 }

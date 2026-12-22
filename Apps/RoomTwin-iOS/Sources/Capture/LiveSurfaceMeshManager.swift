@@ -1155,6 +1155,157 @@ public final class LiveSurfaceMeshManager {
         return (.pass, 0)
     }
 
+    /// Finds the nearest supported vertical LiDAR wall plane around `worldPos` for flush furniture wall snapping
+    /// and wall-mounted placement. Clusters coplanar vertical triangles (>= 8 triangles) so small clutter never hijacks wall snap.
+    public func findNearestVerticalWall(
+        near worldPos: SIMD3<Float>,
+        floorY: Float? = nil,
+        maxRadius: Float = 2.6
+    ) -> (pointOnWall: SIMD3<Float>, inwardNormalXZ: SIMD2<Float>, distance: Float)? {
+        let minY = (floorY ?? (worldPos.y - 0.10)) + 0.18
+        struct WallClusterKey: Hashable {
+            let angleBin: Int
+            let distBin: Int
+        }
+        struct WallAccum {
+            var normalSum = SIMD2<Float>.zero
+            var posSum = SIMD3<Float>.zero
+            var count = 0
+            var ptsXZ: [SIMD2<Float>] = []
+        }
+        var clusters: [WallClusterKey: WallAccum] = [:]
+        let posXZ = SIMD2<Float>(worldPos.x, worldPos.z)
+
+        for chunk in chunks.values {
+            if hypot(chunk.boundsCenter.x - worldPos.x, chunk.boundsCenter.z - worldPos.z)
+                > maxRadius + chunk.boundsRadius
+            {
+                continue
+            }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let n = chunk.faceNormals[tIdx]
+                guard abs(n.y) < 0.25 else { continue }
+                let fc = chunk.faceCentroids[tIdx]
+                guard fc.y >= minY else { continue }
+                let fcXZ = SIMD2<Float>(fc.x, fc.z)
+                if simd_distance(fcXZ, posXZ) > maxRadius { continue }
+                var nXZ = SIMD2<Float>(n.x, n.z)
+                let nLen = simd_length(nXZ)
+                guard nLen > 1e-4 else { continue }
+                nXZ /= nLen
+                // Canonicalize sign into [0, pi) for planar clustering
+                if nXZ.y < 0 || (abs(nXZ.y) < 1e-4 && nXZ.x < 0) {
+                    nXZ = -nXZ
+                }
+                let ang = atan2(nXZ.y, nXZ.x)
+                let aBin = Int(floor(ang / (Float.pi / 18.0)))  // 10° bins
+                let dPlane = simd_dot(fcXZ, nXZ)
+                let dBin = Int(floor(dPlane / 0.08))  // 8 cm offset bins
+                let key = WallClusterKey(angleBin: aBin, distBin: dBin)
+                var acc = clusters[key] ?? WallAccum()
+                acc.normalSum += nXZ
+                acc.posSum += fc
+                acc.count += 1
+                acc.ptsXZ.append(fcXZ)
+                clusters[key] = acc
+            }
+        }
+
+        var bestResult: (pointOnWall: SIMD3<Float>, inwardNormalXZ: SIMD2<Float>, distance: Float)?
+        var bestDist = Float.greatestFiniteMagnitude
+
+        for acc in clusters.values where acc.count >= 8 {
+            let avgNLen = simd_length(acc.normalSum)
+            guard avgNLen > 1e-4 else { continue }
+            var nIn = acc.normalSum / avgNLen
+            let centroid = acc.posSum / Float(acc.count)
+            let centXZ = SIMD2<Float>(centroid.x, centroid.z)
+            // Orient inward normal FROM the wall TOWARD the placed furniture position
+            if simd_dot(posXZ - centXZ, nIn) < 0 {
+                nIn = -nIn
+            }
+            let signedDist = simd_dot(posXZ - centXZ, nIn)
+            let absDist = abs(signedDist)
+            guard absDist <= maxRadius else { continue }
+
+            // Ensure projected point lies within 0.55 m of the actual scanned wall segment lateral span
+            let tang = SIMD2<Float>(-nIn.y, nIn.x)
+            var minT = Float.greatestFiniteMagnitude
+            var maxT = -Float.greatestFiniteMagnitude
+            for p in acc.ptsXZ {
+                let t = simd_dot(p - centXZ, tang)
+                minT = min(minT, t)
+                maxT = max(maxT, t)
+            }
+            let projT = simd_dot(posXZ - centXZ, tang)
+            guard projT >= minT - 0.55 && projT <= maxT + 0.55 else { continue }
+
+            let projXZ = posXZ - nIn * signedDist
+            let ptOnWall = SIMD3<Float>(projXZ.x, worldPos.y, projXZ.y)
+            if absDist < bestDist {
+                bestDist = absDist
+                bestResult = (ptOnWall, nIn, absDist)
+            }
+        }
+        return bestResult
+    }
+
+    /// Finds the highest supported horizontal LiDAR surface (e.g. tabletop, cabinet top, shelf) directly under
+    /// a furniture footprint for gravity stacking; falls back cleanly to `floorY` when nothing is underneath.
+    public func findSupportSurfaceY(
+        under centerXZ: SIMD2<Float>,
+        halfW: Float,
+        halfD: Float,
+        yawRadians: Float,
+        floorY: Float
+    ) -> (supportY: Float, isElevatedSupport: Bool) {
+        let c = cos(yawRadians)
+        let s = sin(yawRadians)
+        let axX = SIMD2<Float>(c, -s)
+        let axZ = SIMD2<Float>(s, c)
+        let radius = hypot(halfW, halfD) + 0.15
+        var elevatedYs: [Float] = []
+
+        for chunk in chunks.values {
+            if hypot(chunk.boundsCenter.x - centerXZ.x, chunk.boundsCenter.z - centerXZ.y)
+                > radius + chunk.boundsRadius
+            {
+                continue
+            }
+            for (tIdx, _) in chunk.triangles.enumerated() {
+                let n = chunk.faceNormals[tIdx]
+                guard n.y > 0.85 else { continue }
+                let fc = chunk.faceCentroids[tIdx]
+                guard fc.y >= floorY + 0.08 && fc.y <= floorY + 2.20 else { continue }
+                let rel = SIMD2<Float>(fc.x - centerXZ.x, fc.z - centerXZ.y)
+                let lx = abs(simd_dot(rel, axX))
+                let lz = abs(simd_dot(rel, axZ))
+                if lx <= halfW + 0.04 && lz <= halfD + 0.04 {
+                    elevatedYs.append(fc.y)
+                }
+            }
+        }
+
+        guard elevatedYs.count >= 4 else { return (floorY, false) }
+        let binSize: Float = 0.05
+        var bins: [Int: [Float]] = [:]
+        for y in elevatedYs {
+            bins[Int(floor(y / binSize)), default: []].append(y)
+        }
+        // Pick the HIGHEST sufficiently supported horizontal cluster under the footprint
+        for key in bins.keys.sorted(by: >) {
+            var cluster = bins[key] ?? []
+            if let below = bins[key - 1] {
+                cluster.append(contentsOf: below)
+            }
+            if cluster.count >= 4 {
+                cluster.sort()
+                return (cluster[cluster.count / 2], true)
+            }
+        }
+        return (floorY, false)
+    }
+
     /// Exact Akenine-Möller 13-axis Separating Axis Theorem test for triangle (v0, v1, v2) vs origin-centered AABB.
     private static func triangleIntersectsAABB(
         v0: SIMD3<Float>, v1: SIMD3<Float>, v2: SIMD3<Float>, halfExtents e: SIMD3<Float>

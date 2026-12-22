@@ -787,12 +787,53 @@ public struct ContentView: View {
                 }
             }
 
-            // Live LiDAR Collision & Gesture Mode Hint
+            // Gravity & Architectural Contact Mode Picker (Floor | Floor+Wall | Stack on Support | Wall-Mounted)
+            Picker(
+                "重力接触",
+                selection: Binding(
+                    get: { capture.placementContactMode },
+                    set: { capture.setPlacementContactMode($0) }
+                )
+            ) {
+                ForEach(PlacementContactMode.allCases, id: \.self) { m in
+                    Text(m.displayName).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            // Wall-mounted elevation slider (only active when anchored to a vertical wall — never floating in open air!)
+            if capture.placementContactMode == .wallMounted {
+                HStack(spacing: 8) {
+                    Text(String(format: "挂装离地 %.2fm", capture.placementWallMountHeightMeters))
+                        .font(.caption2.monospaced().bold())
+                        .foregroundStyle(.cyan)
+                    Slider(
+                        value: Binding(
+                            get: { capture.placementWallMountHeightMeters },
+                            set: { val in
+                                capture.placementWallMountHeightMeters = val
+                                capture.applyPlacementGravityAndContact(snapToWallIfApplicable: false)
+                                capture.evaluateARPlacementCollision()
+                            }
+                        ),
+                        in: 0.0...2.20,
+                        step: 0.05
+                    )
+                }
+            }
+
+            // Live LiDAR Collision + Gravity Support Status
             HStack(spacing: 6) {
-                Text(capture.placementCollisionMessage)
-                    .font(.caption.bold())
-                    .foregroundStyle(collisionColor)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(capture.placementCollisionMessage)
+                        .font(.caption.bold())
+                        .foregroundStyle(collisionColor)
+                        .lineLimit(1)
+                    Text(capture.placementSupportLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.cyan.opacity(0.9))
+                        .lineLimit(1)
+                }
                 Spacer()
                 if abs(capture.placementScaleFactor - 1.0) > 0.02
                     || abs(capture.placementPitchRadians) > 0.02
@@ -807,8 +848,8 @@ public struct ContentView: View {
                 }
             }
 
-            // Primary Height Floor Reset + Drop / Re-aim + Save to Room Layout
-            HStack(spacing: 6) {
+            // Primary Gravity Floor Reset + Snap Wall + Cycle Wall/Floor Face + Drop + Save
+            HStack(spacing: 5) {
                 Button {
                     capture.resetPlacementHeightToFloor()
                 } label: {
@@ -819,10 +860,19 @@ public struct ContentView: View {
                 .tint(.cyan)
 
                 Button {
+                    capture.cyclePlacementWallFace()
+                } label: {
+                    Label("贴墙:\(capture.placementWallFace.shortLabel)", systemImage: "rectangle.righthalf.inset.filled")
+                        .padding(.vertical, 3)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+
+                Button {
                     capture.togglePlacementAnchor()
                 } label: {
                     Label(
-                        capture.isPlacementAnchored ? "重跟准星" : "固定落位",
+                        capture.isPlacementAnchored ? "重跟" : "落位",
                         systemImage: capture.isPlacementAnchored ? "scope" : "mappin.and.ellipse"
                     )
                     .frame(maxWidth: .infinity)
@@ -840,23 +890,29 @@ public struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
             }
-            .font(.caption.bold())
+            .font(.caption2.bold())
 
-            // Direct Touch Mode Toggles (Horizontal vs Vertical Y drag + Optional 3-Axis Rotation) + Quick Rotate/Door/Slot
+            // Floor-face switcher + Direct Touch Mode Toggles + Quick Rotate/Door/Slot
             HStack(spacing: 5) {
-                Toggle(capture.placementDragVerticalMode ? "拖动:升降Y" : "拖动:水平", isOn: $capture.placementDragVerticalMode)
-                    .toggleStyle(.button)
-                    .tint(capture.placementDragVerticalMode ? .cyan : .gray)
-                    .onChange(of: capture.placementDragVerticalMode) { _, on in
-                        if on { capture.placement3AxisRotateMode = false }
-                    }
+                Button(capture.placementFloorFace.displayName) {
+                    capture.cyclePlacementFloorFace()
+                }
+                .tint(.teal)
+                if capture.placementContactMode == .wallMounted {
+                    Toggle(capture.placementDragVerticalMode ? "拖动:升降Y" : "拖动:水平", isOn: $capture.placementDragVerticalMode)
+                        .toggleStyle(.button)
+                        .tint(capture.placementDragVerticalMode ? .cyan : .gray)
+                        .onChange(of: capture.placementDragVerticalMode) { _, on in
+                            if on { capture.placement3AxisRotateMode = false }
+                        }
+                }
                 Toggle("三轴旋转", isOn: $capture.placement3AxisRotateMode)
                     .toggleStyle(.button)
                     .tint(capture.placement3AxisRotateMode ? .purple : .gray)
                     .onChange(of: capture.placement3AxisRotateMode) { _, on in
                         if on { capture.placementDragVerticalMode = false }
                     }
-                Toggle("等比缩放", isOn: $capture.placementPinchScaleMode)
+                Toggle("缩放", isOn: $capture.placementPinchScaleMode)
                     .toggleStyle(.button)
                     .tint(capture.placementPinchScaleMode ? .yellow : .gray)
                 Button("90°") { capture.rotatePlacement(deltaDegrees: 90) }
@@ -870,10 +926,10 @@ public struct ContentView: View {
 
             Text(
                 capture.placement3AxisRotateMode
-                    ? "手势：单指 Pitch/Yaw 倾斜 · 双指 Z 轴翻滚 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近")"
-                    : (capture.placementDragVerticalMode
-                        ? "手势：单指升降高度 Y · 双指水平旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近")"
-                        : "手势：单指水平拖动 · 双指水平旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近 (1:1)")")
+                    ? "手势：单指倾斜(受重力约束) · 双指 Z 轴翻滚 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "推远拉近")"
+                    : (capture.placementDragVerticalMode && capture.placementContactMode == .wallMounted
+                        ? "手势：单指调节挂装高度 · 双指水平旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "推远拉近")"
+                        : "手势：单指水平拖动(自动重力贴合) · 双指旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近 (1:1)")")
             )
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(.secondary)

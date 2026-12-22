@@ -6,13 +6,21 @@ enum RoomWorkbenchMode: String, CaseIterable {
     case design = "虚拟排布方案"
 }
 
-/// S2 Interactive Room Layout, Real-World AR Shell Measurement, 3-Tier Relocalization,
-/// Inner/Outer Uncertainty Collision & Corridor L-Turn Moving-Path Workbench.
+enum RoomViewportStyle: String, CaseIterable {
+    case topDown2D = "2D 俯视"
+    case perspective3D = "3D 透视"
+}
+
+/// S2 Interactive Room Layout, Real-World AR Shell Measurement, 3D Perspective Viewer,
+/// Gravity-Aware Contact Placement, 3-Tier Relocalization & Corridor L-Turn Workbench.
 struct RoomLayoutWorkbenchView: View {
     @ObservedObject var capture: ARKitCaptureController
     var onStartTier2PickInAR: () -> Void
 
     @State private var mode: RoomWorkbenchMode = .design
+    @State private var viewportStyle: RoomViewportStyle = .perspective3D
+    @State private var cutawayWalls3D: Bool = true
+    @State private var reset3DCameraTrigger: Int = 0
     @State private var selectedInstanceId: String?
     @State private var showOuterShells: Bool = true
     @State private var corridor1MM: Double = 1100
@@ -179,13 +187,76 @@ struct RoomLayoutWorkbenchView: View {
                         step: 0.05
                     )
                 }
+                HStack(spacing: 10) {
+                    Text(String(format: "房间层高 %.2fm", activeRoom.heightMeters))
+                        .font(.caption2.monospaced())
+                    Slider(
+                        value: Binding(
+                            get: { activeRoom.heightMeters },
+                            set: { newVal in
+                                updateActiveRoom { $0.heightMeters = newVal }
+                            }
+                        ),
+                        in: 2.0...4.5,
+                        step: 0.05
+                    )
+                }
             }
 
-            // Interactive 2D Top-Down Room Floorplan with Inner/Outer Bounds & Door Swing Sweep
-            floorplanCanvas
-                .frame(height: 230)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            // 2D Top-Down vs 3D Perspective Viewport Switcher
+            HStack(spacing: 8) {
+                Picker("视图视角", selection: $viewportStyle) {
+                    ForEach(RoomViewportStyle.allCases, id: \.self) { v in
+                        Text(v.rawValue).tag(v)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if viewportStyle == .perspective3D {
+                    Toggle("剖切墙", isOn: $cutawayWalls3D)
+                        .toggleStyle(.button)
+                        .font(.caption2)
+                    Button {
+                        reset3DCameraTrigger += 1
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2)
+                }
+            }
+
+            if viewportStyle == .perspective3D {
+                ZStack(alignment: .bottomLeading) {
+                    Room3DSceneView(
+                        room: activeRoom,
+                        instances: activeInstances,
+                        collisionMap: collisionMap,
+                        selectedInstanceId: selectedInstanceId,
+                        cutawayWalls: cutawayWalls3D,
+                        resetTrigger: reset3DCameraTrigger,
+                        onSelectInstance: { id in
+                            selectedInstanceId = id
+                        }
+                    )
+                    Text("单指环绕 · 双指平移 · 捏合缩放 · 点击家具选中 · 双击复位")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(8)
+                }
+                .frame(height: 290)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cyan.opacity(0.35), lineWidth: 1))
+            } else {
+                // Interactive 2D Top-Down Room Floorplan with Inner/Outer Bounds & Door Swing Sweep
+                floorplanCanvas
+                    .frame(height: 240)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            }
 
             if mode == .design {
                 if capture.libraryAssets.isEmpty {
@@ -432,9 +503,18 @@ struct RoomLayoutWorkbenchView: View {
                                 selectedInstanceId = item.id
                                 let nx = Double(value.location.x - cx) / Double(scale) + midX
                                 let nz = Double(value.location.y - cy) / Double(scale) + midZ
-                                updateInstance(id: item.id) {
-                                    $0.xMeters = nx
-                                    $0.zMeters = nz
+                                updateInstance(id: item.id) { inst in
+                                    inst.xMeters = nx
+                                    inst.zMeters = nz
+                                    let grav = PlacementGravityEngine.resolveGravityElevation(
+                                        for: inst,
+                                        among: activeInstances,
+                                        floorY: 0.0,
+                                        ceilingY: activeRoom.heightMeters,
+                                        mode: inst.contactMode,
+                                        requestedElevationY: inst.yMeters
+                                    )
+                                    inst.yMeters = grav.yMeters
                                 }
                             }
                     )
@@ -486,6 +566,87 @@ struct RoomLayoutWorkbenchView: View {
                 Text(report.notes)
                     .font(.caption2.bold())
                     .foregroundStyle(statusColor(report.status))
+            }
+
+            // Real-time vertical height & ceiling clearance summary
+            let topY = sel.yMeters + sel.heightMeters
+            let headClearance = activeRoom.heightMeters - topY
+            Text(
+                String(
+                    format: "高度：离地 %.2fm · 顶高 %.2fm / 层高 %.2fm（顶部余量 %+.2fm）",
+                    sel.yMeters, topY, activeRoom.heightMeters, headClearance
+                )
+            )
+            .font(.caption2.monospaced())
+            .foregroundStyle(headClearance >= 0.02 ? .cyan : .red)
+
+            // Gravity-Aware Contact Mode + Selectable Wall-Face Flush Snap + Stacking
+            VStack(alignment: .leading, spacing: 6) {
+                Picker(
+                    "重力接触方式",
+                    selection: Binding(
+                        get: { sel.contactMode },
+                        set: { newMode in
+                            applyContactMode(newMode, to: sel.id)
+                        }
+                    )
+                ) {
+                    ForEach(PlacementContactMode.allCases, id: \.self) { cm in
+                        Text(cm.displayName).tag(cm)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 6) {
+                    Button {
+                        applyContactMode(.floorGravity, to: sel.id)
+                    } label: {
+                        Label("贴地", systemImage: "arrow.down.to.line")
+                    }
+                    .tint(.cyan)
+
+                    Button {
+                        snapInstanceToNearestWall(id: sel.id, face: sel.wallContactFace, keepOnFloor: sel.contactMode != .wallMounted)
+                    } label: {
+                        Label("贴最近墙", systemImage: "rectangle.righthalf.inset.filled")
+                    }
+                    .tint(.indigo)
+
+                    Button {
+                        let nextFace = sel.wallContactFace.nextClockwise
+                        snapInstanceToNearestWall(id: sel.id, face: nextFace, keepOnFloor: sel.contactMode != .wallMounted)
+                    } label: {
+                        Text("换面:\(sel.wallContactFace.shortLabel)")
+                    }
+                    .tint(.blue)
+
+                    Button {
+                        applyContactMode(.stackOnSupport, to: sel.id)
+                    } label: {
+                        Label("叠放", systemImage: "square.stack.3d.up")
+                    }
+                    .tint(.teal)
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+
+                if sel.contactMode == .wallMounted {
+                    let maxMountY = max(0.0, activeRoom.heightMeters - sel.heightMeters)
+                    HStack(spacing: 8) {
+                        Text(String(format: "挂装离地 %.2fm", sel.yMeters))
+                            .font(.caption2.monospaced())
+                        Slider(
+                            value: Binding(
+                                get: { min(maxMountY, max(0.0, sel.yMeters)) },
+                                set: { newY in
+                                    updateInstance(id: sel.id) { $0.yMeters = max(0.0, min(maxMountY, newY)) }
+                                }
+                            ),
+                            in: 0.0...max(0.05, maxMountY),
+                            step: 0.05
+                        )
+                    }
+                }
             }
 
             HStack(spacing: 6) {
@@ -586,6 +747,60 @@ struct RoomLayoutWorkbenchView: View {
             mutate(&capture.roomDocument.rooms[idx])
             capture.saveRoomDocument()
         }
+    }
+
+    private func applyContactMode(_ newMode: PlacementContactMode, to instanceId: String) {
+        guard let current = activeInstances.first(where: { $0.id == instanceId }) else { return }
+        if newMode == .floorAndWallFlush || newMode == .wallMounted {
+            snapInstanceToNearestWall(id: instanceId, face: current.wallContactFace, keepOnFloor: newMode == .floorAndWallFlush)
+            return
+        }
+        let grav = PlacementGravityEngine.resolveGravityElevation(
+            for: current,
+            among: activeInstances,
+            floorY: 0.0,
+            ceilingY: activeRoom.heightMeters,
+            mode: newMode,
+            requestedElevationY: current.yMeters
+        )
+        updateInstance(id: instanceId) { inst in
+            inst.contactMode = newMode
+            inst.yMeters = grav.yMeters
+        }
+        changeNotice =
+            grav.isStackedOnFurniture
+            ? String(format: "「%@」已受重力落于「%@」顶面（离地 %.2fm）", current.name, grav.supportName, grav.yMeters)
+            : "「\(current.name)」已重力贴地（离地 0.00m）"
+    }
+
+    private func snapInstanceToNearestWall(id instanceId: String, face: PlacementWallFace, keepOnFloor: Bool) {
+        guard let current = activeInstances.first(where: { $0.id == instanceId }) else { return }
+        guard
+            let snap = PlacementGravityEngine.snapToNearestRoomWall(
+                instance: current,
+                room: activeRoom,
+                wallFace: face,
+                gapMeters: 0.005
+            )
+        else {
+            changeNotice = "当前房间缺少可用墙段，请先测量房壳"
+            return
+        }
+        let nextMode: PlacementContactMode = keepOnFloor ? .floorAndWallFlush : .wallMounted
+        let maxMountY = max(0.0, activeRoom.heightMeters - current.heightMeters)
+        let targetY = keepOnFloor ? 0.0 : max(0.0, min(maxMountY, current.yMeters > 0.02 ? current.yMeters : min(1.20, maxMountY)))
+        updateInstance(id: instanceId) { inst in
+            inst.contactMode = nextMode
+            inst.wallContactFace = face
+            inst.xMeters = snap.xMeters
+            inst.zMeters = snap.zMeters
+            inst.yawRadians = snap.yawRadians
+            inst.yMeters = targetY
+        }
+        changeNotice =
+            keepOnFloor
+            ? "「\(current.name)」已贴地并「\(face.displayName)」对齐最近墙面 ✓"
+            : String(format: "「%@」已「%@」挂装于墙面（离地 %.2fm）", current.name, face.displayName, targetY)
     }
 
     private func addInstance(_ inst: RoomObjectInstance) {

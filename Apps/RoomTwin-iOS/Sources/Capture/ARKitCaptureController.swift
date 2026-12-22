@@ -338,6 +338,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// When OFF (default), 2-finger pinch pushes/pulls object forward/back along camera ray (preserving 1:1 physical size!).
     /// When ON, 2-finger pinch uniformly scales the object size.
     @Published public var placementPinchScaleMode: Bool = false
+    @Published public var placementContactMode: PlacementContactMode = .floorGravity
+    @Published public var placementWallFace: PlacementWallFace = .backNegZ
+    @Published public var placementFloorFace: PlacementFloorFace = .bottomNegY
+    @Published public var placementWallMountHeightMeters: Double = 1.20
+    @Published public private(set) var placementSupportLabel: String = "贴地重力 · 离地 0cm"
     @Published public private(set) var placementCollisionStatus: FitDecisionStatus = .pass
     @Published public private(set) var placementCollisionMessage: String = "对准空地查看实尺虚影"
     /// Preserved finished snapshot & editable metadata draft across Virtual 3D Preview <-> AR Placement / Face Retake!
@@ -3448,6 +3453,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func togglePlacementAnchor() {
         if !isPlacementAnchored, let hit = surfaceReticle {
             placementBaseCenter = hit.worldPosition
+            applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         }
         isPlacementAnchored.toggle()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -3457,6 +3463,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     public func rotatePlacement(deltaDegrees: Float) {
         placementYawRadians += deltaDegrees * .pi / 180.0
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         evaluateARPlacementCollision()
     }
 
@@ -3465,58 +3472,283 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let s = sin(placementYawRadians)
         let right = SIMD3<Float>(c, 0, -s)
         let fwd = SIMD3<Float>(s, 0, c)
-        placementBaseCenter += right * dxMeters + SIMD3<Float>(0, dyMeters, 0) + fwd * dzMeters
+        placementBaseCenter += right * dxMeters + fwd * dzMeters
+        if placementContactMode == .wallMounted {
+            placementWallMountHeightMeters = max(0.0, min(2.30, placementWallMountHeightMeters + Double(dyMeters)))
+        }
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         evaluateARPlacementCollision()
     }
 
-    /// Snaps placed furniture cleanly onto the true lowest detected room floor (immune to elevated initial plane hits!).
-    public func resetPlacementHeightToFloor() {
+    private func detectPlacementFloorY() -> Float {
         let camPos = SIMD3<Float>(
             latestCameraTransform.columns.3.x, latestCameraTransform.columns.3.y, latestCameraTransform.columns.3.z)
-        var floorY: Float? = meshManager.estimateNearestFloorY(near: placementBaseCenter)
-        // Fallback to lowest detected horizontal ARPlaneAnchor if mesh floor isn't dense yet
-        if floorY == nil, let frame = session.currentFrame {
+        if let meshFloor = meshManager.estimateNearestFloorY(near: placementBaseCenter) {
+            return meshFloor
+        }
+        if let frame = session.currentFrame {
             let planeYs = frame.anchors.compactMap { anchor -> Float? in
                 guard let plane = anchor as? ARPlaneAnchor, plane.alignment == .horizontal else { return nil }
                 return plane.transform.columns.3.y
             }
-            floorY = planeYs.min()
+            if let minPlaneY = planeYs.min() {
+                return minPlaneY
+            }
         }
-        if floorY == nil, let hit = surfaceReticle, hit.worldNormal.y > 0.7 {
-            floorY = hit.worldPosition.y
+        if hasEstablishedRoomFloorFrame {
+            return Float(roomFloorYWorld)
         }
-        let targetY = floorY ?? (camPos.y - 1.35)
-        placementBaseCenter.y = targetY
-        roomFloorYWorld = Double(targetY)
+        if let hit = surfaceReticle, hit.worldNormal.y > 0.7 {
+            return hit.worldPosition.y
+        }
+        return camPos.y - 1.35
+    }
+
+    /// Exact lowest-corner world Y offset relative to `placementBaseCenter.y` for any pitch/roll/scale orientation.
+    private func placementLowestCornerYOffset() -> Float {
+        let qRot =
+            simd_quatf(angle: placementYawRadians, axis: SIMD3<Float>(0, 1, 0))
+            * simd_quatf(angle: placementPitchRadians, axis: SIMD3<Float>(1, 0, 0))
+            * simd_quatf(angle: placementRollRadians, axis: SIMD3<Float>(0, 0, 1))
+        let axX = qRot.act(SIMD3<Float>(1, 0, 0))
+        let axY = qRot.act(SIMD3<Float>(0, 1, 0))
+        let axZ = qRot.act(SIMD3<Float>(0, 0, 1))
+        let sc = max(0.25, min(3.0, placementScaleFactor))
+        let hw = Float(placementWidthMeters) * 0.5 * sc
+        let h = Float(placementHeightMeters) * sc
+        let hd = Float(placementDepthMeters) * 0.5 * sc
+        return min(0, axY.y * h) - abs(axX.y) * hw - abs(axZ.y) * hd
+    }
+
+    /// Enforces physical gravity & architectural contact so furniture NEVER floats unsupported in open air!
+    public func applyPlacementGravityAndContact(snapToWallIfApplicable: Bool = false) {
+        let floorY = detectPlacementFloorY()
+        let minYOff = placementLowestCornerYOffset()
+        let sc = max(0.25, min(3.0, placementScaleFactor))
+        let effDims = placementFloorFace.effectiveDimensions(
+            width: placementWidthMeters * Double(sc),
+            height: placementHeightMeters * Double(sc),
+            depth: placementDepthMeters * Double(sc)
+        )
+
+        switch placementContactMode {
+        case .floorGravity:
+            placementBaseCenter.y = floorY - minYOff
+            placementSupportLabel = "\(placementFloorFace.displayName) · 离地 0cm"
+
+        case .floorAndWallFlush:
+            if snapToWallIfApplicable {
+                _ = snapPlacementToNearestLiDARWall(keepOnFloor: true)
+            } else {
+                placementBaseCenter.y = floorY - minYOff
+                placementSupportLabel = "\(placementFloorFace.displayName) + \(placementWallFace.displayName)"
+            }
+
+        case .stackOnSupport:
+            let halfW = Float(effDims.width * 0.5)
+            let halfD = Float(effDims.depth * 0.5)
+            let centerXZ = SIMD2<Float>(placementBaseCenter.x, placementBaseCenter.z)
+            let meshSupport = meshManager.findSupportSurfaceY(
+                under: centerXZ,
+                halfW: halfW,
+                halfD: halfD,
+                yawRadians: placementYawRadians,
+                floorY: floorY
+            )
+            var bestSupportY = meshSupport.supportY
+            var supportName = meshSupport.isElevatedSupport ? "实测台面" : "地面"
+
+            // Also check saved room furniture in the active room so users can stack directly onto previously placed items!
+            if hasEstablishedRoomFloorFrame {
+                let activeRoomId = roomDocument.activeRoomId
+                let roomFromAR = arFromRoomTransform.inverted()
+                let probeRoom = roomFromAR.apply(
+                    to: SIMD3<Double>(Double(placementBaseCenter.x), Double(floorY), Double(placementBaseCenter.z)))
+                let probeInst = RoomObjectInstance(
+                    assetId: "probe",
+                    name: placementTargetName,
+                    roomId: activeRoomId,
+                    xMeters: probeRoom.x,
+                    yMeters: 0,
+                    zMeters: probeRoom.z,
+                    yawRadians: Double(placementYawRadians) + roomFromAR.yawRadians,
+                    widthMeters: effDims.width,
+                    heightMeters: effDims.height,
+                    depthMeters: effDims.depth
+                )
+                let activeDesign =
+                    roomDocument.designLayouts.first { $0.id == roomDocument.activeLayoutId }?.instances ?? []
+                let candidates = (roomDocument.measuredInstances + activeDesign).filter { $0.roomId == activeRoomId }
+                let roomCeiling =
+                    roomDocument.rooms.first { $0.id == activeRoomId }?.heightMeters ?? 2.60
+                let grav = PlacementGravityEngine.resolveGravityElevation(
+                    for: probeInst,
+                    among: candidates,
+                    floorY: 0.0,
+                    ceilingY: roomCeiling,
+                    mode: .stackOnSupport
+                )
+                if grav.isStackedOnFurniture {
+                    let arTopY = floorY + Float(grav.yMeters)
+                    if arTopY > bestSupportY + 0.01 {
+                        bestSupportY = arTopY
+                        supportName = grav.supportName
+                    }
+                }
+            }
+
+            placementBaseCenter.y = bestSupportY - minYOff
+            let elevCM = max(0.0, (bestSupportY - floorY) * 100.0)
+            placementSupportLabel =
+                elevCM >= 4.0
+                ? String(format: "叠放于「%@」顶面 (离地 %.0fcm)", supportName, elevCM)
+                : "\(placementFloorFace.displayName) · 离地 0cm"
+
+        case .wallMounted:
+            if snapToWallIfApplicable {
+                _ = snapPlacementToNearestLiDARWall(keepOnFloor: false)
+            }
+            let clampedH = max(0.0, min(2.30, placementWallMountHeightMeters))
+            placementWallMountHeightMeters = clampedH
+            placementBaseCenter.y = floorY + Float(clampedH) - minYOff
+            placementSupportLabel = String(format: "墙面挂装(%@) · 离地 %.2fm", placementWallFace.shortLabel, clampedH)
+        }
+    }
+
+    public func setPlacementContactMode(_ mode: PlacementContactMode) {
+        placementContactMode = mode
+        if mode != .wallMounted {
+            placementDragVerticalMode = false
+        }
+        if mode == .floorAndWallFlush || mode == .wallMounted {
+            isPlacementAnchored = true
+            _ = snapPlacementToNearestLiDARWall(keepOnFloor: mode == .floorAndWallFlush)
+        } else {
+            applyPlacementGravityAndContact(snapToWallIfApplicable: false)
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        evaluateARPlacementCollision()
+        lastStatusMessage = "放置约束：\(placementSupportLabel)"
+    }
+
+    /// Snaps the selected `placementWallFace` strictly flush against the nearest real scanned LiDAR wall!
+    @discardableResult
+    public func snapPlacementToNearestLiDARWall(keepOnFloor: Bool = true) -> Bool {
+        let floorY = detectPlacementFloorY()
+        guard let wall = meshManager.findNearestVerticalWall(near: placementBaseCenter, floorY: floorY) else {
+            applyPlacementGravityAndContact(snapToWallIfApplicable: false)
+            lastStatusMessage = "附近 2.6m 内尚未扫到竖直墙面，请先扫过目标墙体再点贴墙"
+            return false
+        }
+        let sc = max(0.25, min(3.0, placementScaleFactor))
+        let nInD = SIMD2<Double>(Double(wall.inwardNormalXZ.x), Double(wall.inwardNormalXZ.y))
+        let alignedYaw = Float(placementWallFace.alignedYaw(forWallInwardNormal: nInD))
+        placementYawRadians = alignedYaw
+
+        let qRot =
+            simd_quatf(angle: placementYawRadians, axis: SIMD3<Float>(0, 1, 0))
+            * simd_quatf(angle: placementPitchRadians, axis: SIMD3<Float>(1, 0, 0))
+            * simd_quatf(angle: placementRollRadians, axis: SIMD3<Float>(0, 0, 1))
+        let axX = qRot.act(SIMD3<Float>(1, 0, 0))
+        let axY = qRot.act(SIMD3<Float>(0, 1, 0))
+        let axZ = qRot.act(SIMD3<Float>(0, 0, 1))
+        let hw = Float(placementWidthMeters) * 0.5 * sc
+        let hh = Float(placementHeightMeters) * 0.5 * sc
+        let hd = Float(placementDepthMeters) * 0.5 * sc
+        let nInF = wall.inwardNormalXZ
+        let projHalf =
+            abs(simd_dot(SIMD2<Float>(axX.x, axX.z), nInF)) * hw
+            + abs(simd_dot(SIMD2<Float>(axY.x, axY.z), nInF)) * hh
+            + abs(simd_dot(SIMD2<Float>(axZ.x, axZ.z), nInF)) * hd
+        let gap: Float = 0.006
+
+        let targetBoxCenterX = wall.pointOnWall.x + nInF.x * (projHalf + gap)
+        let targetBoxCenterZ = wall.pointOnWall.z + nInF.y * (projHalf + gap)
+        placementBaseCenter.x = targetBoxCenterX - axY.x * hh
+        placementBaseCenter.z = targetBoxCenterZ - axY.z * hh
+        let minYOff = placementLowestCornerYOffset()
+        if keepOnFloor {
+            placementBaseCenter.y = floorY - minYOff
+            placementSupportLabel = "\(placementFloorFace.displayName) + \(placementWallFace.displayName)"
+        } else {
+            let clampedH = max(0.0, min(2.30, placementWallMountHeightMeters))
+            placementBaseCenter.y = floorY + Float(clampedH) - minYOff
+            placementSupportLabel = String(format: "墙面挂装(%@) · 离地 %.2fm", placementWallFace.shortLabel, clampedH)
+        }
         isPlacementAnchored = true
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         evaluateARPlacementCollision()
-        lastStatusMessage = String(format: "已贴地重置高度（地面 Y=%.2fm）", targetY)
+        lastStatusMessage = "已将「\(placementTargetName)」\(placementWallFace.displayName)对齐实测墙面 ✓"
+        return true
+    }
+
+    /// Cycles which vertical face of the furniture touches the wall (`背面 → 右侧 → 正面 → 左侧`) and re-snaps flush!
+    public func cyclePlacementWallFace() {
+        placementWallFace = placementWallFace.nextClockwise
+        if placementContactMode != .wallMounted {
+            placementContactMode = .floorAndWallFlush
+        }
+        _ = snapPlacementToNearestLiDARWall(keepOnFloor: placementContactMode != .wallMounted)
+    }
+
+    /// Cycles which face of the furniture rests on the floor / horizontal support (`底面 / 背面 / 左侧 / 右侧 / 正面 / 顶面`).
+    public func cyclePlacementFloorFace() {
+        placementFloorFace = placementFloorFace.nextFace
+        placement3AxisRotateMode = false
+        let pr = placementFloorFace.eulerPitchRoll
+        placementPitchRadians = pr.pitch
+        placementRollRadians = pr.roll
+        applyPlacementGravityAndContact(snapToWallIfApplicable: placementContactMode == .floorAndWallFlush)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        evaluateARPlacementCollision()
+        lastStatusMessage = "已切换着地面：\(placementFloorFace.displayName)"
+    }
+
+    /// Snaps placed furniture cleanly onto the true lowest detected room floor (immune to elevated initial plane hits!).
+    public func resetPlacementHeightToFloor() {
+        let targetY = detectPlacementFloorY()
+        if placementContactMode == .wallMounted {
+            placementContactMode = .floorGravity
+            placementDragVerticalMode = false
+        }
+        let minYOff = placementLowestCornerYOffset()
+        placementBaseCenter.y = targetY - minYOff
+        roomFloorYWorld = Double(targetY)
+        placementSupportLabel = "\(placementFloorFace.displayName) · 离地 0cm"
+        isPlacementAnchored = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        evaluateARPlacementCollision()
+        lastStatusMessage = String(format: "已重力贴地（地面 Y=%.2fm）", targetY)
     }
 
     public func resetPlacementTiltAndScale() {
+        placementFloorFace = .bottomNegY
         placementPitchRadians = 0
         placementRollRadians = 0
         placementScaleFactor = 1.0
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         evaluateARPlacementCollision()
-        lastStatusMessage = "已恢复水平放正与 1:1 真实尺寸"
+        lastStatusMessage = "已恢复底面贴地放正与 1:1 真实尺寸"
     }
 
     /// Handles direct 1-finger screen drag in AR Placement:
-    /// - Default: slides furniture smoothly in camera-relative horizontal XZ plane
-    /// - When `placementDragVerticalMode` is ON: lifts/lowers vertical Y elevation
-    /// - When `placement3AxisRotateMode` is ON: tilts Pitch/Roll in 3D
+    /// - Default: slides furniture smoothly in camera-relative horizontal XZ plane while obeying gravity!
+    /// - In `.wallMounted` mode when `placementDragVerticalMode` is ON: adjusts wall-mount elevation cleanly
+    /// - When `placement3AxisRotateMode` is ON: tilts Pitch/Roll in 3D while keeping lowest corner grounded
     public func handleARPlacementPan(dxPoints: Float, dyPoints: Float) {
         isPlacementAnchored = true
         if placement3AxisRotateMode {
             placementYawRadians += dxPoints * 0.010
             placementPitchRadians = max(-Float.pi * 0.48, min(Float.pi * 0.48, placementPitchRadians + dyPoints * 0.010))
+            applyPlacementGravityAndContact(snapToWallIfApplicable: false)
             evaluateARPlacementCollision()
             return
         }
-        if placementDragVerticalMode {
-            placementBaseCenter.y -= dyPoints * 0.0032
+        if placementDragVerticalMode && placementContactMode == .wallMounted {
+            placementWallMountHeightMeters = max(
+                0.0, min(2.30, placementWallMountHeightMeters - Double(dyPoints) * 0.0032))
+            applyPlacementGravityAndContact(snapToWallIfApplicable: false)
             evaluateARPlacementCollision()
             return
         }
@@ -3530,6 +3762,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let camFwd = simd_length(camFwdRaw) > 1e-4 ? simd_normalize(camFwdRaw) : SIMD3<Float>(0, 0, -1)
         let camRight = simd_normalize(SIMD3<Float>(-camFwd.z, 0, camFwd.x))
         placementBaseCenter += camRight * (dxPoints * speed) + camFwd * (-dyPoints * speed)
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         evaluateARPlacementCollision()
     }
 
@@ -3543,6 +3776,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         } else {
             placementYawRadians -= deltaRadians
         }
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         evaluateARPlacementCollision()
     }
 
@@ -3571,6 +3805,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             placementBaseCenter.x = camPos.x + dirXZ.x * targetDist
             placementBaseCenter.z = camPos.z + dirXZ.z * targetDist
         }
+        applyPlacementGravityAndContact(snapToWallIfApplicable: false)
         evaluateARPlacementCollision()
     }
 
@@ -3710,17 +3945,42 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     public func savePlacedFurnitureToDesignLayout() {
-        if abs(placementPitchRadians) > 0.02 || abs(placementRollRadians) > 0.02 {
-            lastStatusMessage = "当前排布方案仅支持水平 4-DoF 姿态，请先点「放正」恢复水平后再存入方案"
+        let pr = placementFloorFace.eulerPitchRoll
+        let hasArbitraryTilt =
+            abs(placementPitchRadians - pr.pitch) > 0.03 || abs(placementRollRadians - pr.roll) > 0.03
+        if hasArbitraryTilt {
+            lastStatusMessage = "当前排布方案仅支持正交贴地姿态，请先点「放正」或选定贴地面后再存入方案"
             return
         }
         let sc = Double(max(0.25, min(3.0, placementScaleFactor)))
-        let baseAR = SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z))
+        let effDims = placementFloorFace.effectiveDimensions(
+            width: placementWidthMeters * sc,
+            height: placementHeightMeters * sc,
+            depth: placementDepthMeters * sc
+        )
+        let effStds = placementFloorFace.effectiveDimensions(
+            width: placementWidthStdMeters * sc,
+            height: placementHeightStdMeters * sc,
+            depth: placementDepthStdMeters * sc
+        )
+        // Compute exact world-space horizontal center & lowest grounded base Y of the oriented furniture!
+        let qRot =
+            simd_quatf(angle: placementYawRadians, axis: SIMD3<Float>(0, 1, 0))
+            * simd_quatf(angle: placementPitchRadians, axis: SIMD3<Float>(1, 0, 0))
+            * simd_quatf(angle: placementRollRadians, axis: SIMD3<Float>(0, 0, 1))
+        let axY = qRot.act(SIMD3<Float>(0, 1, 0))
+        let centerAR = placementBaseCenter + axY * (Float(placementHeightMeters * sc) * 0.5)
+        let lowestYAR = placementBaseCenter.y + placementLowestCornerYOffset()
+        let baseAR = SIMD3<Double>(Double(centerAR.x), Double(lowestYAR), Double(centerAR.z))
+
         ensureRoomFloorFrameEstablished(nearARBase: baseAR)
         let roomFromAR = arFromRoomTransform.inverted()
         let roomPt = roomFromAR.apply(to: baseAR)
         let yawRoom = Double(placementYawRadians) + roomFromAR.yawRadians
-        let elevationY = max(0.0, roomPt.y)
+        let elevationY =
+            (placementContactMode == .floorGravity || placementContactMode == .floorAndWallFlush)
+            ? 0.0
+            : max(0.0, roomPt.y)
 
         let inst = RoomObjectInstance(
             assetId: selectedAssetForFitId ?? UUID().uuidString,
@@ -3732,16 +3992,18 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             yMeters: elevationY,
             zMeters: roomPt.z,
             yawRadians: yawRoom,
-            widthMeters: placementWidthMeters * sc,
-            heightMeters: placementHeightMeters * sc,
-            depthMeters: placementDepthMeters * sc,
-            widthStdMeters: placementWidthStdMeters * sc,
-            heightStdMeters: placementHeightStdMeters * sc,
-            depthStdMeters: placementDepthStdMeters * sc,
+            widthMeters: effDims.width,
+            heightMeters: effDims.height,
+            depthMeters: effDims.depth,
+            widthStdMeters: effStds.width,
+            heightStdMeters: effStds.height,
+            depthStdMeters: effStds.depth,
             depthObserved: placementDepthObserved,
             hasUnboundedUnknownFace: placementHasUnboundedUnknownFace,
             swingClearanceMeters: placementSwingMeters * sc,
-            swingOpenEnabled: placementShowSwing
+            swingOpenEnabled: placementShowSwing && placementFloorFace == .bottomNegY,
+            contactMode: placementContactMode,
+            wallContactFace: placementWallFace
         )
         if let idx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) {
             roomDocument.designLayouts[idx].instances.append(inst)
@@ -4159,7 +4421,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             // Live AR Placement reticle tracking & real-time LiDAR obstacle collision check (~10 Hz)
             if self.appScanMode == .arPlacement {
                 if !self.isPlacementAnchored, let hit = self.surfaceReticle {
-                    self.placementBaseCenter = hit.worldPosition
+                    self.placementBaseCenter.x = hit.worldPosition.x
+                    self.placementBaseCenter.z = hit.worldPosition.z
+                    self.applyPlacementGravityAndContact(snapToWallIfApplicable: false)
                 }
                 if self.frameCounter % 6 == 0 {
                     self.evaluateARPlacementCollision()
