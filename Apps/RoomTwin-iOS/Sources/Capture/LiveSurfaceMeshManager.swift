@@ -249,8 +249,19 @@ public final class LiveSurfaceMeshManager {
             }
         }
 
-        // Bucket unpainted background wall samples by (angleBin 15°, offsetBin 8cm)
-        var wallBuckets: [Int: (nSum: SIMD3<Float>, dSum: Float, count: Int)] = [:]
+        // Bucket unpainted background wall samples by (angleBin 15°, offsetBin 8cm) and track architectural extent
+        // so ONLY true room-scale background walls (extending well above the cabinet or >= 2.2m wide) are stripped,
+        // NEVER an unpainted continuation of the cabinet's own front or side panel!
+        struct WallBucket {
+            var nSum: SIMD3<Float> = .zero
+            var dSum: Float = 0
+            var count: Int = 0
+            var minY: Float = .greatestFiniteMagnitude
+            var maxY: Float = -.greatestFiniteMagnitude
+            var minU: Float = .greatestFiniteMagnitude
+            var maxU: Float = -.greatestFiniteMagnitude
+        }
+        var wallBuckets: [Int: WallBucket] = [:]
         for s in unpaintedWallSamples {
             var n = s.n
             // Canonicalize normal hemisphere so +n and -n map to same wall plane
@@ -260,14 +271,26 @@ public final class LiveSurfaceMeshManager {
             let d = simd_dot(n, s.p)
             let dBin = Int(floor(d / 0.08))
             let key = angBin * 10000 + dBin
-            var cur = wallBuckets[key] ?? (SIMD3<Float>.zero, 0, 0)
+            let tangent = SIMD3<Float>(-n.z, 0, n.x)
+            let uCoord = simd_dot(tangent, s.p)
+            var cur = wallBuckets[key] ?? WallBucket()
             cur.nSum += n
             cur.dSum += d
             cur.count += 1
+            cur.minY = min(cur.minY, s.p.y)
+            cur.maxY = max(cur.maxY, s.p.y)
+            cur.minU = min(cur.minU, uCoord)
+            cur.maxU = max(cur.maxU, uCoord)
             wallBuckets[key] = cur
         }
         let backgroundWalls: [WallPlane] = wallBuckets.values.compactMap { b in
             guard b.count >= 45, simd_length(b.nSum) > 1e-3 else { return nil }
+            let wallHeightSpan = b.maxY - b.minY
+            let wallHorizSpan = b.maxU - b.minU
+            let extendsAboveObject = b.maxY > maxPainted.y + 0.35
+            guard extendsAboveObject || wallHeightSpan >= 1.65 || wallHorizSpan >= 2.20 else {
+                return nil
+            }
             let n = simd_normalize(b.nSum)
             return WallPlane(normal: n, d: b.dSum / Float(b.count))
         }

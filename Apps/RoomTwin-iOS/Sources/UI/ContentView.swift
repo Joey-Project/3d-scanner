@@ -391,10 +391,10 @@ public struct ContentView: View {
                     .font(.caption2.monospaced())
                     .foregroundStyle(.orange)
                 Spacer()
-                Button("-5cm") { capture.adjustLatestOpeningHeight(deltaMeters: -0.05) }
-                Button("+5cm") { capture.adjustLatestOpeningHeight(deltaMeters: 0.05) }
+                Button("-5cm") { capture.adjustLatestOpeningHeight(deltaMeters: -0.05, openingId: op.id) }
+                Button("+5cm") { capture.adjustLatestOpeningHeight(deltaMeters: 0.05, openingId: op.id) }
                 Button(op.kind == .doorway ? "采用 2.05m" : "采用 1.20m") {
-                    capture.applyOpeningHeightPreset(meters: op.kind == .doorway ? 2.05 : 1.20)
+                    capture.applyOpeningHeightPreset(meters: op.kind == .doorway ? 2.05 : 1.20, openingId: op.id)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)

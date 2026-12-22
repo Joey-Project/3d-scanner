@@ -269,6 +269,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public var suspendedReviewSnapshot: CompletedObjectSnapshot?
     public var suspendedReviewDraft: ObjectReviewDraft?
     private var hasExplicitlyClearedRoomOpenings: Bool = false
+    private var removedOpeningCentersAR: [SIMD3<Float>] = []
     /// Active single-face direct photo retake mode (launched from 3D Preview tap on any face).
     @Published public var faceRetakeTarget: PrimitiveFace?
     private var faceRetakeSnapshot: CompletedObjectSnapshot?
@@ -2064,7 +2065,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 hasExplicitlyClearedRoomOpenings = false
             } else {
                 // Rebase all previously persisted openings into the updated room coordinate origin first,
-                // then merge any newly marked session openings without discarding saved openings!
+                // prune any individually undone committed openings, then merge newly marked session openings!
                 for oIdx in roomDocument.rooms[idx].openings.indices {
                     let op = roomDocument.rooms[idx].openings[oIdx]
                     let sNew = rebasePoint(SIMD3<Double>(op.startX, op.floorOffsetMeters, op.startZ))
@@ -2074,6 +2075,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                     roomDocument.rooms[idx].openings[oIdx].endX = eNew.x
                     roomDocument.rooms[idx].openings[oIdx].endZ = eNew.z
                     roomDocument.rooms[idx].openings[oIdx].floorOffsetMeters = max(0.0, sNew.y)
+                }
+                if !removedOpeningCentersAR.isEmpty {
+                    let removedRooms = removedOpeningCentersAR.map { pt in
+                        roomFromAR.apply(to: SIMD3<Double>(Double(pt.x), Double(pt.y), Double(pt.z)))
+                    }
+                    roomDocument.rooms[idx].openings.removeAll { savedOp in
+                        removedRooms.contains { rm in
+                            hypot(savedOp.centerXZ.x - rm.x, savedOp.centerXZ.y - rm.z) < 0.35
+                        }
+                    }
+                    removedOpeningCentersAR.removeAll()
                 }
                 for newOp in openingRecords {
                     if let matchIdx = roomDocument.rooms[idx].openings.firstIndex(where: {
@@ -2119,6 +2131,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             establishedFloorFrameRoomIds.insert(oldId)
         }
         roomDocument.activeRoomId = id
+        roomDocument.measuredInstances = RoomLODManager.assignLODs(
+            instances: roomDocument.measuredInstances,
+            activeFocusInstanceId: nil,
+            activeRoomId: id
+        )
         if let savedTf = arFromRoomByRoomId[id] {
             arFromRoomTransform = savedTf
             roomFloorYWorld = savedTf.ty
@@ -2202,6 +2219,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
 
         roomDocument.activeRoomId = targetRoomId
+        roomDocument.measuredInstances = RoomLODManager.assignLODs(
+            instances: roomDocument.measuredInstances,
+            activeFocusInstanceId: nil,
+            activeRoomId: targetRoomId
+        )
         pendingRelocalizationTargetRoomId = nil
         arFromRoomTransform = newARFromRoom
         roomFloorYWorld = newARFromRoom.ty
@@ -2236,6 +2258,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             roomDocument.rooms.append(isolatedRoom)
         }
         roomDocument.activeRoomId = submapId
+        roomDocument.measuredInstances = RoomLODManager.assignLODs(
+            instances: roomDocument.measuredInstances,
+            activeFocusInstanceId: nil,
+            activeRoomId: submapId
+        )
         arFromRoomTransform = Transform4DoF()
         hasEstablishedRoomFloorFrame = false
         pendingChangeEvent = nil
@@ -2590,8 +2617,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         markedRoomOpenings.last(where: { !$0.heightObserved })
     }
 
-    public func adjustLatestOpeningHeight(deltaMeters: Float) {
-        guard let idx = markedRoomOpenings.indices.last else { return }
+    public func adjustLatestOpeningHeight(deltaMeters: Float, openingId: String? = nil) {
+        let targetIdx =
+            openingId.flatMap { id in markedRoomOpenings.firstIndex(where: { $0.id == id }) }
+            ?? markedRoomOpenings.lastIndex(where: { !$0.heightObserved })
+            ?? markedRoomOpenings.indices.last
+        guard let idx = targetIdx else { return }
         markedRoomOpenings[idx].heightMeters = max(0.40, min(3.20, markedRoomOpenings[idx].heightMeters + deltaMeters))
         markedRoomOpenings[idx].heightObserved = true
         refreshLiveRoomShellEstimate()
@@ -2601,8 +2632,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         )
     }
 
-    public func applyOpeningHeightPreset(meters: Float) {
-        guard let idx = markedRoomOpenings.indices.last else { return }
+    public func applyOpeningHeightPreset(meters: Float, openingId: String? = nil) {
+        let targetIdx =
+            openingId.flatMap { id in markedRoomOpenings.firstIndex(where: { $0.id == id }) }
+            ?? markedRoomOpenings.lastIndex(where: { !$0.heightObserved })
+            ?? markedRoomOpenings.indices.last
+        guard let idx = targetIdx else { return }
         markedRoomOpenings[idx].heightMeters = max(0.40, min(3.20, meters))
         markedRoomOpenings[idx].heightObserved = true
         refreshLiveRoomShellEstimate()
@@ -2904,8 +2939,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func undoLastRoomOpening() {
         if !pendingOpeningPointsWorld.isEmpty {
             pendingOpeningPointsWorld.removeLast()
-        } else if !markedRoomOpenings.isEmpty {
-            markedRoomOpenings.removeLast()
+        } else if let removed = markedRoomOpenings.popLast() {
+            removedOpeningCentersAR.append((removed.startWorld + removed.endWorld) * 0.5)
             if markedRoomOpenings.isEmpty {
                 hasExplicitlyClearedRoomOpenings = true
             }
@@ -2917,6 +2952,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         markedRoomOpenings.removeAll()
         pendingOpeningPointsWorld.removeAll()
         openingBrushSamplesWorld.removeAll()
+        removedOpeningCentersAR.removeAll()
         hasExplicitlyClearedRoomOpenings = true
         refreshLiveRoomShellEstimate()
     }
@@ -3498,7 +3534,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 sideProfileFace: sideProfileCheckFace,
                 translucentRelocalizeTint: is4DoFAlignMode,
                 surfaceOpticalKind: activeOpticalKind,
-                roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
+                roomContextInstances: showRoomContextOverlay
+                    ? roomDocument.measuredInstances.filter { $0.roomId == roomDocument.activeRoomId } : [],
                 arSessionFromRoomTransform: arFromRoomTransform,
                 roomShellPreview: appScanMode == .fullRoom ? liveRoomShellPreview : nil,
                 arPlacementGhost: buildCurrentARPlacementGhost(renderer: renderer)
@@ -3562,7 +3599,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             sideProfileFace: sideProfileCheckFace,
             translucentRelocalizeTint: is4DoFAlignMode,
             surfaceOpticalKind: activeOpticalKind,
-            roomContextInstances: showRoomContextOverlay ? roomDocument.measuredInstances : [],
+            roomContextInstances: showRoomContextOverlay
+                ? roomDocument.measuredInstances.filter { $0.roomId == roomDocument.activeRoomId } : [],
             arSessionFromRoomTransform: arFromRoomTransform,
             roomShellPreview: appScanMode == .fullRoom ? liveRoomShellPreview : nil,
             arPlacementGhost: buildCurrentARPlacementGhost(renderer: renderer)
