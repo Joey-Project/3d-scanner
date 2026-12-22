@@ -92,6 +92,20 @@ public struct RoomOpeningMarker: Sendable, Identifiable {
     }
 }
 
+public struct ObjectReviewDraft: Sendable {
+    public var snapshotId: String
+    public var objectName: String
+    public var rigidity: ObjectRigidity
+    public var surfaceOpticalKind: SurfaceOpticalKind
+    public var isReferenceItem: Bool
+    public var addToMeasuredRoom: Bool
+    public var savedAssetId: String?
+    public var savedName: String
+    public var savedRigidity: ObjectRigidity
+    public var savedOpticalKind: SurfaceOpticalKind
+    public var savedIsReferenceItem: Bool
+}
+
 public struct CompletedObjectSnapshot: Sendable, Identifiable {
     public let id: String = UUID().uuidString
     public let shape: FittedShapeState
@@ -240,8 +254,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public var placementPinchScaleMode: Bool = false
     @Published public private(set) var placementCollisionStatus: FitDecisionStatus = .pass
     @Published public private(set) var placementCollisionMessage: String = "对准空地查看实尺虚影"
-    /// Preserved finished snapshot when toggling between Virtual 3D Preview and Live AR Placement or Face Retake!
+    /// Preserved finished snapshot & editable metadata draft across Virtual 3D Preview <-> AR Placement / Face Retake!
     @Published public var suspendedReviewSnapshot: CompletedObjectSnapshot?
+    public var suspendedReviewDraft: ObjectReviewDraft?
+    private var hasExplicitlyClearedRoomOpenings: Bool = false
     /// Active single-face direct photo retake mode (launched from 3D Preview tap on any face).
     @Published public var faceRetakeTarget: PrimitiveFace?
     private var faceRetakeSnapshot: CompletedObjectSnapshot?
@@ -821,6 +837,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         currentEpochIndex = 1
 
         completedSnapshot = nil
+        suspendedReviewSnapshot = nil
+        suspendedReviewDraft = nil
         selectedAssetForFitId = nil
         libraryFitPlacementCenter = nil
         libraryFitPlacementYaw = nil
@@ -1831,13 +1849,19 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             return
         }
 
-        // Check if this overlaps an existing measured object in the room -> trigger ChangeDetectionEngine or update in place!
+        // Check if this overlaps an existing saved measured object from a prior scan/session:
+        // Record the raw current-session AR observation for Tier 1 relocalization WITHOUT overwriting
+        // the saved reference pose until registration succeeds (or the user resolves a real move)!
         if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
             item.roomId == activeRoomId
                 && (item.name == cleanName
                     || hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.45)
         }) {
             let existing = roomDocument.measuredInstances[existingIdx]
+            if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+                currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
+                    centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+            }
             if let change = ChangeDetectionEngine.detectChange(
                 previous: existing,
                 newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
@@ -1845,19 +1869,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             ) {
                 pendingChangeEvent = change
                 pendingChangeObservation = (SIMD3<Double>(centerRoom.x, floorY, centerRoom.z), yawRoom)
-                lastStatusMessage = "检测到「\(existing.name)」发生位姿变化，请确认是否隔离出刚性锚点池"
+                lastStatusMessage = "检测到「\(existing.name)」发生位姿变化（已记录本会话重定位观测，请确认或执行 Tier 1 对齐）"
                 return
             } else {
-                // Unmoved match: update existing instance in place (idempotent re-save, zero overlap duplicates!)
+                // Preserve existing saved reference pose unchanged; only refresh metadata/dimensions & epoch!
                 var updated = existing
-                updated.assetId = snapshot.id
                 updated.name = cleanName
                 updated.rigidity = rigidity
                 updated.surfaceOpticalKind = resolvedOptical
-                updated.xMeters = centerRoom.x
-                updated.yMeters = floorY
-                updated.zMeters = centerRoom.z
-                updated.yawRadians = yawRoom
                 updated.widthMeters = snapshot.primitive.widthMeters
                 updated.heightMeters = snapshot.primitive.heightMeters
                 updated.depthMeters = resolvedDepth
@@ -1867,14 +1886,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
                 updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
                 roomDocument.measuredInstances[existingIdx] = updated
-                if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
-                    currentSessionRigidAnchors[updated.id] = SIMD3<Double>(
-                        centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
-                } else {
-                    currentSessionRigidAnchors.removeValue(forKey: updated.id)
-                }
                 saveRoomDocument()
-                lastStatusMessage = "已更新房间实测中的「\(cleanName)」"
+                lastStatusMessage = "已匹配既有锚点「\(cleanName)」（保留原参考坐标，已采集重定位观测）"
                 return
             }
         }
@@ -2012,6 +2025,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             roomDocument.rooms[idx].footprintStyle = roomFootprintStyle
             if !openingRecords.isEmpty {
                 roomDocument.rooms[idx].openings = openingRecords
+                hasExplicitlyClearedRoomOpenings = false
+            } else if hasExplicitlyClearedRoomOpenings {
+                // User explicitly cleared/undid all openings -> persist empty list rather than retaining stale ones!
+                roomDocument.rooms[idx].openings = []
+                hasExplicitlyClearedRoomOpenings = false
             } else {
                 // Rebase previously persisted openings into the updated room coordinate origin
                 for oIdx in roomDocument.rooms[idx].openings.indices {
@@ -2381,6 +2399,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             surfaceOpticalKind: snap.surfaceOpticalKind,
             bakedTextures: updatedTex
         )
+        if suspendedReviewDraft?.snapshotId == snap.id {
+            suspendedReviewDraft?.snapshotId = updatedSnap.id
+        }
         faceRetakeTarget = nil
         faceRetakeSnapshot = nil
         workflowStage = .completed
@@ -2731,6 +2752,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             pendingOpeningPointsWorld.removeLast()
         } else if !markedRoomOpenings.isEmpty {
             markedRoomOpenings.removeLast()
+            if markedRoomOpenings.isEmpty {
+                hasExplicitlyClearedRoomOpenings = true
+            }
         }
         refreshLiveRoomShellEstimate()
     }
@@ -2739,6 +2763,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         markedRoomOpenings.removeAll()
         pendingOpeningPointsWorld.removeAll()
         openingBrushSamplesWorld.removeAll()
+        hasExplicitlyClearedRoomOpenings = true
         refreshLiveRoomShellEstimate()
     }
 
@@ -3004,10 +3029,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     public func savePlacedFurnitureToDesignLayout() {
+        if abs(placementPitchRadians) > 0.02 || abs(placementRollRadians) > 0.02 {
+            lastStatusMessage = "当前排布方案仅支持水平 4-DoF 姿态，请先点「放正」恢复水平后再存入方案"
+            return
+        }
+        let sc = Double(max(0.25, min(3.0, placementScaleFactor)))
         let roomFromAR = arFromRoomTransform.inverted()
         let roomPt = roomFromAR.apply(
             to: SIMD3<Double>(Double(placementBaseCenter.x), Double(placementBaseCenter.y), Double(placementBaseCenter.z)))
         let yawRoom = Double(placementYawRadians) + roomFromAR.yawRadians
+        let elevationY = max(0.0, Double(placementBaseCenter.y) - roomFloorYWorld)
 
         let inst = RoomObjectInstance(
             assetId: selectedAssetForFitId ?? UUID().uuidString,
@@ -3016,16 +3047,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             rigidity: placementRigidity,
             surfaceOpticalKind: placementOpticalKind,
             xMeters: roomPt.x,
-            yMeters: 0,
+            yMeters: elevationY,
             zMeters: roomPt.z,
             yawRadians: yawRoom,
-            widthMeters: placementWidthMeters,
-            heightMeters: placementHeightMeters,
-            depthMeters: placementDepthMeters,
-            widthStdMeters: placementWidthStdMeters,
-            heightStdMeters: placementWidthStdMeters,
-            depthStdMeters: placementDepthStdMeters,
-            swingClearanceMeters: placementSwingMeters,
+            widthMeters: placementWidthMeters * sc,
+            heightMeters: placementHeightMeters * sc,
+            depthMeters: placementDepthMeters * sc,
+            widthStdMeters: placementWidthStdMeters * sc,
+            heightStdMeters: placementWidthStdMeters * sc,
+            depthStdMeters: placementDepthStdMeters * sc,
+            swingClearanceMeters: placementSwingMeters * sc,
             swingOpenEnabled: placementShowSwing
         )
         if let idx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) {

@@ -1341,6 +1341,15 @@ final class RoomTwinCoreTests: XCTestCase {
             corridor1Meters: 1.00, corridor2Meters: 1.00, hasUnboundedUnknownFace: true
         )
         XCTAssertEqual(unknownTurn.status, .blockedByUnknown)
+
+        // Slightly wider than corridor but within measurement uncertainty -> marginalNeedsRemeasure (NOT definite fail!)
+        let uncertainWidthTurn = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 1.20, objectLengthStdMeters: 0.008,
+            objectWidthMeters: 1.005, objectWidthStdMeters: 0.020,
+            corridor1Meters: 1.000, corridor2Meters: 1.200, corridorStdMeters: 0.010
+        )
+        XCTAssertEqual(uncertainWidthTurn.status, .marginalNeedsRemeasure)
+        XCTAssertGreaterThan(uncertainWidthTurn.passProbability, 0.01)
     }
 
     func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {

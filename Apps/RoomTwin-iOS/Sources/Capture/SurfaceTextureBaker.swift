@@ -330,7 +330,24 @@ public enum SurfaceTextureBaker {
             if previewMode == .geometry {
                 modelRoot.addChildNode(makeWireframeBoxNode(width: Float(w), height: Float(h), depth: Float(d)))
                 if !contourSegments.isEmpty {
-                    modelRoot.addChildNode(makeContourLinesNode(segments: contourSegments))
+                    // Transform world-axis contour offsets into the canonical fitted local frame!
+                    let toFittedLocal: (SIMD3<Float>) -> SIMD3<Float>
+                    if shape.detectedKind == .planar {
+                        let u = shape.planeAxisUWorld
+                        let v = shape.planeAxisVWorld
+                        let n = shape.planeNormalWorld
+                        toFittedLocal = { p in
+                            SIMD3<Float>(simd_dot(p, u), simd_dot(p, v), simd_dot(p, n))
+                        }
+                    } else {
+                        let c = Float(cos(-shape.yawRadians))
+                        let s = Float(sin(-shape.yawRadians))
+                        toFittedLocal = { p in
+                            SIMD3<Float>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z)
+                        }
+                    }
+                    let localSegs = contourSegments.map { (toFittedLocal($0.0), toFittedLocal($0.1)) }
+                    modelRoot.addChildNode(makeContourLinesNode(segments: localSegs))
                 }
             }
         }

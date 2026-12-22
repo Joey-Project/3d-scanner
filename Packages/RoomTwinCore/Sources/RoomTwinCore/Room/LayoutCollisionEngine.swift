@@ -136,16 +136,31 @@ public enum LayoutCollisionEngine {
             )
         }
 
-        // Direct straight-width feasibility check first
+        // Evaluate straight-width clearance WITH uncertainty propagation before checking the L-turn!
         let minCorridor = min(corridor1Meters, corridor2Meters)
-        if objWidth >= minCorridor {
-            let gap = minCorridor - objWidth
+        let widthGap = minCorridor - objWidth
+        let widthStd = max(1e-4, hypot(sW, sC))
+        let widthProb = 0.5 * erfc(-(widthGap / widthStd) / sqrt(2.0))
+        if widthProb <= 0.01 {
             return CorridorTurnAssessment(
                 status: .fail,
-                minClearanceMeters: gap,
-                clearanceStdMeters: hypot(sW, sC),
-                passProbability: 0.0,
-                summaryText: String(format: "确定卡住：物体宽 %.0fmm ≥ 走廊最窄 %.0fmm", objWidth * 1000, minCorridor * 1000)
+                minClearanceMeters: widthGap,
+                clearanceStdMeters: widthStd,
+                passProbability: widthProb,
+                summaryText: String(
+                    format: "确定卡住：物体宽 %.0fmm ≥ 走廊最窄 %.0fmm（余量 %.0f±%.0fmm）",
+                    objWidth * 1000, minCorridor * 1000, widthGap * 1000, widthStd * 1000)
+            )
+        }
+        if objWidth >= minCorridor {
+            return CorridorTurnAssessment(
+                status: .marginalNeedsRemeasure,
+                minClearanceMeters: widthGap,
+                clearanceStdMeters: widthStd,
+                passProbability: widthProb,
+                summaryText: String(
+                    format: "直行宽度临界：物体宽 %.0fmm vs 走廊 %.0fmm（余量 %+.0f±%.0fmm · P=%.1f%%）",
+                    objWidth * 1000, minCorridor * 1000, widthGap * 1000, widthStd * 1000, widthProb * 100)
             )
         }
 
@@ -171,7 +186,12 @@ public enum LayoutCollisionEngine {
         let dW = (maxPassableLength(c1: corridor1Meters, c2: corridor2Meters, w: objWidth + eps) - maxL) / eps
         let variance = sL * sL + (dW * sW) * (dW * sW) + (dC1 * sC) * (dC1 * sC) + (dC2 * sC) * (dC2 * sC)
         let stdDev = sqrt(max(1e-9, variance))
-        let prob = 0.5 * erfc(-(clearance / stdDev) / sqrt(2.0))
+        let turnProb = 0.5 * erfc(-(clearance / stdDev) / sqrt(2.0))
+
+        // Respect the tighter of straight-width feasibility and L-turn feasibility!
+        let prob = min(turnProb, widthProb)
+        let effectiveClearance = (widthProb < turnProb) ? widthGap : clearance
+        let effectiveStd = (widthProb < turnProb) ? widthStd : stdDev
 
         let status: FitDecisionStatus
         if prob >= 0.99 {
@@ -185,14 +205,14 @@ public enum LayoutCollisionEngine {
         let summary = String(
             format: "过转角 %@ · 长度余量 %+.0f±%.0fmm · P=%.1f%%",
             status.rawValue.uppercased(),
-            clearance * 1000,
-            stdDev * 1000,
+            effectiveClearance * 1000,
+            effectiveStd * 1000,
             prob * 100
         )
         return CorridorTurnAssessment(
             status: status,
-            minClearanceMeters: clearance,
-            clearanceStdMeters: stdDev,
+            minClearanceMeters: effectiveClearance,
+            clearanceStdMeters: effectiveStd,
             passProbability: prob,
             summaryText: summary
         )

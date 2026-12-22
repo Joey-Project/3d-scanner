@@ -130,6 +130,7 @@ public struct CompletedObjectReviewSheet: View {
                 if let face = selectedRetakeFace {
                     HStack(spacing: 8) {
                         Button {
+                            capture.suspendedReviewDraft = currentDraft()
                             capture.beginFaceTextureRetake(face: face, snapshot: snapshot)
                         } label: {
                             Label("补拍「\(face.displayName)」正视图贴图", systemImage: "camera.viewfinder")
@@ -188,6 +189,7 @@ public struct CompletedObjectReviewSheet: View {
                     .foregroundStyle(.white)
 
                     Button {
+                        capture.suspendedReviewDraft = currentDraft()
                         capture.switchPreviewToARPlacement(
                             snapshot: snapshot,
                             name: objectName,
@@ -228,18 +230,31 @@ public struct CompletedObjectReviewSheet: View {
             }
         }
         .onAppear {
-            surfaceOpticalKind = snapshot.surfaceOpticalKind
-            if objectName.isEmpty {
-                switch snapshot.surfaceOpticalKind {
-                case .mirror: objectName = "穿衣镜"
-                case .glassWindow: objectName = "玻璃窗"
-                case .glossyMetal: objectName = "金属柜"
-                case .standard:
-                    switch snapshot.shape.detectedKind {
-                    case .planar: objectName = "门 / 平面"
-                    case .cylinder: objectName = "圆柱物体"
-                    case .box, .auto: objectName = "柜体"
-                    case .freeform: objectName = "扫描物体"
+            if let draft = capture.suspendedReviewDraft, draft.snapshotId == snapshot.id {
+                objectName = draft.objectName
+                rigidity = draft.rigidity
+                surfaceOpticalKind = draft.surfaceOpticalKind
+                isReferenceItem = draft.isReferenceItem
+                addToMeasuredRoom = draft.addToMeasuredRoom
+                savedAssetId = draft.savedAssetId
+                savedName = draft.savedName
+                savedRigidity = draft.savedRigidity
+                savedOpticalKind = draft.savedOpticalKind
+                savedIsReferenceItem = draft.savedIsReferenceItem
+            } else {
+                surfaceOpticalKind = snapshot.surfaceOpticalKind
+                if objectName.isEmpty {
+                    switch snapshot.surfaceOpticalKind {
+                    case .mirror: objectName = "穿衣镜"
+                    case .glassWindow: objectName = "玻璃窗"
+                    case .glossyMetal: objectName = "金属柜"
+                    case .standard:
+                        switch snapshot.shape.detectedKind {
+                        case .planar: objectName = "门 / 平面"
+                        case .cylinder: objectName = "圆柱物体"
+                        case .box, .auto: objectName = "柜体"
+                        case .freeform: objectName = "扫描物体"
+                        }
                     }
                 }
             }
@@ -505,6 +520,22 @@ public struct CompletedObjectReviewSheet: View {
             realMesh: snapshot.realScannedMesh,
             realMeshVertexColors: snapshot.realMeshVertexColors,
             trimTopMeters: trimTopCM / 100.0
+        )
+    }
+
+    private func currentDraft() -> ObjectReviewDraft {
+        ObjectReviewDraft(
+            snapshotId: snapshot.id,
+            objectName: objectName,
+            rigidity: rigidity,
+            surfaceOpticalKind: surfaceOpticalKind,
+            isReferenceItem: isReferenceItem,
+            addToMeasuredRoom: addToMeasuredRoom,
+            savedAssetId: savedAssetId,
+            savedName: savedName,
+            savedRigidity: savedRigidity,
+            savedOpticalKind: savedOpticalKind,
+            savedIsReferenceItem: savedIsReferenceItem
         )
     }
 
