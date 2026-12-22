@@ -1288,6 +1288,25 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(tier2.outcome, .tier2HumanAssistedAligned)
         XCTAssertLessThan(tier2.inlierRMSE, 1e-4)
+
+        // Tier 1 RANSAC tie-breaker: when unflagged anchor A moves 20cm (A/C has 2 inliers ~5mm RMSE) while
+        // stationary B/C also has 2 inliers at 0mm RMSE, RANSAC must select B/C (exact identity, 0mm RMSE)!
+        let tieWorld = [
+            RigidAnchorObservation(anchorId: "A", position: SIMD3(0, 0, 0)),
+            RigidAnchorObservation(anchorId: "B", position: SIMD3(2, 0, 0)),
+            RigidAnchorObservation(anchorId: "C", position: SIMD3(0, 0, 2)),
+        ]
+        let tieSub = [
+            RigidAnchorObservation(anchorId: "A", position: SIMD3(0.2, 0, 0)),
+            RigidAnchorObservation(anchorId: "B", position: SIMD3(2, 0, 0)),
+            RigidAnchorObservation(anchorId: "C", position: SIMD3(0, 0, 2)),
+        ]
+        let tieRes = SubmapRegistrationEngine.attemptTier1AutoAlignment(
+            submapId: "sub-tie", submapAnchors: tieSub, worldAnchors: tieWorld)
+        XCTAssertEqual(tieRes.outcome, .tier1AutoStaticAligned)
+        XCTAssertLessThan(tieRes.inlierRMSE, 1e-4)
+        XCTAssertEqual(tieRes.transformWorldFromSubmap.tx, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(tieRes.transformWorldFromSubmap.yawRadians, 0.0, accuracy: 1e-4)
     }
 
     func testS2ProbabilisticLayoutCollisionDoorSwingAndCorridorLTurn() {
@@ -1916,5 +1935,54 @@ final class RoomTwinCoreTests: XCTestCase {
             epochId: "epoch-2"
         )
         XCTAssertEqual(keptExisting, existingBox)
+
+        // Stacked doorway (Y=0..2.05) + transom window (Y=2.20..2.50) sharing the same horizontal span on a wall
+        // must both stay completely hollow (neither wall segment may span across Y=1.0m or Y=2.35m in the cutout X)!
+        let stackedRoom = RoomShellRecord(
+            widthMeters: 4.0, depthMeters: 4.0, heightMeters: 2.60,
+            openings: [
+                RoomOpeningRecord(
+                    kind: .doorway, label: "入户门",
+                    startX: -0.5, startZ: -2.0, endX: 0.5, endZ: -2.0,
+                    floorOffsetMeters: 0.0, heightMeters: 2.05
+                ),
+                RoomOpeningRecord(
+                    kind: .window, label: "门上亮窗",
+                    startX: -0.5, startZ: -2.0, endX: 0.5, endZ: -2.0,
+                    floorOffsetMeters: 2.20, heightMeters: 0.30
+                ),
+            ]
+        )
+        let stackedOBJ = RoomGeometryExporter.exportRoomOBJ(room: stackedRoom, instances: [])
+        XCTAssertTrue(stackedOBJ.contains("Opening_1_Jambs_"))
+        XCTAssertTrue(stackedOBJ.contains("Opening_2_Jambs_"))
+        // Verify NO wall, sill, or lintel slab seals the doorway (Y=1.0) or transom (Y=2.35) inside X in (-0.4, 0.4)
+        var currentObj = ""
+        var objVerts: [SIMD3<Double>] = []
+        func checkSlabDoesNotSeal(_ name: String, _ vs: [SIMD3<Double>]) {
+            guard !name.isEmpty, !name.hasPrefix("RoomFloor_"), !name.contains("_Jambs_"), !vs.isEmpty else { return }
+            let minX = vs.map(\.x).min() ?? 0
+            let maxX = vs.map(\.x).max() ?? 0
+            let minY = vs.map(\.y).min() ?? 0
+            let maxY = vs.map(\.y).max() ?? 0
+            let minZ = vs.map(\.z).min() ?? 0
+            if minZ < -1.8 && minX < 0.0 && maxX > 0.0 {
+                XCTAssertFalse(minY < 1.0 && maxY > 1.0, "Slab \(name) sealed doorway void")
+                XCTAssertFalse(minY < 2.35 && maxY > 2.35, "Slab \(name) sealed transom void")
+            }
+        }
+        for line in stackedOBJ.split(separator: "\n") {
+            if line.hasPrefix("o ") {
+                checkSlabDoesNotSeal(currentObj, objVerts)
+                currentObj = String(line.dropFirst(2))
+                objVerts.removeAll()
+            } else if line.hasPrefix("v ") {
+                let p = line.split(separator: " ")
+                if p.count == 4, let x = Double(p[1]), let y = Double(p[2]), let z = Double(p[3]) {
+                    objVerts.append(SIMD3(x, y, z))
+                }
+            }
+        }
+        checkSlabDoesNotSeal(currentObj, objVerts)
     }
 }

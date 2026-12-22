@@ -177,94 +177,102 @@ public enum RoomGeometryExporter {
                         depth: wallT
                     )
                 } else {
-                    var cursor = 0.0
-                    var pieceIdx = 1
-                    for cut in cutouts {
-                        if cut.t0 - cursor > 0.03 {
-                            let wLen = cut.t0 - cursor
-                            let wMid = a + dir * (cursor + wLen * 0.5)
-                            lines.append("o RoomWall_\(i + 1)_Seg\(pieceIdx)")
-                            pieceIdx += 1
-                            appendQuadSlab(
-                                to: &lines,
-                                nextVertexIndex: &nextV,
-                                center: SIMD3<Double>(wMid.x, room.heightMeters * 0.5, wMid.y),
-                                yaw: yaw,
-                                width: wLen,
-                                height: room.heightMeters,
-                                depth: wallT
-                            )
-                        }
-                        let cutLen = cut.t1 - cut.t0
-                        let cutMid = a + dir * (cut.t0 + cutLen * 0.5)
+                    // Partition the wall into a 2D rectilinear grid around the union of ALL opening cutouts on this
+                    // wall so stacked/overlapping openings (e.g. doorway + transom window) BOTH stay completely hollow!
+                    struct OpeningRect {
+                        let openingIndex: Int
+                        let op: RoomOpeningRecord
+                        let t0: Double
+                        let t1: Double
+                        let y0: Double
+                        let y1: Double
+                    }
+                    let rects: [OpeningRect] = cutouts.map { cut in
                         let sillH = max(0.0, min(room.heightMeters, cut.op.floorOffsetMeters))
                         let headY = max(sillH, min(room.heightMeters, cut.op.floorOffsetMeters + cut.op.heightMeters))
-                        let lintelH = max(0.0, room.heightMeters - headY)
-
-                        // Window sill wall below opening (if raised above floor)
-                        if sillH > 0.03 {
-                            lines.append("o Opening_\(cut.openingIndex + 1)_Sill_\(sanitizeIdentifier(cut.op.label))")
-                            appendQuadSlab(
-                                to: &lines,
-                                nextVertexIndex: &nextV,
-                                center: SIMD3<Double>(cutMid.x, sillH * 0.5, cutMid.y),
-                                yaw: yaw,
-                                width: cutLen,
-                                height: sillH,
-                                depth: wallT
-                            )
-                        }
-                        // Lintel wall header above opening (leaving the passage below completely hollow!)
-                        if lintelH > 0.03 {
-                            lines.append("o Opening_\(cut.openingIndex + 1)_Lintel_\(sanitizeIdentifier(cut.op.label))")
-                            appendQuadSlab(
-                                to: &lines,
-                                nextVertexIndex: &nextV,
-                                center: SIMD3<Double>(cutMid.x, headY + lintelH * 0.5, cutMid.y),
-                                yaw: yaw,
-                                width: cutLen,
-                                height: lintelH,
-                                depth: wallT
-                            )
-                        }
-                        // Thin left & right jamb casings around the hollow opening (always labeled, never sealing the void!)
-                        let openH = max(0.05, headY - sillH)
-                        let jambW = min(0.04, cutLen * 0.12)
-                        let leftJamb = a + dir * (cut.t0 + jambW * 0.5)
-                        let rightJamb = a + dir * (cut.t1 - jambW * 0.5)
-                        lines.append("o Opening_\(cut.openingIndex + 1)_Jambs_\(sanitizeIdentifier(cut.op.label))")
-                        appendQuadSlab(
-                            to: &lines,
-                            nextVertexIndex: &nextV,
-                            center: SIMD3<Double>(leftJamb.x, sillH + openH * 0.5, leftJamb.y),
-                            yaw: yaw,
-                            width: jambW,
-                            height: openH,
-                            depth: wallT + 0.02
+                        return OpeningRect(
+                            openingIndex: cut.openingIndex,
+                            op: cut.op,
+                            t0: cut.t0,
+                            t1: cut.t1,
+                            y0: sillH,
+                            y1: headY
                         )
-                        appendQuadSlab(
-                            to: &lines,
-                            nextVertexIndex: &nextV,
-                            center: SIMD3<Double>(rightJamb.x, sillH + openH * 0.5, rightJamb.y),
-                            yaw: yaw,
-                            width: jambW,
-                            height: openH,
-                            depth: wallT + 0.02
-                        )
-                        cursor = max(cursor, cut.t1)
                     }
-                    if segLen - cursor > 0.03 {
-                        let wLen = segLen - cursor
-                        let wMid = a + dir * (cursor + wLen * 0.5)
-                        lines.append("o RoomWall_\(i + 1)_Seg\(pieceIdx)")
+                    func dedupSorted(_ vals: [Double]) -> [Double] {
+                        var out: [Double] = []
+                        for v in vals.sorted() {
+                            if let last = out.last, abs(v - last) < 0.01 { continue }
+                            out.append(v)
+                        }
+                        return out
+                    }
+                    let xBreaks = dedupSorted([0.0, segLen] + rects.flatMap { [$0.t0, $0.t1] })
+                    let yBreaks = dedupSorted([0.0, room.heightMeters] + rects.flatMap { [$0.y0, $0.y1] })
+
+                    var pieceIdx = 1
+                    for xi in 0..<(xBreaks.count - 1) {
+                        let x0 = xBreaks[xi]
+                        let x1 = xBreaks[xi + 1]
+                        let cellW = x1 - x0
+                        guard cellW > 0.02 else { continue }
+                        let xm = 0.5 * (x0 + x1)
+                        let cellPos = a + dir * xm
+                        for yi in 0..<(yBreaks.count - 1) {
+                            let y0 = yBreaks[yi]
+                            let y1 = yBreaks[yi + 1]
+                            let cellH = y1 - y0
+                            guard cellH > 0.02 else { continue }
+                            let ym = 0.5 * (y0 + y1)
+                            let insideAnyOpening = rects.contains { r in
+                                xm > r.t0 && xm < r.t1 && ym > r.y0 && ym < r.y1
+                            }
+                            if insideAnyOpening { continue }
+                            if let belowOp = rects.first(where: { xm > $0.t0 && xm < $0.t1 && ym >= $0.y1 - 0.01 }) {
+                                lines.append("o Opening_\(belowOp.openingIndex + 1)_Lintel_\(sanitizeIdentifier(belowOp.op.label))")
+                            } else if let aboveOp = rects.first(where: { xm > $0.t0 && xm < $0.t1 && ym <= $0.y0 + 0.01 }) {
+                                lines.append("o Opening_\(aboveOp.openingIndex + 1)_Sill_\(sanitizeIdentifier(aboveOp.op.label))")
+                            } else {
+                                lines.append("o RoomWall_\(i + 1)_Seg\(pieceIdx)")
+                                pieceIdx += 1
+                            }
+                            appendQuadSlab(
+                                to: &lines,
+                                nextVertexIndex: &nextV,
+                                center: SIMD3<Double>(cellPos.x, ym, cellPos.y),
+                                yaw: yaw,
+                                width: cellW,
+                                height: cellH,
+                                depth: wallT
+                            )
+                        }
+                    }
+
+                    // Thin left & right jamb casings around each hollow opening (always labeled, never sealing any void!)
+                    for r in rects {
+                        let cutLen = r.t1 - r.t0
+                        let openH = max(0.05, r.y1 - r.y0)
+                        let jambW = min(0.04, cutLen * 0.12)
+                        let leftJamb = a + dir * (r.t0 + jambW * 0.5)
+                        let rightJamb = a + dir * (r.t1 - jambW * 0.5)
+                        lines.append("o Opening_\(r.openingIndex + 1)_Jambs_\(sanitizeIdentifier(r.op.label))")
                         appendQuadSlab(
                             to: &lines,
                             nextVertexIndex: &nextV,
-                            center: SIMD3<Double>(wMid.x, room.heightMeters * 0.5, wMid.y),
+                            center: SIMD3<Double>(leftJamb.x, r.y0 + openH * 0.5, leftJamb.y),
                             yaw: yaw,
-                            width: wLen,
-                            height: room.heightMeters,
-                            depth: wallT
+                            width: jambW,
+                            height: openH,
+                            depth: wallT + 0.02
+                        )
+                        appendQuadSlab(
+                            to: &lines,
+                            nextVertexIndex: &nextV,
+                            center: SIMD3<Double>(rightJamb.x, r.y0 + openH * 0.5, rightJamb.y),
+                            yaw: yaw,
+                            width: jambW,
+                            height: openH,
+                            depth: wallT + 0.02
                         )
                     }
                 }

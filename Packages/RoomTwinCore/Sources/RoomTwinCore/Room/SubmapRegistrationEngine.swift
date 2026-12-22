@@ -139,8 +139,10 @@ public enum SubmapRegistrationEngine {
             )
         }
 
-        // Exhaustive 2-point RANSAC over matched static anchors to reject any unflagged moved tag!
+        // Exhaustive 2-point RANSAC over matched static anchors to reject any unflagged moved tag,
+        // breaking consensus-size ties strictly by lowest inlier RMSE!
         var bestInliers: [Int] = []
+        var bestRMSE = Double.infinity
         var bestTransform = Transform4DoF()
 
         for i in 0..<pairs.count {
@@ -149,14 +151,21 @@ public enum SubmapRegistrationEngine {
                     continue
                 }
                 var inliers: [Int] = []
+                var sumSq = 0.0
                 for k in 0..<pairs.count {
                     let err = simd_distance(cand.apply(to: pairs[k].src), pairs[k].dst)
                     if err <= inlierThresholdMeters {
                         inliers.append(k)
+                        sumSq += err * err
                     }
                 }
-                if inliers.count > bestInliers.count {
+                guard inliers.count >= 2 else { continue }
+                let candRMSE = sqrt(sumSq / Double(inliers.count))
+                if inliers.count > bestInliers.count
+                    || (inliers.count == bestInliers.count && candRMSE < bestRMSE - 1e-6)
+                {
                     bestInliers = inliers
+                    bestRMSE = candRMSE
                     bestTransform = cand
                 }
             }

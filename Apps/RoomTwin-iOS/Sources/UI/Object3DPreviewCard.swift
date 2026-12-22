@@ -197,10 +197,11 @@ public struct CompletedObjectReviewSheet: View {
                     Button {
                         capture.suspendedReviewDraft = currentDraft()
                         capture.switchPreviewToARPlacement(
-                            snapshot: snapshot.applyingTopTrim(trimTopCM / 100.0),
+                            snapshot: snapshot,
                             name: objectName,
                             rigidity: rigidity,
-                            opticalKind: surfaceOpticalKind
+                            opticalKind: surfaceOpticalKind,
+                            trimTopMeters: trimTopCM / 100.0
                         )
                     } label: {
                         VStack(spacing: 3) {

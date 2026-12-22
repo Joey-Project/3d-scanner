@@ -159,6 +159,10 @@ public struct CompletedObjectSnapshot: Sendable, Identifiable {
         trimmedPrim.centerY -= actualDeltaH * 0.5
         trimmedShape.boxState = trimmedPrim
         trimmedShape.centerY = trimmedPrim.centerY
+        trimmedShape.heightMeters = newBoxH
+        if trimmedShape.detectedKind == .cylinder {
+            trimmedShape.cylinderHeightMeters = max(0.04, trimmedShape.cylinderHeightMeters - clampedTrim)
+        }
         return CompletedObjectSnapshot(
             id: id,
             shape: trimmedShape,
@@ -2870,23 +2874,26 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         snapshot: CompletedObjectSnapshot,
         name: String,
         rigidity: ObjectRigidity,
-        opticalKind: SurfaceOpticalKind
+        opticalKind: SurfaceOpticalKind,
+        trimTopMeters: Double = 0.0
     ) {
+        // Keep the original untrimmed snapshot for virtual preview restoration so returning from AR never double-trims!
         suspendedReviewSnapshot = snapshot
         completedSnapshot = nil
+        let placementSnap = snapshot.applyingTopTrim(trimTopMeters)
         placementTargetName = name.isEmpty ? "当前成品" : name
-        placementWidthMeters = snapshot.primitive.widthMeters
-        placementHeightMeters = snapshot.primitive.heightMeters
-        let isHorizPlanar = snapshot.shape.detectedKind == .planar && abs(snapshot.shape.planeNormalY) >= 0.5
+        placementWidthMeters = placementSnap.primitive.widthMeters
+        placementHeightMeters = placementSnap.primitive.heightMeters
+        let isHorizPlanar = placementSnap.shape.detectedKind == .planar && abs(placementSnap.shape.planeNormalY) >= 0.5
         placementDepthMeters =
-            max(0.05, (snapshot.shape.depthObserved || isHorizPlanar) ? snapshot.primitive.depthMeters : 0.05)
-        placementWidthStdMeters = snapshot.primitive.widthStdMeters
-        placementHeightStdMeters = snapshot.primitive.heightStdMeters
-        placementDepthStdMeters = snapshot.primitive.depthStdMeters
+            max(0.05, (placementSnap.shape.depthObserved || isHorizPlanar) ? placementSnap.primitive.depthMeters : 0.05)
+        placementWidthStdMeters = placementSnap.primitive.widthStdMeters
+        placementHeightStdMeters = placementSnap.primitive.heightStdMeters
+        placementDepthStdMeters = placementSnap.primitive.depthStdMeters
         placementRigidity = rigidity
         placementOpticalKind = opticalKind
-        placementDepthObserved = snapshot.shape.depthObserved
-        placementHasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
+        placementDepthObserved = placementSnap.shape.depthObserved
+        placementHasUnboundedUnknownFace = placementSnap.primitive.hasUnboundedUnknownFace
         placementSwingMeters = rigidity == .articulated ? 0.42 : 0.0
         placementShowSwing = (rigidity == .articulated)
         setPlacementBakedTextures(snapshot.bakedTextures)

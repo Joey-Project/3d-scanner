@@ -863,23 +863,40 @@ public final class LiveSurfaceMeshManager {
         }
 
         if kind == .doorway {
-            // Search upward from 1.55m for the real doorway lintel (first wall band reappearing across the doorway span)
-            let startBin = min(numBins - 1, Int(floor(1.55 / binStep)))
-            var upperWallTriangles = 0
-            for b in startBin..<numBins {
-                upperWallTriangles += wallBinCounts[b]
-                let localDensity = wallBinCounts[b] + (b + 1 < numBins ? wallBinCounts[b + 1] : 0)
-                if localDensity >= 3 {
-                    let lintelH = Float(b) * binStep
-                    return (floorY, max(1.65, min(maxH, lintelH)), true)
+            // Verify the lower passage band (0.35m..1.45m) is actually open/hollow rather than filled by a
+            // closed door leaf! A closed door leaf continuously occupies the wall plane so automatic lintel
+            // inference cannot tell where the header starts and must leave `heightObserved == false`.
+            let lowerStart = min(numBins - 1, Int(floor(0.35 / binStep)))
+            let lowerEnd = min(numBins, Int(floor(1.45 / binStep)))
+            var lowerFilledBins = 0
+            let lowerTotalBins = max(1, lowerEnd - lowerStart)
+            for lb in lowerStart..<lowerEnd where wallBinCounts[lb] >= 2 {
+                lowerFilledBins += 1
+            }
+            let passageAppearsClosed = Double(lowerFilledBins) / Double(lowerTotalBins) >= 0.35
+
+            if !passageAppearsClosed {
+                // Search upward from 1.55m for a real open->solid lintel transition across the doorway span
+                let startBin = min(numBins - 1, Int(floor(1.55 / binStep)))
+                var upperWallTriangles = 0
+                for b in startBin..<numBins {
+                    upperWallTriangles += wallBinCounts[b]
+                    let localDensity = wallBinCounts[b] + (b + 1 < numBins ? wallBinCounts[b + 1] : 0)
+                    let belowGapDensity =
+                        (b >= 1 ? wallBinCounts[b - 1] : 0) + (b >= 2 ? wallBinCounts[b - 2] : 0)
+                    if localDensity >= 3 && belowGapDensity <= 1 {
+                        let lintelH = Float(b) * binStep
+                        return (floorY, max(1.65, min(maxH, lintelH)), true)
+                    }
+                }
+                // Only confirm a ceiling-height passage when genuine downward-facing ceiling coverage (>= 6 triangles)
+                // spans above the open doorway with zero wall triangles in the lintel zone!
+                if ceilingAboveCount >= 6 && upperWallTriangles == 0 && maxH >= 2.15 {
+                    return (floorY, maxH, true)
                 }
             }
-            // Only confirm a ceiling-height passage when genuine downward-facing ceiling coverage (>= 6 triangles)
-            // spans above the opening with zero wall triangles in the lintel zone!
-            if ceilingAboveCount >= 6 && upperWallTriangles == 0 && maxH >= 2.15 {
-                return (floorY, maxH, true)
-            }
-            // Upper wall not scanned yet -> report assumed fallback height so AR draws dashed top bar & asks user to look up!
+            // Upper wall not scanned yet or door leaf is closed -> report assumed fallback height so AR draws
+            // dashed top bar & asks user to look up or set height manually!
             return (floorY, min(maxH, 2.05), false)
         } else {
             // Window: search down from referenceY for solid sill wall and up for solid header wall
