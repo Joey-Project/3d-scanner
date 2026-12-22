@@ -39,7 +39,8 @@ public enum LayoutCollisionEngine {
         let wallMargin = max(0.004, 2.0 * room.wallStdMeters)
 
         for item in instances {
-            let innerA = makeOBB(for: item, outerMultiplier: 0.0, includeSwing: false)
+            // Guaranteed-solid inner core contracted by -2*sigma (certain occupancy) vs +2*sigma outer envelope!
+            let innerA = makeOBB(for: item, outerMultiplier: -2.0, includeSwing: false)
             let outerA = makeOBB(for: item, outerMultiplier: 2.0, includeSwing: item.swingOpenEnabled)
 
             var definiteHits: [String] = []
@@ -56,20 +57,24 @@ public enum LayoutCollisionEngine {
             }
 
             // 1b. Vertical floor & ceiling clearance bounds (floor contact yMeters == 0 is normal support;
-            // check negative floor penetration and ceiling height including ±2σ height uncertainty)
+            // definite ceiling violation requires even the -2σ contracted solid top to exceed room ceiling!)
             let verticalSigma = max(0.0, item.heightStdMeters)
-            let topSolid = item.yMeters + item.heightMeters
-            let topOuter = topSolid + 2.0 * verticalSigma
-            if item.yMeters < -1e-4 || topSolid > room.heightMeters + 1e-4 {
+            let topInnerSolid = item.yMeters + max(0.005, item.heightMeters - 2.0 * verticalSigma)
+            let topOuter = item.yMeters + item.heightMeters + 2.0 * verticalSigma
+            if item.yMeters < -1e-4 || topInnerSolid > room.heightMeters + wallMargin {
                 wallDefinite = true
             } else if topOuter > room.heightMeters - wallMargin {
                 wallMarginal = true
             }
 
-            // 2. Pairwise furniture OBB checks (checking BOTH solid vertical overlap AND ±2σ vertical uncertainty overlap!)
+            // 2. Pairwise furniture OBB checks (contracted -2σ inner solid vs expanded +2σ outer shell in BOTH XZ and Y!)
             for other in instances where other.id != item.id {
-                let yInnerOverlap =
-                    (item.yMeters < other.yMeters + other.heightMeters) && (other.yMeters < item.yMeters + item.heightMeters)
+                let itemInnerBot = item.yMeters + (item.yMeters > 1e-4 ? 2.0 * item.heightStdMeters : 0.0)
+                let itemInnerTop = item.yMeters + max(0.005, item.heightMeters - 2.0 * item.heightStdMeters)
+                let otherInnerBot = other.yMeters + (other.yMeters > 1e-4 ? 2.0 * other.heightStdMeters : 0.0)
+                let otherInnerTop = other.yMeters + max(0.005, other.heightMeters - 2.0 * other.heightStdMeters)
+                let yInnerOverlap = (itemInnerBot < otherInnerTop) && (otherInnerBot < itemInnerTop)
+
                 let yOuterOverlap =
                     (item.yMeters - 2.0 * item.heightStdMeters
                         < other.yMeters + other.heightMeters + 2.0 * other.heightStdMeters)
@@ -77,7 +82,7 @@ public enum LayoutCollisionEngine {
                         < item.yMeters + item.heightMeters + 2.0 * item.heightStdMeters)
                 guard yOuterOverlap else { continue }
 
-                let innerB = makeOBB(for: other, outerMultiplier: 0.0, includeSwing: false)
+                let innerB = makeOBB(for: other, outerMultiplier: -2.0, includeSwing: false)
                 let outerB = makeOBB(for: other, outerMultiplier: 2.0, includeSwing: other.swingOpenEnabled)
 
                 if yInnerOverlap && obbIntersects(innerA, innerB) {
@@ -276,8 +281,8 @@ public enum LayoutCollisionEngine {
             center: SIMD2<Double>(item.xMeters, item.zMeters) + centerShift,
             axisX: axisX,
             axisZ: axisZ,
-            halfW: item.widthMeters * 0.5 + padW,
-            halfD: item.depthMeters * 0.5 + padD + swing * 0.5
+            halfW: max(0.005, item.widthMeters * 0.5 + padW),
+            halfD: max(0.005, item.depthMeters * 0.5 + padD + swing * 0.5)
         )
     }
 

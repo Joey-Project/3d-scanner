@@ -1383,6 +1383,23 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         let notchRep = LayoutCollisionEngine.evaluateRoomLayout(room: notchRoom, instances: [wideCabinet])
         XCTAssertEqual(notchRep["wide"]?.status, .marginalNeedsRemeasure)
+
+        // Two 1.00m cabinets with 5cm width std at centers 0.99m apart (1cm nominal overlap < 2*sigma) -> marginal, NOT definite fail!
+        let uncA = RoomObjectInstance(
+            id: "uncA", assetId: "ua", name: "柜A", roomId: room.id,
+            xMeters: -0.495, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 1.00, heightMeters: 0.80, depthMeters: 0.40,
+            widthStdMeters: 0.05
+        )
+        let uncB = RoomObjectInstance(
+            id: "uncB", assetId: "ub", name: "柜B", roomId: room.id,
+            xMeters: 0.495, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 1.00, heightMeters: 0.80, depthMeters: 0.40,
+            widthStdMeters: 0.05
+        )
+        let uncRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [uncA, uncB])
+        XCTAssertEqual(uncRep["uncA"]?.status, .marginalNeedsRemeasure)
+        XCTAssertEqual(uncRep["uncB"]?.status, .marginalNeedsRemeasure)
     }
 
     func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {

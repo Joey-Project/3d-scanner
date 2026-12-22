@@ -455,13 +455,117 @@ public final class LiveSurfaceMeshManager {
     }
 
     /// Extracts the real LiDAR triangle mesh for the scoped object (preserving genuine 3D surface relief & tabletop items!).
+    /// Builds the exact oriented 2-point or 3-point selection prism filter shared across fitting,
+    /// preview contour extraction, and real scanned triangle-mesh extraction!
+    private func makeCornerSelectionFilter(
+        corners: [SIMD3<Float>],
+        cameraWorldPos: SIMD3<Float>,
+        requestedKind: FittedShapeKind
+    ) -> ((SIMD3<Float>, SIMD3<Float>) -> Bool)? {
+        guard corners.count >= 2 else { return nil }
+        let c0 = corners[0]
+        let c1 = corners[1]
+        let span = c1 - c0
+        let horizSpan = SIMD3<Float>(span.x, 0, span.z)
+        let horizLen = simd_length(horizSpan)
+        guard horizLen > 0.04 || abs(span.y) > 0.04 else { return nil }
+
+        let axisU: SIMD3<Float>
+        let axisW: SIMD3<Float>
+        if horizLen > 0.04 {
+            axisU = horizSpan / horizLen
+            axisW = SIMD3<Float>(-axisU.z, 0, axisU.x)
+        } else {
+            let toCam = SIMD3<Float>(cameraWorldPos.x - c0.x, 0, cameraWorldPos.z - c0.z)
+            let fwd = simd_length(toCam) > 1e-4 ? simd_normalize(toCam) : SIMD3<Float>(0, 0, 1)
+            axisW = fwd
+            axisU = SIMD3<Float>(fwd.z, 0, -fwd.x)
+        }
+
+        let origin = c0
+        var uMin: Float = 0, uMax: Float = horizLen
+        var yMin = min(c0.y, c1.y)
+        var yMax = max(c0.y, c1.y)
+        var wMin: Float = -0.14
+        var wMax: Float = 0.14
+
+        let markedCornersAreHorizontal: Bool
+        if corners.count >= 3 {
+            let d2 = corners[2] - origin
+            let u2 = simd_dot(d2, axisU)
+            let w2 = simd_dot(d2, axisW)
+            uMin = min(uMin, u2)
+            uMax = max(uMax, u2)
+            yMin = min(yMin, corners[2].y)
+            yMax = max(yMax, corners[2].y)
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
+            if abs(w2) > 0.05 {
+                wMin = min(0, w2) - 0.04
+                wMax = max(0, w2) + 0.04
+            } else {
+                wMin = -0.20
+                wMax = 0.20
+            }
+        } else if requestedKind == .planar {
+            wMin = -0.10
+            wMax = 0.10
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
+            if yMax - yMin < 0.12 {
+                let minX = min(c0.x, c1.x) - 0.03
+                let maxX = max(c0.x, c1.x) + 0.03
+                let minZ = min(c0.z, c1.z) - 0.03
+                let maxZ = max(c0.z, c1.z) + 0.03
+                let lowY = yMin - 0.08
+                let highY = yMax + 0.08
+                return { fc, _ in
+                    fc.x >= minX && fc.x <= maxX && fc.y >= lowY && fc.y <= highY && fc.z >= minZ && fc.z <= maxZ
+                }
+            }
+        } else {
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
+            let autoDepth = max(0.28, min(0.85, horizLen * 0.65))
+            wMin = -autoDepth
+            wMax = autoDepth
+            if yMax - yMin < 0.12 {
+                yMax = yMin + 1.60
+            }
+        }
+
+        let padU: Float = 0.03
+        let padY: Float = 0.03
+        let capturedYMin = yMin
+        let capturedYMax = yMax
+        let capturedUMin = uMin
+        let capturedUMax = uMax
+        let capturedWMin = wMin
+        let capturedWMax = wMax
+        return { fc, fn in
+            let rel = fc - origin
+            let u = simd_dot(rel, axisU)
+            let w = simd_dot(rel, axisW)
+            if u < capturedUMin - padU || u > capturedUMax + padU { return false }
+            if fc.y < capturedYMin - padY || fc.y > capturedYMax + padY { return false }
+            if w < capturedWMin || w > capturedWMax { return false }
+            if requestedKind != .planar && !markedCornersAreHorizontal && fc.y < capturedYMin + 0.015 && abs(fn.y) > 0.85 {
+                return false
+            }
+            return true
+        }
+    }
+
     public func extractSelectedObjectTriangleMesh(
         corners: [SIMD3<Float>],
         useBrushSelection: Bool,
         centerWorld: SIMD3<Float>,
         yawRadians: Float,
+        cameraWorldPos: SIMD3<Float> = .zero,
+        requestedKind: FittedShapeKind = .auto,
         cutPredicate: ((SIMD3<Double>) -> Bool)? = nil
     ) -> RealScannedTriangleMesh {
+        let cornerFilter =
+            useBrushSelection
+            ? nil
+            : makeCornerSelectionFilter(corners: corners, cameraWorldPos: cameraWorldPos, requestedKind: requestedKind)
         var localVerts: [SIMD3<Float>] = []
         var worldVerts: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
@@ -497,11 +601,8 @@ public final class LiveSurfaceMeshManager {
                 let included: Bool
                 if useBrushSelection {
                     included = isPointPainted(fc)
-                } else if corners.count >= 2 {
-                    let minC = corners.reduce(SIMD3<Float>(repeating: .greatestFiniteMagnitude), simd_min) - SIMD3<Float>(repeating: 0.35)
-                    let maxC = corners.reduce(SIMD3<Float>(repeating: -.greatestFiniteMagnitude), simd_max) + SIMD3<Float>(repeating: 0.35)
-                    included =
-                        fc.x >= minC.x && fc.x <= maxC.x && fc.y >= minC.y && fc.y <= maxC.y && fc.z >= minC.z && fc.z <= maxC.z
+                } else if let cornerFilter {
+                    included = cornerFilter(fc, chunk.faceNormals[tIdx])
                 } else {
                     included = false
                 }

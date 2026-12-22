@@ -186,6 +186,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     // --- Top-Level Mode: Single Object Scan | Full-Room Scan | Interactive AR Placement ---
     private var hasExplicitPlacementTarget: Bool = false
     private var hasEstablishedRoomFloorFrame: Bool = false
+    private var arFromRoomByRoomId: [String: Transform4DoF] = [:]
+    private var establishedFloorFrameRoomIds: Set<String> = []
     private var preSessionInstanceIds: Set<String> = []
     private var currentSessionCreatedInstanceIds: Set<String> = []
     private var pendingRelocalizationTargetRoomId: String?
@@ -1021,11 +1023,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             centerWorld: centerF,
             cutPredicate: active2DCutPredicate
         )
+        let camPosD = currentCameraWorldPosition()
+        let camPosF = SIMD3<Float>(Float(camPosD.x), Float(camPosD.y), Float(camPosD.z))
         let realMesh = meshManager.extractSelectedObjectTriangleMesh(
             corners: markedCornersWorld,
             useBrushSelection: scopingMode == .brush,
             centerWorld: centerF,
             yawRadians: Float(prim.yawRadians),
+            cameraWorldPos: camPosF,
+            requestedKind: requestedShapeKind,
             cutPredicate: active2DCutPredicate
         )
         // Capture current live camera frame into the angular keyframe pool right before baking
@@ -2025,6 +2031,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         roomFloorYWorld = extracted.floorYWorld
         arFromRoomTransform = newARFromRoom
         hasEstablishedRoomFloorFrame = true
+        arFromRoomByRoomId[activeRoomId] = newARFromRoom
+        establishedFloorFrameRoomIds.insert(activeRoomId)
         let roomFromAR = newRoomFromAR
 
         // Convert confirmed AR 3D opening frames into persistent room coordinates
@@ -2102,10 +2110,26 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         lastStatusMessage = "已将当前房间 \(activeMeasured.count) 件实测物体复制到虚拟排布方案（保留其他房间方案）"
     }
 
-    /// Switches the active room in the room document (e.g. returning to a saved room after inspecting an isolated submap).
+    /// Switches the active room in the room document while preserving each room's own AR transform and floor frame!
     public func selectActiveRoom(id: String) {
         guard roomDocument.rooms.contains(where: { $0.id == id }) else { return }
+        let oldId = roomDocument.activeRoomId
+        if hasEstablishedRoomFloorFrame {
+            arFromRoomByRoomId[oldId] = arFromRoomTransform
+            establishedFloorFrameRoomIds.insert(oldId)
+        }
         roomDocument.activeRoomId = id
+        if let savedTf = arFromRoomByRoomId[id] {
+            arFromRoomTransform = savedTf
+            roomFloorYWorld = savedTf.ty
+            hasEstablishedRoomFloorFrame = establishedFloorFrameRoomIds.contains(id)
+        } else {
+            arFromRoomTransform = Transform4DoF()
+            roomFloorYWorld = 0.0
+            hasEstablishedRoomFloorFrame = false
+        }
+        pendingChangeEvent = nil
+        pendingChangeObservation = nil
         if id == pendingRelocalizationTargetRoomId {
             pendingRelocalizationTargetRoomId = nil
         }
@@ -2182,6 +2206,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         arFromRoomTransform = newARFromRoom
         roomFloorYWorld = newARFromRoom.ty
         hasEstablishedRoomFloorFrame = true
+        arFromRoomByRoomId[targetRoomId] = newARFromRoom
+        establishedFloorFrameRoomIds.insert(targetRoomId)
         pendingChangeEvent = nil
         pendingChangeObservation = nil
         saveRoomDocument()
@@ -3249,6 +3275,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         arFromRoomTransform.ty = initialFloorY
         roomFloorYWorld = initialFloorY
         hasEstablishedRoomFloorFrame = true
+        arFromRoomByRoomId[activeRoomId] = arFromRoomTransform
+        establishedFloorFrameRoomIds.insert(activeRoomId)
     }
 
     public func savePlacedFurnitureToDesignLayout() {
