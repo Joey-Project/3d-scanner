@@ -289,9 +289,9 @@ public enum RoomGeometryExporter {
             let ti = bi + 1
             let bn = b + 2 + next * 2
             let tn = bn + 1
-            lines.append("f \(bi) \(bn) \(tn) \(ti)")  // side wall
-            lines.append("f \(b) \(bn) \(bi)")  // bottom cap
-            lines.append("f \(b + 1) \(ti) \(tn)")  // top cap
+            lines.append("f \(bi) \(ti) \(tn) \(bn)")  // side wall (outward CCW)
+            lines.append("f \(b) \(bi) \(bn)")  // bottom cap (outward -Y)
+            lines.append("f \(b + 1) \(tn) \(ti)")  // top cap (outward +Y)
         }
         nextVertexIndex += 2 + segments * 2
     }

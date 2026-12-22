@@ -55,6 +55,17 @@ public enum LayoutCollisionEngine {
                 wallMarginal = true
             }
 
+            // 1b. Vertical floor & ceiling clearance bounds (floor contact yMeters == 0 is normal support;
+            // check negative floor penetration and ceiling height including ±2σ height uncertainty)
+            let verticalSigma = max(0.0, item.heightStdMeters)
+            let topSolid = item.yMeters + item.heightMeters
+            let topOuter = topSolid + 2.0 * verticalSigma
+            if item.yMeters < -1e-4 || topSolid > room.heightMeters + 1e-4 {
+                wallDefinite = true
+            } else if topOuter > room.heightMeters - wallMargin {
+                wallMarginal = true
+            }
+
             // 2. Pairwise furniture OBB checks (with height overlap check so wall shelves don't collide with floor mats)
             for other in instances where other.id != item.id {
                 let yOverlap =

@@ -805,17 +805,24 @@ public final class LiveSurfaceMeshManager {
         let hd = max(0.03, depthMeters * 0.5 * sc)
         let boxCenterWorld = baseCenter + axY * (hh * 0.5)
         let boundRadius = simd_length(SIMD3<Float>(hw + marginMeters, hh * 0.5 + marginMeters, hd + marginMeters))
+        let coverageRadius = boundRadius + 0.65
 
         var hardHits = 0
         var nearHits = 0
+        var coverageTriangles = 0
 
         for chunk in chunks.values {
             let chunkCenter = chunk.boundsCenter
-            if simd_distance(chunkCenter, boxCenterWorld) > boundRadius + chunk.boundsRadius {
+            let distToChunk = simd_distance(chunkCenter, boxCenterWorld)
+            if distToChunk > coverageRadius + chunk.boundsRadius {
                 continue
             }
             for (tIdx, _) in chunk.triangles.enumerated() {
                 let fc = chunk.faceCentroids[tIdx]
+                if simd_distance(fc, boxCenterWorld) <= coverageRadius {
+                    coverageTriangles += 1
+                }
+                if distToChunk > boundRadius + chunk.boundsRadius { continue }
                 let rel = fc - baseCenter
                 let ly = simd_dot(rel, axY)
                 // Ignore floor strip directly beneath the bottom face (and slight top clearance)
@@ -833,6 +840,10 @@ public final class LiveSurfaceMeshManager {
         }
         if hardHits >= 3 {
             return (.fail, hardHits)
+        }
+        if coverageTriangles < 6 {
+            // No supporting LiDAR mesh around this placement pose yet -> cannot claim it fits!
+            return (.blockedByUnknown, 0)
         }
         if nearHits >= 6 {
             return (.marginalNeedsRemeasure, nearHits)

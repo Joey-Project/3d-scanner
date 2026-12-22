@@ -30,6 +30,7 @@ public struct CompletedObjectReviewSheet: View {
     @State private var showInfoSheet: Bool = false
     @State private var showSaveConfirmSheet: Bool = false
     @State private var savedAssetId: String?
+    @State private var savedSnapshotId: String?
     @State private var savedName: String = ""
     @State private var savedRigidity: ObjectRigidity = .static
     @State private var savedOpticalKind: SurfaceOpticalKind = .standard
@@ -43,6 +44,7 @@ public struct CompletedObjectReviewSheet: View {
 
     private var isSavedUpToDate: Bool {
         savedAssetId != nil
+            && savedSnapshotId == snapshot.id
             && savedName == objectName
             && savedRigidity == rigidity
             && savedOpticalKind == surfaceOpticalKind
@@ -237,6 +239,7 @@ public struct CompletedObjectReviewSheet: View {
                 isReferenceItem = draft.isReferenceItem
                 addToMeasuredRoom = draft.addToMeasuredRoom
                 savedAssetId = draft.savedAssetId
+                savedSnapshotId = draft.savedSnapshotId
                 savedName = draft.savedName
                 savedRigidity = draft.savedRigidity
                 savedOpticalKind = draft.savedOpticalKind
@@ -532,6 +535,7 @@ public struct CompletedObjectReviewSheet: View {
             isReferenceItem: isReferenceItem,
             addToMeasuredRoom: addToMeasuredRoom,
             savedAssetId: savedAssetId,
+            savedSnapshotId: savedSnapshotId,
             savedName: savedName,
             savedRigidity: savedRigidity,
             savedOpticalKind: savedOpticalKind,
@@ -559,6 +563,7 @@ public struct CompletedObjectReviewSheet: View {
             }
             refreshExports()
             savedAssetId = targetId
+            savedSnapshotId = snapshot.id
             savedName = objectName
             savedRigidity = rigidity
             savedOpticalKind = surfaceOpticalKind

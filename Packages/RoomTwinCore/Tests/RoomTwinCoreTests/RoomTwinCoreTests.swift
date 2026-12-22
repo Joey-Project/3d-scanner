@@ -1432,6 +1432,37 @@ final class RoomTwinCoreTests: XCTestCase {
             pickedWorldPoints: [SIMD3(0, 0, 0), SIMD3(3.0, 0, 0)]
         )
         XCTAssertEqual(rejectedTier2.outcome, .tier3IndependentSubmap)
+
+        // 6. Ceiling-height collision check catches tall cabinet exceeding room.heightMeters
+        let tallItem = RoomObjectInstance(
+            id: "tall", assetId: "a", name: "超高衣柜", roomId: room.id,
+            xMeters: 0, yMeters: 0, zMeters: 0,
+            widthMeters: 0.80, heightMeters: 3.00, depthMeters: 0.50
+        )
+        let tallRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [tallItem])
+        XCTAssertEqual(tallRep["tall"]?.status, .fail)
+
+        // 7. Exported cylinder OBJ has strictly outward-facing winding (positive signed volume)
+        let cylOBJ = RoomGeometryExporter.exportAssetOBJ(asset: asset, shapeKind: .cylinder, depthObserved: true)
+        var verts: [SIMD3<Double>] = []
+        var signedVol6 = 0.0
+        for line in cylOBJ.split(separator: "\n") {
+            let parts = line.split(separator: " ")
+            if parts.first == "v", parts.count == 4,
+                let x = Double(parts[1]), let y = Double(parts[2]), let z = Double(parts[3])
+            {
+                verts.append(SIMD3(x, y, z))
+            } else if parts.first == "f", parts.count >= 4 {
+                let idxs = parts.dropFirst().compactMap { Int($0).map { $0 - 1 } }
+                if idxs.count >= 3 {
+                    let v0 = verts[idxs[0]]
+                    for k in 1..<(idxs.count - 1) {
+                        signedVol6 += simd_dot(v0, simd_cross(verts[idxs[k]], verts[idxs[k + 1]]))
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(signedVol6, 0.0)
     }
 
     func testSpecialOpticalSurfaceMirrorGlassDepthFilterAndAnchorExclusion() {

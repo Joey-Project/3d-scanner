@@ -100,6 +100,7 @@ public struct ObjectReviewDraft: Sendable {
     public var isReferenceItem: Bool
     public var addToMeasuredRoom: Bool
     public var savedAssetId: String?
+    public var savedSnapshotId: String?
     public var savedName: String
     public var savedRigidity: ObjectRigidity
     public var savedOpticalKind: SurfaceOpticalKind
@@ -1849,13 +1850,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             return
         }
 
-        // Check if this overlaps an existing saved measured object from a prior scan/session:
-        // Record the raw current-session AR observation for Tier 1 relocalization WITHOUT overwriting
-        // the saved reference pose until registration succeeds (or the user resolves a real move)!
+        // Check if this physically coincides with an existing saved measured object (require BOTH spatial
+        // proximity AND similar footprint so two different default-named cabinets or adjacent distinct items
+        // NEVER overwrite each other!):
+        // Record raw current-session AR observation for Tier 1 relocalization without overwriting saved room coords.
         if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
             item.roomId == activeRoomId
-                && (item.name == cleanName
-                    || hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.45)
+                && hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.35
+                && abs(item.widthMeters - snapshot.primitive.widthMeters) < 0.15
+                && abs(item.depthMeters - resolvedDepth) < 0.15
         }) {
             let existing = roomDocument.measuredInstances[existingIdx]
             if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
@@ -3008,7 +3011,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             message = "✕ 会撞到实测墙体/现有家具（\(check.collidingPointCount) 处干涉）"
         case .marginalNeedsRemeasure:
             message = "⚠ 紧贴障碍物（余量 < 4cm，建议微调位置）"
-        case .pass, .blockedByUnknown:
+        case .blockedByUnknown:
+            message = "⚠ 周边尚未扫到真实 LiDAR 网格，请先扫过地面与墙面再判碰撞"
+        case .pass:
             message = "✓ 空间充足，此处放得下"
         }
 
