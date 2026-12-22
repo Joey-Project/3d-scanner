@@ -93,6 +93,32 @@ fragment float4 wireframeFragment(WireVertexOut in [[stage_in]]) {
     return in.color;
 }
 
+struct TexturedQuadVertexIn {
+    float3 position [[attribute(0)]];
+    float2 uv [[attribute(1)]];
+};
+
+struct TexturedQuadVertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex TexturedQuadVertexOut texturedQuadVertex(TexturedQuadVertexIn in [[stage_in]],
+                                                constant OverlayUniforms& u [[buffer(1)]]) {
+    TexturedQuadVertexOut out;
+    out.position = u.viewProjection * u.modelMatrix * float4(in.position, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+
+fragment float4 texturedQuadFragment(TexturedQuadVertexOut in [[stage_in]],
+                                     texture2d<float, access::sample> colorTex [[texture(0)]],
+                                     constant float& alpha [[buffer(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float4 texel = colorTex.sample(s, in.uv);
+    return float4(texel.rgb, texel.a * alpha);
+}
+
 // On-the-fly Focus-ROI GPU sharpness metric (shadow-invariant log-luma Sobel contrast).
 // Taking log(luma + eps) converts multiplicative shadow darkening into an additive offset
 // that cancels out in the Sobel derivative, making sharpness gating robust to user shadows!

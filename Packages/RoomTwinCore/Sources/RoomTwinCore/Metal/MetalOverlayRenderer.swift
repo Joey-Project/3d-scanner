@@ -76,6 +76,7 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
     private let cameraPipeline: MTLRenderPipelineState
     private let placeholderPipeline: MTLRenderPipelineState
     private let depthOnlyPipeline: MTLRenderPipelineState?
+    private let texturedQuadPipeline: MTLRenderPipelineState?
     private let wireframePipeline: MTLRenderPipelineState
     private let sharpnessPipeline: MTLComputePipelineState
     private let depthWriteState: MTLDepthStencilState?
@@ -171,6 +172,32 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         vDesc.layouts[0].stride = MemoryLayout<OverlayColoredVertex>.stride
         wireDesc.vertexDescriptor = vDesc
         self.wireframePipeline = try dev.makeRenderPipelineState(descriptor: wireDesc)
+
+        // 3D textured quad pipeline for AR Placement (translucent & opaque baked furniture textures!)
+        if let tVert = library.makeFunction(name: "texturedQuadVertex"),
+            let tFrag = library.makeFunction(name: "texturedQuadFragment")
+        {
+            let tDesc = MTLRenderPipelineDescriptor()
+            tDesc.vertexFunction = tVert
+            tDesc.fragmentFunction = tFrag
+            tDesc.colorAttachments[0].pixelFormat = pixelFormat
+            tDesc.colorAttachments[0].isBlendingEnabled = true
+            tDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            tDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            tDesc.depthAttachmentPixelFormat = depthPixelFormat
+            let tvDesc = MTLVertexDescriptor()
+            tvDesc.attributes[0].format = .float3
+            tvDesc.attributes[0].offset = MemoryLayout<OverlayTexturedVertex>.offset(of: \.position) ?? 0
+            tvDesc.attributes[0].bufferIndex = 0
+            tvDesc.attributes[1].format = .float2
+            tvDesc.attributes[1].offset = MemoryLayout<OverlayTexturedVertex>.offset(of: \.uv) ?? 16
+            tvDesc.attributes[1].bufferIndex = 0
+            tvDesc.layouts[0].stride = MemoryLayout<OverlayTexturedVertex>.stride
+            tDesc.vertexDescriptor = tvDesc
+            self.texturedQuadPipeline = try dev.makeRenderPipelineState(descriptor: tDesc)
+        } else {
+            self.texturedQuadPipeline = nil
+        }
 
         // GPU Focus-ROI sharpness compute kernel
         guard let sharpFn = library.makeFunction(name: "roiSharpnessKernel") else {
@@ -322,6 +349,31 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
             }
         }
 
+        // 2b. 3D Textured Quad Pass (AR Placement translucent / opaque baked furniture textures, depth-tested!)
+        if let liveGeometry, !liveGeometry.texturedFaceBatches.isEmpty, let texPipe = texturedQuadPipeline {
+            var worldUniforms = uniforms
+            worldUniforms.modelMatrix = matrix_identity_float4x4
+            encoder.setRenderPipelineState(texPipe)
+            encoder.setVertexBytes(&worldUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+            for batch in liveGeometry.texturedFaceBatches where !batch.vertices.isEmpty {
+                if batch.alpha >= 0.99, let dsWrite = depthWriteState {
+                    encoder.setDepthStencilState(dsWrite)
+                } else if let dsRead = depthTestReadOnlyState, !liveGeometry.occluderTriangleVertices.isEmpty {
+                    encoder.setDepthStencilState(dsRead)
+                } else if let dsOff = depthDisabledState {
+                    encoder.setDepthStencilState(dsOff)
+                }
+                let byteLen = batch.vertices.count * MemoryLayout<OverlayTexturedVertex>.stride
+                if let vBuf = device.makeBuffer(bytes: batch.vertices, length: byteLen, options: .storageModeShared) {
+                    var alphaVal = batch.alpha
+                    encoder.setVertexBuffer(vBuf, offset: 0, index: 0)
+                    encoder.setFragmentTexture(batch.texture, index: 0)
+                    encoder.setFragmentBytes(&alphaVal, length: MemoryLayout<Float>.stride, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: batch.vertices.count)
+                }
+            }
+        }
+
         // 3. 3D Live Geometry Overlay pass
         encoder.setRenderPipelineState(wireframePipeline)
         if let liveGeometry {
@@ -378,6 +430,26 @@ public final class MetalOverlayRenderer: @unchecked Sendable {
         }
 
         encoder.endEncoding()
+    }
+
+    /// Uploads a raw top-down RGBA8 pixel buffer into a sampled `MTLTexture` for AR Placement rendering.
+    public func makeTexture(rgbaBytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0, rgbaBytes.count >= width * height * 4 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        rgbaBytes.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * 4
+                )
+            }
+        }
+        return tex
     }
 
     private func makeYCbCrTextures(from pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, CVMetalTexture, MTLTexture, MTLTexture)? {

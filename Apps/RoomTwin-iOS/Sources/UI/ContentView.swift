@@ -9,9 +9,10 @@ enum RefineSubTool: String, CaseIterable {
 
 enum DrawerSection: String, CaseIterable {
     case library = "物体库"
-    case fit = "虚拟试放"
-    case probes = "硬件探针"
-    case storage = "外置SSD"
+    case room = "房间排布"
+    case fit = "试放"
+    case probes = "探针"
+    case storage = "SSD"
 }
 
 public struct ContentView: View {
@@ -67,7 +68,11 @@ public struct ContentView: View {
             // Center Measure-style aim reticle + touch layer for Ruler 2-point taps & 2D Cut drag
             GeometryReader { geo in
                 ZStack {
-                    if capture.workflowStage == .scanAndSelect || capture.isBrushPaintingActive {
+                    if capture.appScanMode == .fullRoom
+                        || (capture.appScanMode == .arPlacement && !capture.isPlacementAnchored)
+                        || (capture.appScanMode == .singleObject
+                            && (capture.workflowStage == .scanAndSelect || capture.isBrushPaintingActive))
+                    {
                         centerReticleHUD
                             .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5 - 12)
                             .allowsHitTesting(false)
@@ -95,6 +100,21 @@ public struct ContentView: View {
                         }
                         .stroke(Color.red, style: StrokeStyle(lineWidth: 2.5, dash: [7, 5]))
                         .allowsHitTesting(false)
+                    }
+
+                    // Native multi-touch gesture layer for AR Placement (1-finger drag position/Y/tilt + 2-finger rotate & scale!)
+                    if capture.appScanMode == .arPlacement {
+                        ARPlacementGestureOverlay(
+                            onPan: { dx, dy in
+                                capture.handleARPlacementPan(dxPoints: dx, dyPoints: dy)
+                            },
+                            onTwist: { rad in
+                                capture.handleARPlacementTwist(deltaRadians: rad)
+                            },
+                            onPinch: { scaleDelta in
+                                capture.handleARPlacementPinch(scaleDelta: scaleDelta)
+                            }
+                        )
                     }
 
                     // Intercept screen touches only when Ruler Tap or 2D Cut mode is toggled on
@@ -145,7 +165,34 @@ public struct ContentView: View {
                         .background(Color.green.opacity(0.88), in: Capsule())
                         .foregroundStyle(.black)
                 }
+                if let change = capture.pendingChangeEvent {
+                    changeDetectionBanner(change)
+                }
+                if capture.isTier2CornerPickMode {
+                    tier2RelocalizationBar
+                }
+                if capture.appScanMode == .arPlacement && capture.suspendedReviewSnapshot != nil {
+                    Button {
+                        capture.returnToVirtualPreviewFromARPlacement()
+                    } label: {
+                        Label("切回虚拟 3D 预览空间", systemImage: "cube.fill")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.indigo.opacity(0.90), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+                if let retakeFace = capture.faceRetakeTarget {
+                    faceRetakeBanner(retakeFace)
+                }
+                if capture.appScanMode == .fullRoom, let unobs = capture.firstUnobservedHeightOpening {
+                    openingLookUpGuidanceBanner(unobs)
+                }
                 Spacer()
+                if capture.appScanMode == .singleObject && capture.hasValidSelection {
+                    plannerRecommendationPill
+                }
                 bottomGuidedWizardDeck
             }
             .padding(.horizontal, 10)
@@ -155,8 +202,8 @@ public struct ContentView: View {
                 oledPatternOverlay
             }
         }
-        // Step 3: Finished Single-Object Closed-Loop 3D Review Sheet
-        .sheet(
+        // Step 3: Clean Full-Screen 3-Axis 3D Model Viewer
+        .fullScreenCover(
             item: $capture.completedSnapshot,
             onDismiss: {
                 if capture.workflowStage == .completed {
@@ -208,6 +255,158 @@ public struct ContentView: View {
         }
     }
 
+    // MARK: - S2 Active Experiment Planner Pill, Change Isolation Banner & Tier 2 Alignment Bar
+
+    private var plannerRecommendationPill: some View {
+        let rec = capture.currentPlannerRecommendation()
+        return Button {
+            switch rec.kind {
+            case .confirmWallFlushOrBackFace:
+                if let f = rec.targetFace { selectedFace = f }
+                refineSubTool = .faces
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .applyRulerOrCardScale:
+                refineSubTool = .ruler
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .enterManualDimension:
+                if let ax = rec.targetAxis { rulerAxis = ax }
+                refineSubTool = .tune
+                if capture.workflowStage == .scanAndSelect { capture.proceedToRefineStep() }
+            case .readyToComplete:
+                capture.completeCurrentObject()
+            case .captureAdditionalViewpoint, .inspectDoorSwingClearance:
+                break
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: rec.kind == .readyToComplete ? "checkmark.seal.fill" : "lightbulb.fill")
+                    .foregroundStyle(rec.kind == .readyToComplete ? .green : .yellow)
+                Text(rec.title)
+                    .font(.caption2.bold())
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                Spacer(minLength: 4)
+                if rec.kind != .captureAdditionalViewpoint {
+                    Text("去处理 ›")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.cyan)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.68), in: Capsule())
+        }
+    }
+
+    private func changeDetectionBanner(_ event: ChangeDetectionEvent) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(
+                String(
+                    format: "检测到「%@」位姿变化（位移 %.0fmm / 偏转 %.0f°）",
+                    event.instanceName,
+                    event.translationResidualMeters * 1000.0,
+                    event.yawResidualDegrees
+                )
+            )
+            .font(.caption.bold())
+            .foregroundStyle(.white)
+            Text("确认属性以保护静态刚性重定位锚点池：")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.8))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
+                ForEach(ChangeResolutionChoice.allCases, id: \.self) { choice in
+                    Button(choice.displayName) {
+                        capture.resolvePendingChange(choice)
+                    }
+                    .font(.caption2.bold())
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.borderedProminent)
+                    .tint(choice == event.suggestedChoice ? .orange : (choice == .addAsSeparateObject ? .blue : .gray))
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var tier2RelocalizationBar: some View {
+        HStack(spacing: 8) {
+            Text("Tier 2 对齐：已选 \(capture.tier2PickedARCorners.count)/2 个刚性角点")
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+            Spacer()
+            Button("标记此角点") {
+                capture.pickTier2CornerAtReticle()
+            }
+            .font(.caption.bold())
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            Button("取消") {
+                capture.isTier2CornerPickMode = false
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func faceRetakeBanner(_ face: PrimitiveFace) -> some View {
+        VStack(spacing: 8) {
+            Text("单面正拍贴图：请将「\(face.displayName)」对准画面中央")
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+            HStack(spacing: 10) {
+                Button {
+                    capture.captureFaceTextureRetakeNow()
+                } label: {
+                    Label("拍下并矫正贴到此面", systemImage: "camera.shutter.button.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+
+                Button("取消") {
+                    capture.cancelFaceTextureRetake()
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .font(.caption.bold())
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func openingLookUpGuidanceBanner(_ op: RoomOpeningMarker) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.circle.fill")
+                    .foregroundStyle(.orange)
+                Text("抬头扫过「\(op.label)」顶部过梁即可自动锁定真实高度（虚线→绿色）")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.white)
+            }
+            HStack(spacing: 6) {
+                Text(String(format: "当前 %.2fm", op.heightMeters))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("-5cm") { capture.adjustLatestOpeningHeight(deltaMeters: -0.05, openingId: op.id) }
+                Button("+5cm") { capture.adjustLatestOpeningHeight(deltaMeters: 0.05, openingId: op.id) }
+                Button(op.kind == .doorway ? "采用 2.05m" : "采用 1.20m") {
+                    capture.applyOpeningHeightPreset(meters: op.kind == .doorway ? 2.05 : 1.20, openingId: op.id)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+            }
+            .font(.caption2.bold())
+            .buttonStyle(.bordered)
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
+    }
+
     // MARK: - Center Measure-Style Reticle
 
     private var centerReticleHUD: some View {
@@ -240,32 +439,29 @@ public struct ContentView: View {
     // MARK: - Clean Top Guided HUD
 
     private var topGuidedHUD: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
+            // Top-level 3-mode switcher: Single Object Scan | Full-Room Scan | Interactive AR Placement
+            Picker("工作模式", selection: $capture.appScanMode) {
+                ForEach(AppScanMode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(capture.workflowStage.stepTitle)
+                    Text(topModeHeadline)
                         .font(.subheadline.bold())
                         .foregroundStyle(.white)
-                    if let shape = capture.activeShape, shape.initialized {
-                        Text(shape.summaryReadoutMM)
-                            .font(.caption2.monospaced().bold())
-                            .foregroundStyle(.green)
-                            .lineLimit(1)
-                    } else {
-                        Text(
-                            capture.scannedMeshTriangles > 0
-                                ? "已扫描表面 \(capture.scannedMeshTriangles) 面 · \(Int(capture.fps)) FPS"
-                                : "移动手机扫出真实表面 · \(Int(capture.fps)) FPS"
-                        )
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.cyan)
+                    Text(topModeReadout)
+                        .font(.caption2.monospaced().bold())
+                        .foregroundStyle(topModeReadoutColor)
                         .lineLimit(1)
-                    }
                 }
 
                 Spacer()
 
-                if capture.hasValidSelection {
+                if capture.appScanMode == .singleObject && capture.hasValidSelection {
                     Button(
                         capture.hiddenLineMode == .hidden ? "仅可见" : (capture.hiddenLineMode == .dashed ? "虚线" : "透视")
                     ) {
@@ -288,11 +484,17 @@ public struct ContentView: View {
                 .tint(capture.isTorchEnabled ? .yellow : .gray.opacity(0.65))
 
                 Button {
-                    capture.resetActiveObject()
+                    if capture.appScanMode == .fullRoom {
+                        capture.clearRoomOpenings()
+                    } else if capture.appScanMode == .arPlacement {
+                        capture.isPlacementAnchored = false
+                    } else {
+                        capture.resetActiveObject()
+                    }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                 }
-                .accessibilityLabel("重置扫下一个物体")
+                .accessibilityLabel("重置当前状态")
                 .font(.caption.bold())
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -310,25 +512,75 @@ public struct ContentView: View {
 
             // Compact live guidance status line
             HStack(spacing: 6) {
-                if capture.workflowStage == .refine && capture.autoCaptureEnabled {
+                if capture.appScanMode == .singleObject && capture.workflowStage == .refine && capture.autoCaptureEnabled {
                     ProgressView(value: capture.autoCaptureProgress)
                         .tint(capture.autoCapturePhase == .stabilising ? .green : .cyan)
                         .frame(width: 48)
                 }
-                Text(capture.autoCaptureGuidance)
+                Text(capture.lastStatusMessage.isEmpty ? capture.autoCaptureGuidance : capture.lastStatusMessage)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.88))
                     .lineLimit(1)
                 Spacer()
-                if capture.showVirtualSlotOverlay {
-                    Button("关闭试放框") { capture.showVirtualSlotOverlay = false }
-                        .font(.caption2)
-                        .foregroundStyle(.yellow)
-                }
             }
         }
         .padding(9)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var topModeHeadline: String {
+        switch capture.appScanMode {
+        case .singleObject:
+            return capture.workflowStage.stepTitle
+        case .fullRoom:
+            return "全屋房壳扫描（原地慢转扫四周墙面）"
+        case .arPlacement:
+            return "AR 实尺试放 · \(capture.placementTargetName)"
+        }
+    }
+
+    private var topModeReadout: String {
+        switch capture.appScanMode {
+        case .singleObject:
+            if let shape = capture.activeShape, shape.initialized {
+                return shape.summaryReadoutMM
+            }
+            return capture.scannedMeshTriangles > 0
+                ? "已扫描表面 \(capture.scannedMeshTriangles) 面 · \(Int(capture.fps)) FPS"
+                : "移动手机扫出真实表面 · \(Int(capture.fps)) FPS"
+        case .fullRoom:
+            if let shell = capture.liveRoomShellPreview {
+                return String(
+                    format: "估计房壳 %.2fm × %.2fm × 高 %.2fm · 开口 %d",
+                    shell.widthMeters, shell.depthMeters, shell.heightMeters, capture.markedRoomOpenings.count
+                )
+            }
+            return "已扫网格 \(capture.scannedMeshTriangles) 面 · 请继续慢转扫墙体"
+        case .arPlacement:
+            return String(
+                format: "%.0f×%.0f×%.0fmm · %@",
+                capture.placementWidthMeters * 1000,
+                capture.placementHeightMeters * 1000,
+                capture.placementDepthMeters * 1000,
+                capture.isPlacementAnchored ? "已固定落位" : "跟随准星移动"
+            )
+        }
+    }
+
+    private var topModeReadoutColor: Color {
+        switch capture.appScanMode {
+        case .singleObject:
+            return (capture.activeShape?.initialized == true) ? .green : .cyan
+        case .fullRoom:
+            return (capture.liveRoomShellPreview != nil) ? .green : .cyan
+        case .arPlacement:
+            switch capture.placementCollisionStatus {
+            case .pass: return .green
+            case .marginalNeedsRemeasure: return .orange
+            case .fail: return .red
+            case .blockedByUnknown: return .purple
+            }
+        }
     }
 
     private var deniedPermissionBanner: some View {
@@ -347,18 +599,285 @@ public struct ContentView: View {
         .background(.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Bottom Guided Wizard Deck (Step 1 / Step 2)
+    // MARK: - Bottom Guided Wizard Deck (Single Object | Full-Room | AR Placement)
 
     private var bottomGuidedWizardDeck: some View {
         VStack(spacing: 8) {
-            if capture.workflowStage == .scanAndSelect {
-                step1ScanAndSelectDeck
-            } else {
-                step2RefineDeck
+            switch capture.appScanMode {
+            case .singleObject:
+                if capture.workflowStage == .scanAndSelect {
+                    step1ScanAndSelectDeck
+                } else {
+                    step2RefineDeck
+                }
+            case .fullRoom:
+                fullRoomScanDeck
+            case .arPlacement:
+                arPlacementDeck
             }
         }
         .padding(11)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Full-Room Scanning Guided Deck
+
+    private var fullRoomScanDeck: some View {
+        let requiredPts = (capture.roomOpeningMarkMode == .precisionThreePoint) ? 3 : 2
+        let pickedPts = capture.pendingOpeningPointsWorld.count
+        return VStack(spacing: 7) {
+            // Row 1: Room Footprint Style (Orthogonal Manhattan default <-> Raw LiDAR Polygon for curved walls)
+            HStack(spacing: 6) {
+                Text("轮廓")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Picker("轮廓风格", selection: $capture.roomFootprintStyle) {
+                    ForEach(RoomFootprintStyle.allCases, id: \.self) { st in
+                        Text(st.displayName).tag(st)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Toggle("家具", isOn: $capture.showRoomContextOverlay)
+                    .toggleStyle(.button)
+                    .font(.caption2)
+            }
+
+            // Row 2: Opening Kind (Doorway / Window) + Marking Method (2-Point default | Precision 3-Point | Brush)
+            HStack(spacing: 6) {
+                Picker("开口类型", selection: $capture.roomOpeningKind) {
+                    ForEach(RoomOpeningKind.allCases, id: \.self) { k in
+                        Text(k.displayName).tag(k)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 112)
+
+                Picker("标记方式", selection: $capture.roomOpeningMarkMode) {
+                    Text("2点框").tag(ScopingMode.twoPoint)
+                    Text("精确3点").tag(ScopingMode.precisionThreePoint)
+                    Text("涂抹").tag(ScopingMode.brush)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            // Row 3: Primary Opening Mark Trigger (Hold-to-Brush OR Tap Point 1/2/3) + Undo + Confirmed Counter
+            HStack(spacing: 8) {
+                if capture.roomOpeningMarkMode == .brush {
+                    Text(
+                        capture.isOpeningBrushActive
+                            ? "松手生成\(capture.roomOpeningKind.displayName)框..."
+                            : "按住从左到右涂抹\(capture.roomOpeningKind.displayName)"
+                    )
+                    .font(.subheadline.bold())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(capture.isOpeningBrushActive ? Color.orange : Color.blue, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(.white)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in
+                                if !capture.isOpeningBrushActive { capture.beginOpeningBrushStroke() }
+                            }
+                            .onEnded { _ in
+                                capture.endOpeningBrushStroke()
+                            }
+                    )
+                } else {
+                    let stepLabel: String = {
+                        if pickedPts == 0 { return "标\(capture.roomOpeningKind.displayName)左框 (1/\(requiredPts))" }
+                        if pickedPts == 1 { return "标\(capture.roomOpeningKind.displayName)右框 (2/\(requiredPts))" }
+                        return "标\(capture.roomOpeningKind.displayName)顶高 (3/3)"
+                    }()
+                    Button {
+                        capture.markOpeningPointAtReticle()
+                    } label: {
+                        Label(stepLabel, systemImage: capture.roomOpeningKind == .doorway ? "door.left.hand.open" : "window.vertical.open")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .font(.caption.bold())
+                }
+
+                Button {
+                    capture.undoLastRoomOpening()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .disabled(capture.pendingOpeningPointsWorld.isEmpty && capture.markedRoomOpenings.isEmpty)
+            }
+
+            // Row 4: Refresh Shell & Commit into 2D Top-Down Floorplan
+            HStack(spacing: 8) {
+                Button {
+                    capture.refreshLiveRoomShellEstimate()
+                } label: {
+                    Label("刷新轮廓", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .font(.caption.bold())
+
+                Button {
+                    _ = capture.commitFullRoomShell()
+                    drawerSection = .room
+                    showToolsDrawer = true
+                } label: {
+                    Label(
+                        "保存房壳与 \(capture.markedRoomOpenings.count) 门窗 → 俯视图",
+                        systemImage: "checkmark.seal.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .font(.caption.bold())
+            }
+        }
+    }
+
+    // MARK: - Interactive AR Placement Deck
+
+    private var arPlacementDeck: some View {
+        let collisionColor: Color = {
+            switch capture.placementCollisionStatus {
+            case .pass: return .green
+            case .marginalNeedsRemeasure: return .orange
+            case .fail: return .red
+            case .blockedByUnknown: return .purple
+            }
+        }()
+
+        return VStack(spacing: 8) {
+            // 3 Display Styles: Pure Geometry | Translucent Texture (Default + Collision Border) | Opaque Texture
+            Picker("显示风格", selection: $capture.placementDisplayStyle) {
+                ForEach(ARPlacementDisplayStyle.allCases, id: \.self) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            // Select any saved library object OR instant standard furniture presets
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(capture.libraryAssets) { item in
+                        Button(item.name) {
+                            capture.startARPlacement(asset: item)
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(capture.selectedAssetForFitId == item.id ? .blue : .gray.opacity(0.6))
+                    }
+                    Button("鞋柜 120×38") {
+                        capture.selectPlacementPreset(name: "演示鞋柜", width: 1.20, height: 1.05, depth: 0.38, swing: 0.42)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    Button("沙发 200×90") {
+                        capture.selectPlacementPreset(name: "双人沙发", width: 2.00, height: 0.85, depth: 0.90)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    Button("书桌 140×70") {
+                        capture.selectPlacementPreset(name: "书桌", width: 1.40, height: 0.75, depth: 0.70)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            // Live LiDAR Collision & Gesture Mode Hint
+            HStack(spacing: 6) {
+                Text(capture.placementCollisionMessage)
+                    .font(.caption.bold())
+                    .foregroundStyle(collisionColor)
+                    .lineLimit(1)
+                Spacer()
+                if abs(capture.placementScaleFactor - 1.0) > 0.02
+                    || abs(capture.placementPitchRadians) > 0.02
+                    || abs(capture.placementRollRadians) > 0.02
+                {
+                    Button(String(format: "放正/%.0f%%", capture.placementScaleFactor * 100)) {
+                        capture.resetPlacementTiltAndScale()
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .tint(.yellow)
+                }
+            }
+
+            // Primary Height Floor Reset + Drop / Re-aim + Save to Room Layout
+            HStack(spacing: 6) {
+                Button {
+                    capture.resetPlacementHeightToFloor()
+                } label: {
+                    Label("贴地", systemImage: "arrow.down.to.line")
+                        .padding(.vertical, 3)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+
+                Button {
+                    capture.togglePlacementAnchor()
+                } label: {
+                    Label(
+                        capture.isPlacementAnchored ? "重跟准星" : "固定落位",
+                        systemImage: capture.isPlacementAnchored ? "scope" : "mappin.and.ellipse"
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(capture.isPlacementAnchored ? .orange : .blue)
+
+                Button {
+                    capture.savePlacedFurnitureToDesignLayout()
+                } label: {
+                    Label("存排布", systemImage: "square.and.arrow.down")
+                        .padding(.vertical, 3)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+            }
+            .font(.caption.bold())
+
+            // Direct Touch Mode Toggles (Horizontal vs Vertical Y drag + Optional 3-Axis Rotation) + Quick Rotate/Door/Slot
+            HStack(spacing: 5) {
+                Toggle(capture.placementDragVerticalMode ? "拖动:升降Y" : "拖动:水平", isOn: $capture.placementDragVerticalMode)
+                    .toggleStyle(.button)
+                    .tint(capture.placementDragVerticalMode ? .cyan : .gray)
+                    .onChange(of: capture.placementDragVerticalMode) { _, on in
+                        if on { capture.placement3AxisRotateMode = false }
+                    }
+                Toggle("三轴旋转", isOn: $capture.placement3AxisRotateMode)
+                    .toggleStyle(.button)
+                    .tint(capture.placement3AxisRotateMode ? .purple : .gray)
+                    .onChange(of: capture.placement3AxisRotateMode) { _, on in
+                        if on { capture.placementDragVerticalMode = false }
+                    }
+                Toggle("等比缩放", isOn: $capture.placementPinchScaleMode)
+                    .toggleStyle(.button)
+                    .tint(capture.placementPinchScaleMode ? .yellow : .gray)
+                Button("90°") { capture.rotatePlacement(deltaDegrees: 90) }
+                Toggle("开门", isOn: $capture.placementShowSwing)
+                    .toggleStyle(.button)
+                Toggle("凹槽", isOn: $capture.showVirtualSlotOverlay)
+                    .toggleStyle(.button)
+            }
+            .font(.caption2)
+            .buttonStyle(.bordered)
+
+            Text(
+                capture.placement3AxisRotateMode
+                    ? "手势：单指 Pitch/Yaw 倾斜 · 双指 Z 轴翻滚 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近")"
+                    : (capture.placementDragVerticalMode
+                        ? "手势：单指升降高度 Y · 双指水平旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近")"
+                        : "手势：单指水平拖动 · 双指水平旋转 · 双指\(capture.placementPinchScaleMode ? "等比缩放" : "前后推远拉近 (1:1)")")
+            )
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - Step 1: Sweep Surface + Brush Paint (Default) or 2-Corner / Precision 3-Corner
@@ -407,6 +926,19 @@ public struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            // Special optical surface tag (Standard / Mirror / Glass Window / Glossy Metal)
+            HStack(spacing: 6) {
+                Text("表面")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Picker("表面特性", selection: $capture.activeOpticalKind) {
+                    ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
 
             if capture.scopingMode == .brush {
                 // Big thumb-friendly Hold-to-Paint button + Eraser / Undo / Clear
@@ -568,6 +1100,18 @@ public struct ContentView: View {
                 Picker("形状", selection: $capture.requestedShapeKind) {
                     ForEach(FittedShapeKind.allCases, id: \.self) { kind in
                         Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            HStack(spacing: 6) {
+                Text("表面")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Picker("表面特性", selection: $capture.activeOpticalKind) {
+                    ForEach(SurfaceOpticalKind.allCases, id: \.self) { opt in
+                        Text(opt.displayName).tag(opt)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -776,6 +1320,14 @@ public struct ContentView: View {
                         switch drawerSection {
                         case .library:
                             drawerLibrarySection
+                        case .room:
+                            RoomLayoutWorkbenchView(
+                                capture: capture,
+                                onStartTier2PickInAR: {
+                                    showToolsDrawer = false
+                                    capture.beginTier2CornerRelocalization()
+                                }
+                            )
                         case .fit:
                             drawerFitSection
                         case .probes:
@@ -829,7 +1381,7 @@ public struct ContentView: View {
                         }
                         Spacer()
                         Button("AR 试放") {
-                            capture.startVirtualSlotFit(forAssetId: item.id)
+                            capture.startARPlacement(asset: item)
                             showToolsDrawer = false
                         }
                         .font(.caption2).buttonStyle(.borderedProminent)
@@ -1137,6 +1689,92 @@ public struct ContentView: View {
             }
             showOLEDFlashPattern = false
             probeLog = "已完成 1.5s 手持 OLED RGBW 短序列探针"
+        }
+    }
+}
+
+/// Simultaneous multi-touch screen gesture layer for AR Placement (1-finger drag + 2-finger twist & pinch).
+private struct ARPlacementGestureOverlay: UIViewRepresentable {
+    let onPan: (Float, Float) -> Void
+    let onTwist: (Float) -> Void
+    let onPinch: (Float) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPan: onPan, onTwist: onTwist, onPinch: onPinch)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+
+        let rot = UIRotationGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRotation(_:)))
+        rot.delegate = context.coordinator
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = context.coordinator
+
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(rot)
+        view.addGestureRecognizer(pinch)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onPan = onPan
+        context.coordinator.onTwist = onTwist
+        context.coordinator.onPinch = onPinch
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onPan: (Float, Float) -> Void
+        var onTwist: (Float) -> Void
+        var onPinch: (Float) -> Void
+        private var lastPanPoint: CGPoint = .zero
+
+        init(onPan: @escaping (Float, Float) -> Void, onTwist: @escaping (Float) -> Void, onPinch: @escaping (Float) -> Void) {
+            self.onPan = onPan
+            self.onTwist = onTwist
+            self.onPinch = onPinch
+        }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            let pt = gesture.location(in: view)
+            if gesture.state == .began {
+                lastPanPoint = pt
+                return
+            }
+            let dx = Float(pt.x - lastPanPoint.x)
+            let dy = Float(pt.y - lastPanPoint.y)
+            lastPanPoint = pt
+            onPan(dx, dy)
+        }
+
+        @objc func handleRotation(_ gesture: UIRotationGestureRecognizer) {
+            if gesture.state == .changed {
+                onTwist(Float(gesture.rotation))
+                gesture.rotation = 0
+            }
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .changed {
+                onPinch(Float(gesture.scale))
+                gesture.scale = 1.0
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            return (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIRotationGestureRecognizer)
+                || (gestureRecognizer is UIRotationGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer)
         }
     }
 }

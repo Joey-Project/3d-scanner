@@ -7,6 +7,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
     public var name: String
     public var category: String
     public var rigidity: ObjectRigidity
+    public var surfaceOpticalKind: SurfaceOpticalKind
     public var isReferenceItem: Bool
     public var primitive: PrimitiveBoxState
     public var fittedShape: FittedShapeState?
@@ -21,6 +22,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         name: String,
         category: String = "furniture",
         rigidity: ObjectRigidity = .static,
+        surfaceOpticalKind: SurfaceOpticalKind = .standard,
         isReferenceItem: Bool = false,
         primitive: PrimitiveBoxState,
         fittedShape: FittedShapeState? = nil,
@@ -34,6 +36,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         self.name = name
         self.category = category
         self.rigidity = rigidity
+        self.surfaceOpticalKind = surfaceOpticalKind
         self.isReferenceItem = isReferenceItem
         self.primitive = primitive
         self.fittedShape = fittedShape
@@ -42,6 +45,23 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         self.notes = notes
         self.createdUTC = createdUTC
         self.updatedUTC = updatedUTC
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        category = try c.decode(String.self, forKey: .category)
+        rigidity = try c.decode(ObjectRigidity.self, forKey: .rigidity)
+        surfaceOpticalKind = try c.decodeIfPresent(SurfaceOpticalKind.self, forKey: .surfaceOpticalKind) ?? .standard
+        isReferenceItem = try c.decode(Bool.self, forKey: .isReferenceItem)
+        primitive = try c.decode(PrimitiveBoxState.self, forKey: .primitive)
+        fittedShape = try c.decodeIfPresent(FittedShapeState.self, forKey: .fittedShape)
+        articulatedSwingMeters = try c.decode(Double.self, forKey: .articulatedSwingMeters)
+        sourceBundleId = try c.decodeIfPresent(String.self, forKey: .sourceBundleId)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        createdUTC = try c.decode(String.self, forKey: .createdUTC)
+        updatedUTC = try c.decode(String.self, forKey: .updatedUTC)
     }
 }
 

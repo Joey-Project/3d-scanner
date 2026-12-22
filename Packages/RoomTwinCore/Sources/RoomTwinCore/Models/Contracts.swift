@@ -19,6 +19,99 @@ public enum ObjectRigidity: String, Codable, Sendable {
     case soft
 }
 
+/// Optical/reflective surface classification that actively protects geometry fitting & relocalization:
+/// - `mirror` & `glassWindow`: reject phantom behind-mirror / see-through outdoor depth, prefer planar frame fitting,
+///   and strictly exclude from visual/geometric relocalization anchor pools.
+/// - `glossyMetal`: warns of specular highlights and prepares metadata for S3+ active optics.
+public enum SurfaceOpticalKind: String, Codable, CaseIterable, Sendable {
+    case standard
+    case mirror
+    case glassWindow
+    case glossyMetal
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "普通"
+        case .mirror: return "镜面"
+        case .glassWindow: return "玻璃/窗"
+        case .glossyMetal: return "亮面金属"
+        }
+    }
+
+    public var rejectsInteriorDepth: Bool {
+        self == .mirror || self == .glassWindow
+    }
+
+    public var excludesFromRigidLocalization: Bool {
+        self == .mirror || self == .glassWindow
+    }
+}
+
+/// Filters raw LiDAR / depth points on mirrors and glass windows to reject phantom behind-mirror reflections
+/// or through-window outdoor returns, retaining front-plane and frame/border geometry.
+public enum OpticalSurfacePointFilter {
+    /// Builds the front-pane acceptance predicate used by both point fitting and real-mesh extraction so
+    /// mirror/window exports reject the exact same behind-pane phantom geometry as the fitted shape.
+    public static func makeFrontPlanePredicate(
+        from points: [SIMD3<Double>],
+        seedWorldPos: SIMD3<Double>,
+        seedNormalWorld: SIMD3<Double>,
+        opticalKind: SurfaceOpticalKind,
+        cameraWorldPos: SIMD3<Double>
+    ) -> ((SIMD3<Double>) -> Bool)? {
+        guard opticalKind.rejectsInteriorDepth, points.count >= 8 else {
+            return nil
+        }
+        var n = simd_length(seedNormalWorld) > 1e-4 ? simd_normalize(seedNormalWorld) : SIMD3<Double>(0, 0, 1)
+        // Orient normal toward the camera so positive signed distance = toward user, negative = behind mirror/window!
+        if simd_dot(n, cameraWorldPos - seedWorldPos) < 0 {
+            n = -n
+        }
+
+        // Anchor reference plane to the seeded front surface (`d == 0.0`) whenever the seed has supporting
+        // frame/pane points within ±6.5cm, so even 90%+ behind-mirror/outdoor returns NEVER hijack the plane!
+        let signedDists = points.map { simd_dot($0 - seedWorldPos, n) }
+        let seedCluster = signedDists.filter { $0 >= -0.065 && $0 <= 0.065 }.sorted()
+        let frontRef: Double
+        if !seedCluster.isEmpty {
+            frontRef = seedCluster[seedCluster.count / 2]
+        } else {
+            // Fallback only if zero points exist near the seeded pane: use the front-most cluster (92nd pct)
+            let sorted = signedDists.sorted()
+            let frontIdx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * 0.92)))
+            frontRef = sorted[frontIdx]
+        }
+
+        // Keep ONLY geometry within [-0.055m, +0.065m] of the front frame plane.
+        return { pt in
+            let rel = simd_dot(pt - seedWorldPos, n) - frontRef
+            return rel >= -0.055 && rel <= 0.065
+        }
+    }
+
+    public static func filterPoints(
+        _ points: [SIMD3<Double>],
+        seedWorldPos: SIMD3<Double>,
+        seedNormalWorld: SIMD3<Double>,
+        opticalKind: SurfaceOpticalKind,
+        cameraWorldPos: SIMD3<Double>
+    ) -> [SIMD3<Double>] {
+        guard
+            let predicate = makeFrontPlanePredicate(
+                from: points,
+                seedWorldPos: seedWorldPos,
+                seedNormalWorld: seedNormalWorld,
+                opticalKind: opticalKind,
+                cameraWorldPos: cameraWorldPos
+            )
+        else {
+            return points
+        }
+        // NEVER fall back to returning rejected behind-mirror / through-window phantom points when support is insufficient!
+        return points.filter(predicate)
+    }
+}
+
 public enum ObservabilitySource: String, Codable, Sendable {
     case observed
     case constrained

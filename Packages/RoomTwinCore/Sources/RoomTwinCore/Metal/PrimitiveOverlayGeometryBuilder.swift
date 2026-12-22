@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 
 /// Controls how back-facing (self-occluded) edges of the 3D primitive are rendered.
@@ -47,6 +48,43 @@ public struct OverlayColoredVertex: Sendable, Equatable {
     }
 }
 
+/// GPU-ready textured 3D vertex for AR Placement real-photo faces.
+public struct OverlayTexturedVertex: Sendable, Equatable {
+    public var position: SIMD3<Float>
+    public var uv: SIMD2<Float>
+
+    public init(position: SIMD3<Float>, uv: SIMD2<Float>) {
+        self.position = position
+        self.uv = uv
+    }
+}
+
+public struct OverlayTexturedFaceBatch: @unchecked Sendable {
+    public var vertices: [OverlayTexturedVertex]
+    public var texture: MTLTexture
+    public var alpha: Float
+
+    public init(vertices: [OverlayTexturedVertex], texture: MTLTexture, alpha: Float) {
+        self.vertices = vertices
+        self.texture = texture
+        self.alpha = alpha
+    }
+}
+
+public enum ARPlacementDisplayStyle: String, Codable, CaseIterable, Sendable {
+    case wireframe
+    case translucentTextured
+    case opaqueTextured
+
+    public var displayName: String {
+        switch self {
+        case .wireframe: return "纯几何"
+        case .translucentTextured: return "半透明贴图"
+        case .opaqueTextured: return "不透明贴图"
+        }
+    }
+}
+
 public struct LiveOverlayGeometry: Sendable {
     /// Pairwise foreground line-segment vertices in world coordinates (depth-tested against real scanned surface).
     public var lineVertices: [OverlayColoredVertex]
@@ -56,17 +94,141 @@ public struct LiveOverlayGeometry: Sendable {
     public var pointVertices: [OverlayColoredVertex]
     /// Real scanned LiDAR surface triangles written into the depth-only occlusion prepass (count is multiple of 3).
     public var occluderTriangleVertices: [SIMD3<Float>]
+    /// Depth-tested textured 3D quads for AR Placement (translucent or opaque baked furniture faces).
+    public var texturedFaceBatches: [OverlayTexturedFaceBatch]
 
     public init(
         lineVertices: [OverlayColoredVertex] = [],
         overlayUnoccludedLineVertices: [OverlayColoredVertex] = [],
         pointVertices: [OverlayColoredVertex] = [],
-        occluderTriangleVertices: [SIMD3<Float>] = []
+        occluderTriangleVertices: [SIMD3<Float>] = [],
+        texturedFaceBatches: [OverlayTexturedFaceBatch] = []
     ) {
         self.lineVertices = lineVertices
         self.overlayUnoccludedLineVertices = overlayUnoccludedLineVertices
         self.pointVertices = pointVertices
         self.occluderTriangleVertices = occluderTriangleVertices
+        self.texturedFaceBatches = texturedFaceBatches
+    }
+}
+
+/// 3D doorway / window frame rendered directly in Full-Room Scan AR so users get unmistakable visual confirmation.
+/// - When `heightObserved == true`, renders solid GREEN (lintel/sill verified from LiDAR or user confirmed).
+/// - When `heightObserved == false`, renders top bar DASHED AMBER to guide the user to tilt up and scan the lintel!
+public struct RoomOpeningFrame3D: Sendable, Equatable {
+    public var kind: RoomOpeningKind
+    public var startWorld: SIMD3<Float>
+    public var endWorld: SIMD3<Float>
+    public var heightMeters: Float
+    public var heightObserved: Bool
+
+    public init(
+        kind: RoomOpeningKind,
+        startWorld: SIMD3<Float>,
+        endWorld: SIMD3<Float>,
+        heightMeters: Float,
+        heightObserved: Bool = true
+    ) {
+        self.kind = kind
+        self.startWorld = startWorld
+        self.endWorld = endWorld
+        self.heightMeters = heightMeters
+        self.heightObserved = heightObserved
+    }
+}
+
+/// Live Full-Room AR wireframe shell preview (supports concave/orthogonal polygon walls + glowing 3D openings!).
+public struct RoomShellOverlayPreview: Sendable, Equatable {
+    public var centerXZ: SIMD2<Float>
+    public var floorY: Float
+    public var widthMeters: Float
+    public var depthMeters: Float
+    public var heightMeters: Float
+    public var polygonWorldXZ: [SIMD2<Float>]
+    public var openingsWorld: [RoomOpeningFrame3D]
+    public var pendingOpeningPointsWorld: [SIMD3<Float>]
+    public var openingPositionsWorld: [SIMD3<Float>]
+
+    public init(
+        centerXZ: SIMD2<Float>,
+        floorY: Float,
+        widthMeters: Float,
+        depthMeters: Float,
+        heightMeters: Float,
+        polygonWorldXZ: [SIMD2<Float>] = [],
+        openingsWorld: [RoomOpeningFrame3D] = [],
+        pendingOpeningPointsWorld: [SIMD3<Float>] = [],
+        openingPositionsWorld: [SIMD3<Float>] = []
+    ) {
+        self.centerXZ = centerXZ
+        self.floorY = floorY
+        self.widthMeters = widthMeters
+        self.depthMeters = depthMeters
+        self.heightMeters = heightMeters
+        self.polygonWorldXZ = polygonWorldXZ
+        self.openingsWorld = openingsWorld
+        self.pendingOpeningPointsWorld = pendingOpeningPointsWorld
+        self.openingPositionsWorld = openingPositionsWorld
+    }
+}
+
+/// Dedicated AR Placement interactive ghost rendered in real scale at the reticle or anchored drop location.
+public struct ARPlacementGhostState: @unchecked Sendable {
+    /// Bottom-center of the placed furniture on the floor/table surface in AR world coordinates.
+    public var baseCenterWorld: SIMD3<Float>
+    public var widthMeters: Float
+    public var heightMeters: Float
+    public var depthMeters: Float
+    public var widthStdMeters: Float
+    public var depthStdMeters: Float
+    public var yawRadians: Float
+    public var pitchRadians: Float
+    public var rollRadians: Float
+    public var scaleFactor: Float
+    public var isAnchored: Bool
+    public var collisionStatus: FitDecisionStatus
+    public var swingClearanceMeters: Float
+    public var showSwingArc: Bool
+    public var slotWidthMeters: Float?
+    public var displayStyle: ARPlacementDisplayStyle
+    public var faceTextures: [PrimitiveFace: MTLTexture]
+
+    public init(
+        baseCenterWorld: SIMD3<Float>,
+        widthMeters: Float,
+        heightMeters: Float,
+        depthMeters: Float,
+        widthStdMeters: Float = 0.01,
+        depthStdMeters: Float = 0.01,
+        yawRadians: Float = 0,
+        pitchRadians: Float = 0,
+        rollRadians: Float = 0,
+        scaleFactor: Float = 1.0,
+        isAnchored: Bool = false,
+        collisionStatus: FitDecisionStatus = .pass,
+        swingClearanceMeters: Float = 0,
+        showSwingArc: Bool = false,
+        slotWidthMeters: Float? = nil,
+        displayStyle: ARPlacementDisplayStyle = .translucentTextured,
+        faceTextures: [PrimitiveFace: MTLTexture] = [:]
+    ) {
+        self.baseCenterWorld = baseCenterWorld
+        self.widthMeters = widthMeters
+        self.heightMeters = heightMeters
+        self.depthMeters = depthMeters
+        self.widthStdMeters = widthStdMeters
+        self.depthStdMeters = depthStdMeters
+        self.yawRadians = yawRadians
+        self.pitchRadians = pitchRadians
+        self.rollRadians = rollRadians
+        self.scaleFactor = scaleFactor
+        self.isAnchored = isAnchored
+        self.collisionStatus = collisionStatus
+        self.swingClearanceMeters = swingClearanceMeters
+        self.showSwingArc = showSwingArc
+        self.slotWidthMeters = slotWidthMeters
+        self.displayStyle = displayStyle
+        self.faceTextures = faceTextures
     }
 }
 
@@ -92,15 +254,46 @@ public enum PrimitiveOverlayGeometryBuilder {
         gravityLevelRotation: simd_float4x4 = matrix_identity_float4x4,
         rulerEndpointsWorld: (SIMD3<Float>, SIMD3<Float>)? = nil,
         sideProfileFace: PrimitiveFace? = nil,
-        translucentRelocalizeTint: Bool = false
+        translucentRelocalizeTint: Bool = false,
+        surfaceOpticalKind: SurfaceOpticalKind = .standard,
+        roomContextInstances: [RoomObjectInstance] = [],
+        arSessionFromRoomTransform: Transform4DoF = Transform4DoF(),
+        roomShellPreview: RoomShellOverlayPreview? = nil,
+        arPlacementGhost: ARPlacementGhostState? = nil
     ) -> LiveOverlayGeometry {
         var lines: [OverlayColoredVertex] = []
         var unoccludedLines: [OverlayColoredVertex] = []
         var points: [OverlayColoredVertex] = []
+        var texturedBatches: [OverlayTexturedFaceBatch] = []
 
         // 0. Real scanned surface edges (grows live directly onto doors, walls, cylinders, tables!)
         if !liveSurfaceEdgeVertices.isEmpty {
             lines.append(contentsOf: liveSurfaceEdgeVertices)
+        }
+
+        // 0a. S2 LOD 1 Same-Room Context Skeletons (already measured objects in the current room)
+        if !roomContextInstances.isEmpty {
+            appendRoomContextLOD1(
+                instances: roomContextInstances,
+                arFromRoom: arSessionFromRoomTransform,
+                into: &lines
+            )
+        }
+
+        // 0a2. Full-Room Scan Live Shell Wireframe
+        if let shell = roomShellPreview {
+            appendRoomShellWireframe(shell, into: &unoccludedLines, points: &points)
+        }
+
+        // 0a3. Live AR Placement Interactive Ghost (works independently of active scan selection!)
+        if let ghost = arPlacementGhost {
+            appendARPlacementGhost(
+                ghost,
+                cameraWorldPosition: cameraWorldPosition,
+                showUncertaintyShell: showUncertaintyShell,
+                into: &unoccludedLines,
+                texturedBatches: &texturedBatches
+            )
         }
 
         // 0b. Apple Measure-style 3D surface reticle ring + center cross + surface normal tick (always visible on top)
@@ -150,6 +343,7 @@ public enum PrimitiveOverlayGeometryBuilder {
                     shape,
                     showUncertaintyShell: showUncertaintyShell,
                     translucentTint: translucentRelocalizeTint,
+                    opticalKind: surfaceOpticalKind,
                     into: &unoccludedLines
                 )
                 if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
@@ -242,7 +436,8 @@ public enum PrimitiveOverlayGeometryBuilder {
                 lineVertices: lines,
                 overlayUnoccludedLineVertices: unoccludedLines,
                 pointVertices: points,
-                occluderTriangleVertices: occluderTriangleVertices
+                occluderTriangleVertices: occluderTriangleVertices,
+                texturedFaceBatches: texturedBatches
             )
         }
 
@@ -437,8 +632,294 @@ public enum PrimitiveOverlayGeometryBuilder {
             lineVertices: lines,
             overlayUnoccludedLineVertices: unoccludedLines,
             pointVertices: points,
-            occluderTriangleVertices: occluderTriangleVertices
+            occluderTriangleVertices: occluderTriangleVertices,
+            texturedFaceBatches: texturedBatches
         )
+    }
+
+    // MARK: - S2 LOD 1 Room Context Skeletons
+
+    private static func appendRoomContextLOD1(
+        instances: [RoomObjectInstance],
+        arFromRoom: Transform4DoF,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        for item in instances where item.focusLOD != .lod2Background {
+            let hx = item.widthMeters * 0.5
+            let hy = item.heightMeters * 0.5
+            let hz = max(0.015, item.depthMeters * 0.5)
+            let localCorners: [SIMD3<Double>] = [
+                SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz), SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+                SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz), SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+            ]
+            let c = cos(item.yawRadians)
+            let s = sin(item.yawRadians)
+            let itemCenter = SIMD3<Double>(item.xMeters, item.yMeters + hy, item.zMeters)
+            let arCorners: [SIMD3<Float>] = localCorners.map { p in
+                let roomP = SIMD3<Double>(
+                    c * p.x + s * p.z + itemCenter.x,
+                    p.y + itemCenter.y,
+                    -s * p.x + c * p.z + itemCenter.z
+                )
+                let arP = arFromRoom.apply(to: roomP)
+                return SIMD3<Float>(Float(arP.x), Float(arP.y), Float(arP.z))
+            }
+
+            let col: SIMD4<Float>
+            if item.surfaceOpticalKind == .mirror || item.surfaceOpticalKind == .glassWindow {
+                col = SIMD4<Float>(0.45, 0.94, 1.0, 0.78)
+            } else {
+                switch item.rigidity {
+                case .static:
+                    col = SIMD4<Float>(0.32, 0.80, 0.96, 0.62)
+                case .articulated:
+                    col = SIMD4<Float>(1.0, 0.72, 0.25, 0.68)
+                case .soft:
+                    col = SIMD4<Float>(0.85, 0.55, 1.0, 0.58)
+                }
+            }
+
+            let edges: [(Int, Int)] = [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ]
+            for (a, b) in edges {
+                appendDashedSegment(arCorners[a], arCorners[b], color: col, dashCount: 6, into: &out)
+            }
+        }
+    }
+
+    // MARK: - Full-Room Scan Live Shell & AR Placement Ghost
+
+    private static func appendRoomShellWireframe(
+        _ shell: RoomShellOverlayPreview,
+        into out: inout [OverlayColoredVertex],
+        points: inout [OverlayColoredVertex]
+    ) {
+        let y0 = shell.floorY + 0.006
+        let y1 = shell.floorY + shell.heightMeters
+
+        // Use actual concave/orthogonal polygon walls when available; fall back to rectangle only before enough walls exist
+        let polyXZ: [SIMD2<Float>]
+        if shell.polygonWorldXZ.count >= 3 {
+            polyXZ = shell.polygonWorldXZ
+        } else {
+            let hw = shell.widthMeters * 0.5
+            let hd = shell.depthMeters * 0.5
+            let cx = shell.centerXZ.x
+            let cz = shell.centerXZ.y
+            polyXZ = [
+                SIMD2(cx - hw, cz - hd),
+                SIMD2(cx + hw, cz - hd),
+                SIMD2(cx + hw, cz + hd),
+                SIMD2(cx - hw, cz + hd),
+            ]
+        }
+
+        let floorPts = polyXZ.map { SIMD3<Float>($0.x, y0, $0.y) }
+        let ceilPts = polyXZ.map { SIMD3<Float>($0.x, y1, $0.y) }
+
+        let floorCol = SIMD4<Float>(0.20, 0.96, 0.65, 0.95)
+        let wallCol = SIMD4<Float>(0.30, 0.85, 1.0, 0.72)
+        let n = floorPts.count
+        for i in 0..<n {
+            let next = (i + 1) % n
+            appendSegment(floorPts[i], floorPts[next], color: floorCol, into: &out)
+            appendDashedSegment(ceilPts[i], ceilPts[next], color: wallCol, dashCount: 8, into: &out)
+            appendSegment(floorPts[i], ceilPts[i], color: wallCol, into: &out)
+        }
+
+        // Glowing 3D rectangular frames for confirmed openings:
+        // - heightObserved == true -> SOLID GREEN (doorway) / SOLID CYAN (window)
+        // - heightObserved == false -> DASHED AMBER top bar signaling "tilt up to scan lintel!"
+        for op in shell.openingsWorld {
+            let col: SIMD4<Float>
+            if op.heightObserved {
+                col = op.kind == .doorway ? SIMD4<Float>(0.18, 0.96, 0.48, 1.0) : SIMD4<Float>(0.25, 0.90, 1.0, 1.0)
+            } else {
+                col = SIMD4<Float>(1.0, 0.72, 0.12, 1.0)
+            }
+            let b0 = op.startWorld
+            let b1 = op.endWorld
+            let t0 = b0 + SIMD3<Float>(0, op.heightMeters, 0)
+            let t1 = b1 + SIMD3<Float>(0, op.heightMeters, 0)
+            appendSegment(b0, b1, color: col, into: &out)
+            if op.heightObserved {
+                appendSegment(b0, t0, color: col, into: &out)
+                appendSegment(b1, t1, color: col, into: &out)
+                appendSegment(t0, t1, color: col, into: &out)
+            } else {
+                appendSegment(b0, b0 + SIMD3<Float>(0, min(op.heightMeters, 1.35), 0), color: col, into: &out)
+                appendSegment(b1, b1 + SIMD3<Float>(0, min(op.heightMeters, 1.35), 0), color: col, into: &out)
+                appendDashedSegment(b0 + SIMD3<Float>(0, min(op.heightMeters, 1.35), 0), t0, color: col, dashCount: 6, into: &out)
+                appendDashedSegment(b1 + SIMD3<Float>(0, min(op.heightMeters, 1.35), 0), t1, color: col, dashCount: 6, into: &out)
+                appendDashedSegment(t0, t1, color: col, dashCount: 8, into: &out)
+            }
+            let diagCol = SIMD4<Float>(col.x, col.y, col.z, 0.42)
+            appendDashedSegment(b0, t1, color: diagCol, dashCount: 8, into: &out)
+            appendDashedSegment(b1, t0, color: diagCol, dashCount: 8, into: &out)
+        }
+
+        // Pending opening pick corners (bright yellow beacons while marking point 1/2/3)
+        let pendCol = SIMD4<Float>(1.0, 0.96, 0.20, 1.0)
+        for (idx, p) in shell.pendingOpeningPointsWorld.enumerated() {
+            appendSegment(p - SIMD3(0, 0.18, 0), p + SIMD3(0, 0.18, 0), color: pendCol, into: &out)
+            points.append(OverlayColoredVertex(position: p, color: pendCol))
+            if idx > 0 {
+                appendDashedSegment(shell.pendingOpeningPointsWorld[idx - 1], p, color: pendCol, dashCount: 8, into: &out)
+            }
+        }
+
+        // Legacy single-point opening beacons (if any)
+        let openCol = SIMD4<Float>(1.0, 0.78, 0.15, 0.98)
+        for p in shell.openingPositionsWorld {
+            appendSegment(p - SIMD3(0, 0.25, 0), p + SIMD3(0, 0.25, 0), color: openCol, into: &out)
+            points.append(OverlayColoredVertex(position: p, color: openCol))
+        }
+    }
+
+    private static func appendARPlacementGhost(
+        _ ghost: ARPlacementGhostState,
+        cameraWorldPosition: SIMD3<Float>?,
+        showUncertaintyShell: Bool,
+        into out: inout [OverlayColoredVertex],
+        texturedBatches: inout [OverlayTexturedFaceBatch]
+    ) {
+        let qYaw = simd_quatf(angle: ghost.yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let qPitch = simd_quatf(angle: ghost.pitchRadians, axis: SIMD3<Float>(1, 0, 0))
+        let qRoll = simd_quatf(angle: ghost.rollRadians, axis: SIMD3<Float>(0, 0, 1))
+        let rot = qYaw * qPitch * qRoll
+        let axX = rot.act(SIMD3<Float>(1, 0, 0))
+        let axY = rot.act(SIMD3<Float>(0, 1, 0))
+        let axZ = rot.act(SIMD3<Float>(0, 0, 1))
+
+        let sc = max(0.25, min(3.0, ghost.scaleFactor))
+        let hw = max(0.03, ghost.widthMeters * 0.5 * sc)
+        let hh = max(0.03, ghost.heightMeters * sc)
+        let hd = max(0.03, ghost.depthMeters * 0.5 * sc)
+        let base = ghost.baseCenterWorld + SIMD3<Float>(0, 0.004, 0)
+
+        func pt(_ lx: Float, _ ly: Float, _ lz: Float) -> SIMD3<Float> {
+            base + axX * lx + axY * ly + axZ * lz
+        }
+
+        let mainCol: SIMD4<Float>
+        switch ghost.collisionStatus {
+        case .pass:
+            mainCol = ghost.isAnchored ? SIMD4<Float>(0.15, 0.98, 0.50, 1.0) : SIMD4<Float>(0.25, 0.92, 1.0, 0.95)
+        case .marginalNeedsRemeasure:
+            mainCol = SIMD4<Float>(1.0, 0.78, 0.15, 1.0)
+        case .fail:
+            mainCol = SIMD4<Float>(1.0, 0.25, 0.25, 1.0)
+        case .blockedByUnknown:
+            mainCol = SIMD4<Float>(0.78, 0.42, 1.0, 1.0)
+        }
+
+        // Textured 3D faces when translucent or opaque style is active and textures exist
+        if ghost.displayStyle != .wireframe && !ghost.faceTextures.isEmpty {
+            let alpha: Float = (ghost.displayStyle == .opaqueTextured) ? 1.0 : 0.74
+            // Face quads matching SCNBox UV orientation: TL(0,0), TR(1,0), BR(1,1), BL(0,1)
+            let faceQuads:
+                [(face: PrimitiveFace, center: SIMD3<Float>, tl: SIMD3<Float>, tr: SIMD3<Float>, br: SIMD3<Float>, bl: SIMD3<Float>)] = [
+                    (.frontPosZ, pt(0, hh * 0.5, hd), pt(-hw, hh, hd), pt(hw, hh, hd), pt(hw, 0, hd), pt(-hw, 0, hd)),
+                    (.backNegZ, pt(0, hh * 0.5, -hd), pt(hw, hh, -hd), pt(-hw, hh, -hd), pt(-hw, 0, -hd), pt(hw, 0, -hd)),
+                    (.rightPosX, pt(hw, hh * 0.5, 0), pt(hw, hh, hd), pt(hw, hh, -hd), pt(hw, 0, -hd), pt(hw, 0, hd)),
+                    (.leftNegX, pt(-hw, hh * 0.5, 0), pt(-hw, hh, -hd), pt(-hw, hh, hd), pt(-hw, 0, hd), pt(-hw, 0, -hd)),
+                    (.topPosY, pt(0, hh, 0), pt(-hw, hh, -hd), pt(hw, hh, -hd), pt(hw, hh, hd), pt(-hw, hh, hd)),
+                    (.bottomNegY, pt(0, 0, 0), pt(-hw, 0, hd), pt(hw, 0, hd), pt(hw, 0, -hd), pt(-hw, 0, -hd)),
+                ]
+            // Sort back-to-front relative to camera for clean alpha blending in translucent mode
+            let sortedQuads:
+                [(face: PrimitiveFace, center: SIMD3<Float>, tl: SIMD3<Float>, tr: SIMD3<Float>, br: SIMD3<Float>, bl: SIMD3<Float>)]
+            if let cam = cameraWorldPosition {
+                sortedQuads = faceQuads.sorted { simd_distance_squared($0.center, cam) > simd_distance_squared($1.center, cam) }
+            } else {
+                sortedQuads = faceQuads
+            }
+
+            for q in sortedQuads {
+                guard let tex = ghost.faceTextures[q.face] else { continue }
+                let verts: [OverlayTexturedVertex] = [
+                    OverlayTexturedVertex(position: q.tl, uv: SIMD2(0, 0)),
+                    OverlayTexturedVertex(position: q.bl, uv: SIMD2(0, 1)),
+                    OverlayTexturedVertex(position: q.tr, uv: SIMD2(1, 0)),
+                    OverlayTexturedVertex(position: q.tr, uv: SIMD2(1, 0)),
+                    OverlayTexturedVertex(position: q.bl, uv: SIMD2(0, 1)),
+                    OverlayTexturedVertex(position: q.br, uv: SIMD2(1, 1)),
+                ]
+                texturedBatches.append(OverlayTexturedFaceBatch(vertices: verts, texture: tex, alpha: alpha))
+            }
+        }
+
+        let corners: [SIMD3<Float>] = [
+            pt(-hw, 0, -hd), pt(hw, 0, -hd), pt(hw, 0, hd), pt(-hw, 0, hd),
+            pt(-hw, hh, -hd), pt(hw, hh, -hd), pt(hw, hh, hd), pt(-hw, hh, hd),
+        ]
+        // Show full collision wireframe border in Pure Geometry & Translucent modes (and base perimeter in Opaque mode)
+        if ghost.displayStyle != .opaqueTextured || ghost.faceTextures.isEmpty {
+            let edges: [(Int, Int)] = [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ]
+            for (a, b) in edges {
+                appendSegment(corners[a], corners[b], color: mainCol, into: &out)
+            }
+        } else {
+            // In opaque mode, draw crisp base floor collision border only
+            for i in 0..<4 {
+                appendSegment(corners[i], corners[(i + 1) % 4], color: mainCol, into: &out)
+            }
+        }
+
+        // Front (+Z) chevron arrow on floor so user immediately knows which side faces forward!
+        let arrowCol = SIMD4<Float>(1.0, 0.95, 0.30, 0.95)
+        appendSegment(pt(-hw * 0.3, 0.01, hd), pt(0, 0.01, hd + 0.14), color: arrowCol, into: &out)
+        appendSegment(pt(hw * 0.3, 0.01, hd), pt(0, 0.01, hd + 0.14), color: arrowCol, into: &out)
+
+        // Optional ±2σ outer uncertainty footprint on floor
+        if showUncertaintyShell {
+            let ow = hw + min(0.08, ghost.widthStdMeters * 2.0)
+            let od = hd + min(0.08, ghost.depthStdMeters * 2.0)
+            let shellCol = SIMD4<Float>(mainCol.x, mainCol.y, mainCol.z, 0.55)
+            let sc = [pt(-ow, 0.006, -od), pt(ow, 0.006, -od), pt(ow, 0.006, od), pt(-ow, 0.006, od)]
+            for i in 0..<4 {
+                appendDashedSegment(sc[i], sc[(i + 1) % 4], color: shellCol, dashCount: 8, into: &out)
+            }
+        }
+
+        // Optional articulated door / drawer swing sweep on floor (+Z)
+        if ghost.showSwingArc && ghost.swingClearanceMeters > 0.04 {
+            let sw = ghost.swingClearanceMeters
+            let swingCol = SIMD4<Float>(1.0, 0.65, 0.15, 0.90)
+            let s0 = pt(-hw, 0.01, hd)
+            let s1 = pt(hw, 0.01, hd)
+            let s2 = pt(hw, 0.01, hd + sw)
+            let s3 = pt(-hw, 0.01, hd + sw)
+            appendDashedSegment(s0, s3, color: swingCol, dashCount: 6, into: &out)
+            appendDashedSegment(s1, s2, color: swingCol, dashCount: 6, into: &out)
+            appendDashedSegment(s3, s2, color: swingCol, dashCount: 8, into: &out)
+        }
+
+        // Optional virtual slot boundary walls flanking left & right
+        if let slotW = ghost.slotWidthMeters, slotW > 0.05 {
+            let sx = slotW * 0.5
+            let wallH = hh + 0.12
+            let wallD = hd + 0.10
+            let slotCol = SIMD4<Float>(mainCol.x, mainCol.y, mainCol.z, 0.78)
+            for sign in [Float(-1.0), Float(1.0)] {
+                let x = sign * sx
+                let w0 = pt(x, 0, -wallD)
+                let w1 = pt(x, 0, wallD)
+                let w2 = pt(x, wallH, wallD)
+                let w3 = pt(x, wallH, -wallD)
+                appendDashedSegment(w0, w1, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w1, w2, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w2, w3, color: slotCol, dashCount: 6, into: &out)
+                appendDashedSegment(w3, w0, color: slotCol, dashCount: 6, into: &out)
+            }
+        }
     }
 
     // MARK: - Planar / Cylinder / Freeform Parametric Wireframe Builders
@@ -447,6 +928,7 @@ public enum PrimitiveOverlayGeometryBuilder {
         _ shape: FittedShapeState,
         showUncertaintyShell: Bool,
         translucentTint: Bool,
+        opticalKind: SurfaceOpticalKind = .standard,
         into out: inout [OverlayColoredVertex]
     ) {
         let c = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
@@ -462,11 +944,33 @@ public enum PrimitiveOverlayGeometryBuilder {
         let p2 = c + u * hw + v * hh + lift
         let p3 = c - u * hw + v * hh + lift
 
-        let col = translucentTint ? SIMD4<Float>(0.35, 0.82, 1.0, 0.75) : SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        let col: SIMD4<Float>
+        if translucentTint {
+            col = SIMD4<Float>(0.35, 0.82, 1.0, 0.75)
+        } else if opticalKind == .mirror {
+            col = SIMD4<Float>(0.42, 0.95, 1.0, 1.0)
+        } else if opticalKind == .glassWindow {
+            col = SIMD4<Float>(0.32, 0.78, 1.0, 1.0)
+        } else if opticalKind == .glossyMetal {
+            col = SIMD4<Float>(0.98, 0.86, 0.35, 1.0)
+        } else {
+            col = SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        }
         appendSegment(p0, p1, color: col, into: &out)
         appendSegment(p1, p2, color: col, into: &out)
         appendSegment(p2, p3, color: col, into: &out)
         appendSegment(p3, p0, color: col, into: &out)
+
+        // Specular / glass diagonal reflection strokes so mirrors & windows are unmistakable in AR!
+        if opticalKind == .mirror || opticalKind == .glassWindow {
+            let sheenCol = SIMD4<Float>(0.65, 0.96, 1.0, 0.80)
+            let offsets: [Float] = [-0.45, 0.0, 0.45]
+            for off in offsets {
+                let s0 = c + u * (off * hw - 0.25 * hw) + v * (-0.25 * hh) + lift
+                let s1 = c + u * (off * hw + 0.25 * hw) + v * (0.25 * hh) + lift
+                appendSegment(s0, s1, color: sheenCol, into: &out)
+            }
+        }
 
         // Subtle center axis ticks showing live W x H orientation on doors / walls / tabletops.
         let tickCol = SIMD4<Float>(0.35, 0.95, 1.0, 0.70)

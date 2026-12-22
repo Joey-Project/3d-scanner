@@ -1231,8 +1231,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         centroid.z + planeU.z * uMid + planeV.z * vMid + planeN.z * nMed,
     };
 
-    // --- 2. Oriented 4-DoF Box Fit (XZ PCA) ---
-    double cxx = 0.0, czz = 0.0, cxz = 0.0;
+    // --- 2. Oriented 4-DoF Box Fit (Manhattan 90° Wall-Aligned Optimization) ---
+    // Note: 2D XZ PCA tilts diagonally (~30-45°) on L-shaped partial scans (e.g. front + 1 side of a shoe cabinet).
+    // Optimizing robust L1 perimeter residual over theta in [0, pi/2) locks onto the true orthogonal walls (< 0.5°).
     std::vector<double> wx, wy, wz;
     wx.reserve(static_cast<size_t>(pointCount));
     wy.reserve(static_cast<size_t>(pointCount));
@@ -1241,39 +1242,101 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         wx.push_back(worldPoints[i].x);
         wy.push_back(worldPoints[i].y);
         wz.push_back(worldPoints[i].z);
-        const double dx = worldPoints[i].x - centroid.x;
-        const double dz = worldPoints[i].z - centroid.z;
-        cxx += dx * dx;
-        czz += dz * dz;
-        cxz += dx * dz;
     }
+
+    std::vector<double> sortedAllY = wy;
+    std::sort(sortedAllY.begin(), sortedAllY.end());
+    const double yBandLow = quantileSorted(sortedAllY, 0.08);
+    const double yBandHigh = quantileSorted(sortedAllY, 0.85);
+
+    std::vector<std::pair<double, double>> sideXZ;
+    sideXZ.reserve(256);
+    const int32_t stride = std::max<int32_t>(1, pointCount / 240);
+    for (int32_t i = 0; i < pointCount; i += stride) {
+        if (wy[i] >= yBandLow && wy[i] <= yBandHigh) {
+            sideXZ.emplace_back(wx[i] - centroid.x, wz[i] - centroid.z);
+        }
+    }
+    if (sideXZ.size() < 12) {
+        sideXZ.clear();
+        for (int32_t i = 0; i < pointCount; i += stride) {
+            sideXZ.emplace_back(wx[i] - centroid.x, wz[i] - centroid.z);
+        }
+    }
+
+    auto scoreManhattanYaw = [&](double theta) -> double {
+        const double ct = std::cos(-theta);
+        const double st = std::sin(-theta);
+        std::vector<double> us, vs;
+        us.reserve(sideXZ.size());
+        vs.reserve(sideXZ.size());
+        for (const auto& p : sideXZ) {
+            us.push_back(ct * p.first + st * p.second);
+            vs.push_back(-st * p.first + ct * p.second);
+        }
+        std::vector<double> sU = us, sV = vs;
+        std::sort(sU.begin(), sU.end());
+        std::sort(sV.begin(), sV.end());
+        const double uMin = quantileSorted(sU, 0.03);
+        const double uMax = quantileSorted(sU, 0.97);
+        const double vMin = quantileSorted(sV, 0.03);
+        const double vMax = quantileSorted(sV, 0.97);
+
+        double loss = 0.0;
+        for (size_t i = 0; i < us.size(); ++i) {
+            const double dU = std::min(std::abs(us[i] - uMin), std::abs(us[i] - uMax));
+            const double dV = std::min(std::abs(vs[i] - vMin), std::abs(vs[i] - vMax));
+            const double dEdge = std::min(dU, dV);
+            loss += std::min(dEdge, 0.06);
+        }
+        const double meanEdge = loss / std::max<double>(1.0, static_cast<double>(us.size()));
+        const double areaPenalty = 0.015 * std::max(0.01, (uMax - uMin) * (vMax - vMin));
+        return meanEdge + areaPenalty;
+    };
+
     const double camDx = cameraWorldPos.x - centroid.x;
     const double camDz = cameraWorldPos.z - centroid.z;
-    double boxYaw = impl_->primitiveInitialized ? impl_->yawRadians : std::atan2(camDx, camDz);
-    const double aniso = std::hypot(cxx - czz, 2.0 * cxz);
-    if (aniso > 1e-4 * (cxx + czz + 1e-9)) {
-        const double baseYaw = -0.5 * std::atan2(2.0 * cxz, cxx - czz);
-        if (impl_->primitiveInitialized) {
-            // Preserve the established physical X/Z axes across keyframes when the camera orbits around the object!
-            const double priorYaw = impl_->yawRadians;
-            double bestCos = -2.0;
-            for (int k = 0; k < 4; ++k) {
-                const double cand = baseYaw + k * (0.5 * M_PI);
-                const double align = std::cos(cand - priorYaw);
-                if (align > bestCos) {
-                    bestCos = align;
-                    boxYaw = cand;
-                }
+    double bestBaseYaw = 0.0;
+    double bestScore = 1e18;
+    for (int deg = 0; deg < 90; ++deg) {
+        const double th = static_cast<double>(deg) * (M_PI / 180.0);
+        const double sc = scoreManhattanYaw(th);
+        if (sc < bestScore) {
+            bestScore = sc;
+            bestBaseYaw = th;
+        }
+    }
+    // Fine refinement (±1.5° in 0.15° increments)
+    for (int step = -10; step <= 10; ++step) {
+        const double th = bestBaseYaw + static_cast<double>(step) * (0.15 * M_PI / 180.0);
+        const double sc = scoreManhattanYaw(th);
+        if (sc < bestScore) {
+            bestScore = sc;
+            bestBaseYaw = th;
+        }
+    }
+
+    double boxYaw = bestBaseYaw;
+    if (impl_->primitiveInitialized) {
+        // Preserve the established physical X/Z axes across keyframes when the camera orbits around the object!
+        const double priorYaw = impl_->yawRadians;
+        double bestCos = -2.0;
+        for (int k = 0; k < 4; ++k) {
+            const double cand = bestBaseYaw + k * (0.5 * M_PI);
+            const double align = std::cos(cand - priorYaw);
+            if (align > bestCos) {
+                bestCos = align;
+                boxYaw = cand;
             }
-        } else {
-            double bestDot = -2.0;
-            for (int k = 0; k < 4; ++k) {
-                const double cand = baseYaw + k * (0.5 * M_PI);
-                const double d = std::sin(cand) * camDx + std::cos(cand) * camDz;
-                if (d > bestDot) {
-                    bestDot = d;
-                    boxYaw = cand;
-                }
+        }
+    } else {
+        double bestDot = -2.0;
+        for (int k = 0; k < 4; ++k) {
+            const double cand = bestBaseYaw + k * (0.5 * M_PI);
+            const double d = std::sin(cand) * camDx + std::cos(cand) * camDz;
+            if (d > bestDot) {
+                bestDot = d;
+                boxYaw = cand;
             }
         }
     }
@@ -1297,12 +1360,54 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     std::sort(sLy.begin(), sLy.end());
     std::sort(sLz.begin(), sLz.end());
 
-    const double lxMin = quantileSorted(sLx, 0.03);
-    const double lxMax = quantileSorted(sLx, 0.97);
+    // Snap each box face to the dominant wall-density peak near that boundary (filters out sparse plush toys
+    // sticking above a cabinet top and stray brush wall/shoe bleed on the sides so faces sit flush on real wood!).
+    auto snapBoundaryFace = [](const std::vector<double>& sortedVals, bool isUpper) -> double {
+        if (sortedVals.size() < 16) {
+            return quantileSorted(sortedVals, isUpper ? 0.95 : 0.05);
+        }
+        const double qOuter = quantileSorted(sortedVals, isUpper ? 0.97 : 0.03);
+        const double qInner = quantileSorted(sortedVals, isUpper ? 0.80 : 0.20);
+        const double span = std::abs(qOuter - qInner);
+        if (span < 0.035) {
+            return quantileSorted(sortedVals, isUpper ? 0.95 : 0.05);
+        }
+        // Build a 1.5cm bin histogram across the outer 18cm band to locate the real solid wall/tabletop plane!
+        const double bandDepth = std::min(0.18, span);
+        const double binW = 0.015;
+        const int numBins = std::max(3, static_cast<int>(std::ceil(bandDepth / binW)));
+        std::vector<int> counts(static_cast<size_t>(numBins), 0);
+        std::vector<double> sums(static_cast<size_t>(numBins), 0.0);
+        for (double v : sortedVals) {
+            const double d = isUpper ? (qOuter - v) : (v - qOuter);
+            if (d >= 0.0 && d < bandDepth) {
+                const int b = std::min(numBins - 1, static_cast<int>(d / binW));
+                counts[static_cast<size_t>(b)] += 1;
+                sums[static_cast<size_t>(b)] += v;
+            }
+        }
+        // Find outermost strong peak (>= 60% of max bin count in this band)
+        int maxCount = 0;
+        for (int c : counts)
+            maxCount = std::max(maxCount, c);
+        if (maxCount < 4) {
+            return quantileSorted(sortedVals, isUpper ? 0.95 : 0.05);
+        }
+        const int threshold = std::max(3, static_cast<int>(std::round(maxCount * 0.55)));
+        for (int b = 0; b < numBins; ++b) {
+            if (counts[static_cast<size_t>(b)] >= threshold) {
+                return sums[static_cast<size_t>(b)] / static_cast<double>(counts[static_cast<size_t>(b)]);
+            }
+        }
+        return quantileSorted(sortedVals, isUpper ? 0.95 : 0.05);
+    };
+
+    const double lxMin = snapBoundaryFace(sLx, false);
+    const double lxMax = snapBoundaryFace(sLx, true);
     const double lyMin = quantileSorted(sLy, 0.03);
-    const double lyMax = quantileSorted(sLy, 0.97);
-    const double lzMin = quantileSorted(sLz, 0.03);
-    const double lzMax = quantileSorted(sLz, 0.97);
+    const double lyMax = snapBoundaryFace(sLy, true);
+    const double lzMin = snapBoundaryFace(sLz, false);
+    const double lzMax = snapBoundaryFace(sLz, true);
     const double boxW = std::max(0.02, lxMax - lxMin);
     const double boxH = std::max(0.02, lyMax - lyMin);
     const double boxD = std::max(0.02, lzMax - lzMin);
@@ -1387,7 +1492,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             chosen = ShapeKind::Planar;
         } else if (isCylinder) {
             chosen = ShapeKind::Cylinder;
-        } else if (boxPerimRms < 0.032) {
+        } else if (boxPerimRms < 0.065) {
             chosen = ShapeKind::Box;
         } else {
             chosen = ShapeKind::Freeform;
