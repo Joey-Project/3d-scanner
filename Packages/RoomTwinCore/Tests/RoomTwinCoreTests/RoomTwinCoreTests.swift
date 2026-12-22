@@ -967,6 +967,20 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(snappedCal.widthMeters, scaledBox.widthMeters, accuracy: 0.004)
         XCTAssertEqual(snappedCal.heightMeters, scaledBox.heightMeters, accuracy: 0.004)
         XCTAssertEqual(snappedCal.depthMeters, scaledBox.depthMeters, accuracy: 0.004)
+
+        // 18. Retained face trim on a previously Inferred face must survive ingestDepthPoints() snap from that side!
+        let trimSnapEng = GeometryEngineBridge()
+        _ = trimSnapEng.fitMultiShape(
+            worldPoints: full6Pts,
+            seedWorldPos: SIMD3(0, 0, -1.2),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(0.8, 0.0, 0.2)
+        )
+        _ = trimSnapEng.trimFace(.leftNegX, deltaMeters: -0.010)
+        let afterLeftSnap = trimSnapEng.ingestDepthPoints(
+            full6Pts, cameraWorldPos: SIMD3(-1.0, 0.0, -1.2), depthNoiseMeters: 0.014)
+        XCTAssertEqual(afterLeftSnap.widthMeters, 0.590, accuracy: 0.004)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

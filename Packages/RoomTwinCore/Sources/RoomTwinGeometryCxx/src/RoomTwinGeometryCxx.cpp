@@ -478,12 +478,13 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
         }
         const double facingDot = viewDir.x * normals[i].x + viewDir.y * normals[i].y + viewDir.z * normals[i].z;
         const bool visible = facingDot > 0.22;
+        const double trimmedObs = observedCoords[i] + f.userTrimOffset;
 
         if (isFirstFrame) {
             if (f.observability == FaceObservabilityCode::UserMeasured) {
                 continue;
             }
-            f.coordinate = observedCoords[i];
+            f.coordinate = trimmedObs;
             if (f.userAuthoredHypothesis) {
                 f.information = visible ? (1.0 / (clampedNoise * clampedNoise)) : (1.0 / (0.045 * 0.045));
                 f.observationCount = visible ? 1 : 0;
@@ -506,18 +507,18 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
             if (f.userAuthoredHypothesis) {
                 // Preserve explicit user-authored face hypothesis & offset (e.g. protrusion/recess) across snap!
                 const double totalInfo = f.information + obsInfo;
-                f.coordinate = (f.coordinate * f.information + observedCoords[i] * obsInfo) / totalInfo;
+                f.coordinate = (f.coordinate * f.information + trimmedObs * obsInfo) / totalInfo;
                 f.information = totalInfo;
             } else if (f.observability != FaceObservabilityCode::Observed) {
                 // Transition from Inferred/Unknown to Observed on first direct view!
                 f.observability = FaceObservabilityCode::Observed;
                 f.hypothesis = FaceHypothesisCode::FlatDefault;
                 f.hypothesisOffset = 0.0;
-                f.coordinate = observedCoords[i];
+                f.coordinate = trimmedObs;
                 f.information = obsInfo;
             } else {
                 const double totalInfo = f.information + obsInfo;
-                f.coordinate = (f.coordinate * f.information + observedCoords[i] * obsInfo) / totalInfo;
+                f.coordinate = (f.coordinate * f.information + trimmedObs * obsInfo) / totalInfo;
                 f.information = totalInfo;
             }
             f.observationCount += 1;
