@@ -457,7 +457,17 @@ PrimitiveBoxSnapshot RoomTwinEngineFacade::ingestDepthPoints(const Vec3d* worldP
 
     const std::array<Vec3d, 6> normals{
         {{1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}}};
-    const std::array<double, 6> observedCoords{{obsXMax, obsXMin, obsYMax, obsYMin, obsZMax, obsZMin}};
+    // Transform raw sensor face bounds into the primitive's calibrated scale frame so 4-DoF snap
+    // after ruler calibration preserves calibrated dimensions instead of pulling them back to unscaled LiDAR!
+    const double calS = impl_->appliedScaleFactor;
+    const std::array<double, 6> observedCoords{{
+        boxCenterLocal.x + (obsXMax - boxCenterLocal.x) * calS,
+        boxCenterLocal.x + (obsXMin - boxCenterLocal.x) * calS,
+        boxCenterLocal.y + (obsYMax - boxCenterLocal.y) * calS,
+        boxCenterLocal.y + (obsYMin - boxCenterLocal.y) * calS,
+        boxCenterLocal.z + (obsZMax - boxCenterLocal.z) * calS,
+        boxCenterLocal.z + (obsZMin - boxCenterLocal.z) * calS,
+    }};
 
     const bool isFirstFrame = (impl_->fusedFrameCount == 0);
     for (int i = 0; i < 6; ++i) {

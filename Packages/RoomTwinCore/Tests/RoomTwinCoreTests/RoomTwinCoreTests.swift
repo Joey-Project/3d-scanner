@@ -938,6 +938,35 @@ final class RoomTwinCoreTests: XCTestCase {
         // Analytic posterior of N(1.0, 0.015^2) and N(1.20, 0.006^2): mean = 1.172414, std = 0.005571
         XCTAssertEqual(relRep.estimatedScale, 1.172414, accuracy: 0.001)
         XCTAssertEqual(relRep.scaleStdDev, 0.005571, accuracy: 0.0002)
+
+        // 17. Calibrated ingestDepthPoints snap must preserve scaled dimensions (624 x 832 x 416mm at 1.04x)!
+        let snapCalEng = GeometryEngineBridge()
+        var full6Pts: [SIMD3<Double>] = []
+        for i in 0..<6 {
+            for j in 0..<6 {
+                let u = -0.30 + (Double(i) / 5.0) * 0.60
+                let v = -0.40 + (Double(j) / 5.0) * 0.80
+                let w = -0.20 + (Double(i) / 5.0) * 0.40
+                full6Pts.append(SIMD3(u, v, -1.00))
+                full6Pts.append(SIMD3(u, v, -1.40))
+                full6Pts.append(SIMD3(0.30, v, -1.20 + w))
+                full6Pts.append(SIMD3(-0.30, v, -1.20 + w))
+                full6Pts.append(SIMD3(u, 0.40, -1.20 + (-0.20 + (Double(j) / 5.0) * 0.40)))
+                full6Pts.append(SIMD3(u, -0.40, -1.20 + (-0.20 + (Double(j) / 5.0) * 0.40)))
+            }
+        }
+        _ = snapCalEng.fitMultiShape(
+            worldPoints: full6Pts,
+            seedWorldPos: SIMD3(0, 0, -1.2),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(0.8, 0.3, 0.4)
+        )
+        let scaledBox = snapCalEng.applyScaleCalibration(scaleFactor: 1.04, relativeScaleStd: 0.04, provenanceRootHash: 912)
+        let snappedCal = snapCalEng.ingestDepthPoints(full6Pts, cameraWorldPos: SIMD3(0.8, 0.3, 0.4), depthNoiseMeters: 0.014)
+        XCTAssertEqual(snappedCal.widthMeters, scaledBox.widthMeters, accuracy: 0.004)
+        XCTAssertEqual(snappedCal.heightMeters, scaledBox.heightMeters, accuracy: 0.004)
+        XCTAssertEqual(snappedCal.depthMeters, scaledBox.depthMeters, accuracy: 0.004)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

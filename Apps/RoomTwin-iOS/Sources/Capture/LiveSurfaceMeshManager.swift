@@ -201,6 +201,7 @@ public final class LiveSurfaceMeshManager {
         var wMin: Float = -0.14
         var wMax: Float = 0.14
 
+        let markedCornersAreHorizontal: Bool
         if corners.count >= 3 {
             // Precision 3-point mode: corner 2 explicitly specifies depth or height extent!
             let d2 = corners[2] - origin
@@ -210,6 +211,7 @@ public final class LiveSurfaceMeshManager {
             uMax = max(uMax, u2)
             yMin = min(yMin, corners[2].y)
             yMax = max(yMax, corners[2].y)
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
             if abs(w2) > 0.05 {
                 wMin = min(0, w2) - 0.04
                 wMax = max(0, w2) + 0.04
@@ -221,6 +223,7 @@ public final class LiveSurfaceMeshManager {
             // 2-point Door / Wall / Tabletop mode: tight ±10cm normal slab, exact corner bounds.
             wMin = -0.10
             wMax = 0.10
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
             if yMax - yMin < 0.12 {
                 // Horizontal tabletop marked by 2 diagonal corners in XZ -> use AABB in world XZ.
                 let minX = min(c0.x, c1.x) - 0.03
@@ -235,6 +238,7 @@ public final class LiveSurfaceMeshManager {
         } else {
             // Quick 2-point 3D object mode (shoe cabinet, cylinder, table):
             // If corners span horizontally, expand depth symmetrically by 0.6x width; auto-include height if flat.
+            markedCornersAreHorizontal = (yMax - yMin) < 0.08
             let autoDepth = max(0.28, min(0.85, horizLen * 0.65))
             wMin = -autoDepth
             wMax = autoDepth
@@ -257,8 +261,9 @@ public final class LiveSurfaceMeshManager {
                 if u < uMin - padU || u > uMax + padU { continue }
                 if fc.y < yMin - padY || fc.y > yMax + padY { continue }
                 if w < wMin || w > wMax { continue }
-                // Exclude flat floor right at the bottom edge when scoping a standing 3D cabinet.
-                if requestedKind != .planar && fc.y < yMin + 0.015 && abs(chunk.faceNormals[tIdx].y) > 0.85 {
+                // Exclude flat floor right at the bottom edge ONLY when corners span vertical 3D height
+                // (never strip a horizontal tabletop/shelf whose marked corners lie at the same elevation!).
+                if requestedKind != .planar && !markedCornersAreHorizontal && fc.y < yMin + 0.015 && abs(chunk.faceNormals[tIdx].y) > 0.85 {
                     continue
                 }
                 let p0 = chunk.vertices[tri.0]
