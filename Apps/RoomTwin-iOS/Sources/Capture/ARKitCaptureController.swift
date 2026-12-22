@@ -2014,6 +2014,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = msg
             return msg
         }
+        // If the active room holds pre-session saved data that has NOT been aligned to this AR session yet,
+        // isolate the newly measured shell into an independent submap rather than rebasing saved objects
+        // through an unverified identity transform!
+        let hasUnalignedPreSessionRoom =
+            !hasEstablishedRoomFloorFrame
+            && roomDocument.measuredInstances.contains {
+                $0.roomId == roomDocument.activeRoomId && preSessionInstanceIds.contains($0.id)
+            }
+        if hasUnalignedPreSessionRoom {
+            isolateSessionIntoIndependentSubmap(submapId: "submap-\(sessionId.prefix(6))")
+        }
         let oldARFromRoom = arFromRoomTransform
         let newARFromRoom = Transform4DoF(
             tx: extracted.centerXZWorld.x,
