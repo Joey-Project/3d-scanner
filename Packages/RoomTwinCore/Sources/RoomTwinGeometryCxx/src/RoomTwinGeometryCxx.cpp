@@ -730,54 +730,63 @@ FlatnessAssessment RoomTwinEngineFacade::evaluateFaceFlatness(FaceIndex face, co
         return out;
     }
 
-    // For a planar single-surface fit (e.g. closed door or wall), evaluate flatness directly against
-    // the fitted surface plane rather than the placeholder 30 mm bounding-box front face!
+    // For a planar single-surface fit (vertical door, horizontal tabletop, or tilted surface), evaluate
+    // flatness directly against the fitted surface plane whenever the queried face aligns with planeNormalWorld!
     if (impl_->activeShape.initialized &&
-        (impl_->activeShape.detectedKind == ShapeKind::Planar || !impl_->activeShape.depthObserved) &&
-        (face == FaceIndex::FrontPosZ || face == FaceIndex::BackNegZ)) {
+        (impl_->activeShape.detectedKind == ShapeKind::Planar || !impl_->activeShape.depthObserved)) {
         const Vec3d& c = impl_->activeShape.centerWorld;
         const Vec3d& n = impl_->activeShape.planeNormalWorld;
-        const Vec3d& u = impl_->activeShape.planeAxisUWorld;
-        const Vec3d& v = impl_->activeShape.planeAxisVWorld;
-        const double halfW = 0.5 * impl_->activeShape.planeWidthMeters + 0.04;
-        const double halfH = 0.5 * impl_->activeShape.planeHeightMeters + 0.04;
-        constexpr double kSlab = 0.08;
+        const int fIdx = std::clamp(static_cast<int>(face), 0, 5);
+        static constexpr std::array<Vec3d, 6> kLocalNormals{
+            {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
+        const double cy = std::cos(impl_->yawRadians);
+        const double sy = std::sin(impl_->yawRadians);
+        const Vec3d ln = kLocalNormals[static_cast<size_t>(fIdx)];
+        const Vec3d worldFaceN{cy * ln.x + sy * ln.z, ln.y, -sy * ln.x + cy * ln.z};
+        const double alignDot = worldFaceN.x * n.x + worldFaceN.y * n.y + worldFaceN.z * n.z;
+        if (std::abs(alignDot) >= 0.45) {
+            const Vec3d& u = impl_->activeShape.planeAxisUWorld;
+            const Vec3d& v = impl_->activeShape.planeAxisVWorld;
+            const double halfW = 0.5 * impl_->activeShape.planeWidthMeters + 0.04;
+            const double halfH = 0.5 * impl_->activeShape.planeHeightMeters + 0.04;
+            constexpr double kSlab = 0.08;
 
-        double sumSq = 0.0;
-        double maxProtrusion = 0.0;
-        double maxRecess = 0.0;
-        int32_t count = 0;
-        const double sign = (face == FaceIndex::BackNegZ) ? -1.0 : 1.0;
+            double sumSq = 0.0;
+            double maxProtrusion = 0.0;
+            double maxRecess = 0.0;
+            int32_t count = 0;
+            const double sign = (alignDot >= 0.0) ? 1.0 : -1.0;
 
-        for (int32_t i = 0; i < pointCount; ++i) {
-            const Vec3d d{worldPoints[i].x - c.x, worldPoints[i].y - c.y, worldPoints[i].z - c.z};
-            const double pu = d.x * u.x + d.y * u.y + d.z * u.z;
-            const double pv = d.x * v.x + d.y * v.y + d.z * v.z;
-            if (std::abs(pu) > halfW || std::abs(pv) > halfH) {
-                continue;
+            for (int32_t i = 0; i < pointCount; ++i) {
+                const Vec3d d{worldPoints[i].x - c.x, worldPoints[i].y - c.y, worldPoints[i].z - c.z};
+                const double pu = d.x * u.x + d.y * u.y + d.z * u.z;
+                const double pv = d.x * v.x + d.y * v.y + d.z * v.z;
+                if (std::abs(pu) > halfW || std::abs(pv) > halfH) {
+                    continue;
+                }
+                const double residual = sign * (d.x * n.x + d.y * n.y + d.z * n.z);
+                if (std::abs(residual) > kSlab) {
+                    continue;
+                }
+                if (residual > maxProtrusion) {
+                    maxProtrusion = residual;
+                }
+                if (residual < maxRecess) {
+                    maxRecess = residual;
+                }
+                sumSq += residual * residual;
+                count += 1;
             }
-            const double residual = sign * (d.x * n.x + d.y * n.y + d.z * n.z);
-            if (std::abs(residual) > kSlab) {
-                continue;
+            out.sampleCount = count;
+            if (count > 0) {
+                out.maxProtrusionMeters = maxProtrusion;
+                out.maxRecessMeters = std::abs(maxRecess);
+                out.rmsMeters = std::sqrt(sumSq / static_cast<double>(count));
+                out.hasSignificantBump =
+                    (out.maxProtrusionMeters >= 0.006 || out.maxRecessMeters >= 0.006 || out.rmsMeters >= 0.004);
             }
-            if (residual > maxProtrusion) {
-                maxProtrusion = residual;
-            }
-            if (residual < maxRecess) {
-                maxRecess = residual;
-            }
-            sumSq += residual * residual;
-            count += 1;
+            return out;
         }
-        out.sampleCount = count;
-        if (count > 0) {
-            out.maxProtrusionMeters = maxProtrusion;
-            out.maxRecessMeters = std::abs(maxRecess);
-            out.rmsMeters = std::sqrt(sumSq / static_cast<double>(count));
-            out.hasSignificantBump =
-                (out.maxProtrusionMeters >= 0.006 || out.maxRecessMeters >= 0.006 || out.rmsMeters >= 0.004);
-        }
-        return out;
     }
 
     const int idx = std::clamp(static_cast<int>(face), 0, 5);

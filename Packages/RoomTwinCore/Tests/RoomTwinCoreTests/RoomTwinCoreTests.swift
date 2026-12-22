@@ -1142,6 +1142,12 @@ final class RoomTwinCoreTests: XCTestCase {
         let nBase = SIMD3<Double>(tiltBase.planeNormalX, tiltBase.planeNormalY, tiltBase.planeNormalZ)
         XCTAssertLessThan(abs(simd_dot(dc, nBase)), 0.001)
 
+        // Flatness check on TopPosY of a 30°-tilted plane must evaluate against the fitted plane (0mm RMS, no false bump)!
+        let tiltTopFlat = tiltTrimEng.evaluateFaceFlatness(face: .topPosY, worldPoints: tiltPts)
+        XCTAssertGreaterThan(tiltTopFlat.sampleCount, 50)
+        XCTAssertLessThan(tiltTopFlat.rmsMeters, 0.002)
+        XCTAssertFalse(tiltTopFlat.hasSignificantBump)
+
         // 25. Horizontal tabletop requested as Box or Freeform must mark missing underside Unknown (not PASS via XZ span)!
         for reqKind in [FittedShapeKind.box, FittedShapeKind.freeform] {
             let horizSingleEng = GeometryEngineBridge()
