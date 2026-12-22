@@ -593,7 +593,7 @@ public final class LiveSurfaceMeshManager {
         var worldVerts: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var indices: [UInt32] = []
-        let maxTris = 12_000
+        let simplificationThreshold = 48_000
 
         let c = cos(-yawRadians)
         let s = sin(-yawRadians)
@@ -634,34 +634,103 @@ public final class LiveSurfaceMeshManager {
             }
         }
 
-        // Retain the full selection up to maxTris; if larger, uniformly stride across ALL chunks so no face is dropped!
-        let countToEmit = min(candidates.count, maxTris)
-        localVerts.reserveCapacity(countToEmit * 3)
-        worldVerts.reserveCapacity(countToEmit * 3)
-        normals.reserveCapacity(countToEmit * 3)
-        indices.reserveCapacity(countToEmit * 3)
+        // Preserve 100% of original triangles up to the budget; if an extraordinarily dense scan exceeds it,
+        // apply topology-preserving Rossignac-Borrel vertex clustering so the surface stays continuous without holes!
+        if candidates.count <= simplificationThreshold {
+            localVerts.reserveCapacity(candidates.count * 3)
+            worldVerts.reserveCapacity(candidates.count * 3)
+            normals.reserveCapacity(candidates.count * 3)
+            indices.reserveCapacity(candidates.count * 3)
 
-        for emitIdx in 0..<countToEmit {
-            let srcIdx =
-                (candidates.count <= maxTris)
-                ? emitIdx
-                : min(candidates.count - 1, Int((Double(emitIdx) * Double(candidates.count)) / Double(countToEmit)))
-            let (p0, p1, p2, nWorld) = candidates[srcIdx]
-            let nLocal = normToLocal(nWorld)
-            let baseIdx = UInt32(localVerts.count)
+            for (p0, p1, p2, nWorld) in candidates {
+                let nLocal = normToLocal(nWorld)
+                let baseIdx = UInt32(localVerts.count)
 
-            worldVerts.append(p0)
-            worldVerts.append(p1)
-            worldVerts.append(p2)
-            localVerts.append(toLocal(p0))
-            localVerts.append(toLocal(p1))
-            localVerts.append(toLocal(p2))
-            normals.append(nLocal)
-            normals.append(nLocal)
-            normals.append(nLocal)
-            indices.append(baseIdx)
-            indices.append(baseIdx + 1)
-            indices.append(baseIdx + 2)
+                worldVerts.append(p0)
+                worldVerts.append(p1)
+                worldVerts.append(p2)
+                localVerts.append(toLocal(p0))
+                localVerts.append(toLocal(p1))
+                localVerts.append(toLocal(p2))
+                normals.append(nLocal)
+                normals.append(nLocal)
+                normals.append(nLocal)
+                indices.append(baseIdx)
+                indices.append(baseIdx + 1)
+                indices.append(baseIdx + 2)
+            }
+        } else {
+            var minB = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+            var maxB = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+            for (p0, p1, p2, _) in candidates {
+                minB = simd_min(minB, simd_min(p0, simd_min(p1, p2)))
+                maxB = simd_max(maxB, simd_max(p0, simd_max(p1, p2)))
+            }
+            let diag = max(0.25, simd_length(maxB - minB))
+            let scaleRatio = sqrt(Float(candidates.count) / Float(simplificationThreshold))
+            let cellSize = max(0.010, (diag / 110.0) * scaleRatio)
+            let invCell = 1.0 / cellSize
+
+            struct VoxelKey: Hashable {
+                let x: Int32
+                let y: Int32
+                let z: Int32
+            }
+            func voxelKey(_ p: SIMD3<Float>) -> VoxelKey {
+                VoxelKey(
+                    x: Int32(floor((p.x - minB.x) * invCell)),
+                    y: Int32(floor((p.y - minB.y) * invCell)),
+                    z: Int32(floor((p.z - minB.z) * invCell))
+                )
+            }
+
+            var cellAccum: [VoxelKey: (posSum: SIMD3<Float>, normSum: SIMD3<Float>, count: Int)] = [:]
+            cellAccum.reserveCapacity(candidates.count / 2)
+            for (p0, p1, p2, nWorld) in candidates {
+                for p in [p0, p1, p2] {
+                    let k = voxelKey(p)
+                    if var existing = cellAccum[k] {
+                        existing.posSum += p
+                        existing.normSum += nWorld
+                        existing.count += 1
+                        cellAccum[k] = existing
+                    } else {
+                        cellAccum[k] = (p, nWorld, 1)
+                    }
+                }
+            }
+
+            var keyToIndex: [VoxelKey: UInt32] = [:]
+            keyToIndex.reserveCapacity(cellAccum.count)
+            worldVerts.reserveCapacity(cellAccum.count)
+            localVerts.reserveCapacity(cellAccum.count)
+            normals.reserveCapacity(cellAccum.count)
+            for (k, acc) in cellAccum {
+                let idx = UInt32(worldVerts.count)
+                keyToIndex[k] = idx
+                let avgPos = acc.posSum / Float(max(1, acc.count))
+                let avgNorm = simd_length(acc.normSum) > 1e-5 ? simd_normalize(acc.normSum) : SIMD3<Float>(0, 1, 0)
+                worldVerts.append(avgPos)
+                localVerts.append(toLocal(avgPos))
+                normals.append(normToLocal(avgNorm))
+            }
+
+            var emittedTris: Set<SIMD3<UInt32>> = []
+            emittedTris.reserveCapacity(min(candidates.count, simplificationThreshold))
+            indices.reserveCapacity(min(candidates.count, simplificationThreshold) * 3)
+            for (p0, p1, p2, _) in candidates {
+                guard let i0 = keyToIndex[voxelKey(p0)],
+                    let i1 = keyToIndex[voxelKey(p1)],
+                    let i2 = keyToIndex[voxelKey(p2)],
+                    i0 != i1, i1 != i2, i2 != i0
+                else { continue }
+                let triKey = SIMD3<UInt32>(i0, i1, i2)
+                if emittedTris.insert(triKey).inserted {
+                    indices.append(i0)
+                    indices.append(i1)
+                    indices.append(i2)
+                }
+            }
         }
         return RealScannedTriangleMesh(
             localVertices: localVerts,

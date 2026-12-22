@@ -2441,8 +2441,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         // Migrate any unaligned instances created earlier in THIS session from the saved room into the
         // isolated submap (keeping pre-session saved instances in the original room completely untouched!).
+        // If this fallback submap already exists with a cached frame (e.g. from a prior shell scan), reuse
+        // its exact transform so previously captured geometry in the submap never shifts!
         let oldARFromRoom = arFromRoomTransform
-        let submapTf = Transform4DoF(tx: 0, ty: oldARFromRoom.ty, tz: 0, yawRadians: 0)
+        let submapTf = arFromRoomByRoomId[submapId] ?? Transform4DoF(tx: 0, ty: oldARFromRoom.ty, tz: 0, yawRadians: 0)
         let submapFromAR = submapTf.inverted()
         let deltaYaw = oldARFromRoom.yawRadians - submapTf.yawRadians
         var submapMovedShadows: [RoomObjectInstance] = []
@@ -2521,7 +2523,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         arFromRoomTransform = submapTf
         roomFloorYWorld = submapTf.ty
         arFromRoomByRoomId[submapId] = submapTf
-        hasEstablishedRoomFloorFrame = (abs(submapTf.ty) > 1e-6)
+        hasEstablishedRoomFloorFrame = establishedFloorFrameRoomIds.contains(submapId) || abs(submapTf.ty) > 1e-6
         if hasEstablishedRoomFloorFrame {
             establishedFloorFrameRoomIds.insert(submapId)
         }
@@ -3572,7 +3574,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let hasDesign = roomDocument.designLayouts.contains { layout in
             layout.instances.contains { $0.roomId == activeRoomId }
         }
-        guard !hasEstablishedRoomFloorFrame, !hasMeasured, !hasDesign else { return }
+        guard !hasEstablishedRoomFloorFrame, !hasMeasured, !hasDesign, !hasPreSessionData(inRoomId: activeRoomId) else {
+            return
+        }
         let initialFloorY =
             meshManager.estimateNearestFloorY(
                 near: SIMD3<Float>(Float(baseAR.x), Float(baseAR.y), Float(baseAR.z))
