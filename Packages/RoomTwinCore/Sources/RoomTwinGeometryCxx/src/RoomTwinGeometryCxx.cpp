@@ -178,9 +178,9 @@ struct RoomTwinEngineFacade::Impl {
         out.centerWorld = {anchorOriginWorld.x + worldOffset.x, anchorOriginWorld.y + worldOffset.y,
                            anchorOriginWorld.z + worldOffset.z};
         out.yawRadians = yawRadians;
-        out.widthMeters = std::max(0.02, xMax - xMin);
-        out.heightMeters = std::max(0.02, yMax - yMin);
-        out.depthMeters = std::max(0.02, zMax - zMin);
+        out.widthMeters = std::max(0.01, xMax - xMin);
+        out.heightMeters = std::max(0.01, yMax - yMin);
+        out.depthMeters = std::max(0.01, zMax - zMin);
 
         // Combine opposing face uncertainties into axis dimension stdDev.
         const double sR = faces[0].stdDev();
@@ -1483,6 +1483,12 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             finalCylRadius *= priorScaleFactor;
             finalCylHeight *= priorScaleFactor;
         }
+    }
+    const int planarHeightAxis = isHorizontalPlanar ? 2 : 1;
+    const double preEditBoxW = std::max(1e-4, impl_->faces[0].coordinate - impl_->faces[1].coordinate);
+    const double preEditBoxH = std::max(1e-4, impl_->faces[planarHeightAxis * 2].coordinate -
+                                                  impl_->faces[planarHeightAxis * 2 + 1].coordinate);
+    if (hadPriorPrimitive) {
         // Restore ONLY explicit user-authored face hypotheses; automatic missing-evidence unknown markers
         // are allowed to resolve naturally as new surfaces are observed!
         for (int i = 0; i < 6; ++i) {
@@ -1560,11 +1566,22 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                                        std::abs(impl_->appliedScaleFactor - 1.0) > 1e-6 ||
                                        !impl_->appliedScaleProvenances.empty();
 
+    const bool widthIsUserMeasured = impl_->faces[0].observability == FaceObservabilityCode::UserMeasured ||
+                                     impl_->faces[1].observability == FaceObservabilityCode::UserMeasured;
+    const bool heightIsUserMeasured =
+        impl_->faces[planarHeightAxis * 2].observability == FaceObservabilityCode::UserMeasured ||
+        impl_->faces[planarHeightAxis * 2 + 1].observability == FaceObservabilityCode::UserMeasured;
+    const double postEditBoxH = isHorizontalPlanar ? snap.boxSnapshot.depthMeters : snap.boxSnapshot.heightMeters;
+    const double widthEditRatio = snap.boxSnapshot.widthMeters / preEditBoxW;
+    const double heightEditRatio = postEditBoxH / preEditBoxH;
+
     snap.planeNormalWorld = planeN;
     snap.planeAxisUWorld = planeU;
     snap.planeAxisVWorld = planeV;
-    snap.planeWidthMeters = snap.boxSnapshot.widthMeters;
-    snap.planeHeightMeters = isHorizontalPlanar ? snap.boxSnapshot.depthMeters : snap.boxSnapshot.heightMeters;
+    // Preserve intrinsic in-plane dimensions for tilted planes while reflecting any restored trims/hypotheses/manual
+    // overrides!
+    snap.planeWidthMeters = widthIsUserMeasured ? finalPlaneW : std::max(0.01, finalPlaneW * widthEditRatio);
+    snap.planeHeightMeters = heightIsUserMeasured ? finalPlaneH : std::max(0.01, finalPlaneH * heightEditRatio);
     snap.planeWidthStdMeters = snap.boxSnapshot.widthStdMeters;
     snap.planeHeightStdMeters = isHorizontalPlanar ? snap.boxSnapshot.depthStdMeters : snap.boxSnapshot.heightStdMeters;
     snap.planeThicknessMeters = planeThick;

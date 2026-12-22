@@ -798,6 +798,35 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(mr1.widthStdMeters, 0.001, accuracy: 1e-5)
         XCTAssertEqual(mr2.widthMeters, 0.750, accuracy: 1e-6)
         XCTAssertEqual(mr2.widthStdMeters, 0.001, accuracy: 1e-5)
+
+        // 9. Accepted thin manual dimension (15 mm) must NOT be enlarged to 20 mm in snapshots!
+        let thinSnap = manualScaleEngine.applyManualDimension(axis: 2, measuredMeters: 0.015, instrumentStdMeters: 0.001)
+        XCTAssertEqual(thinSnap.depthMeters, 0.015, accuracy: 1e-5)
+
+        // 10. A 1.0m x 0.6m plane tilted 30° from horizontal must preserve intrinsic 0.60m planeHeightMeters (not 0.5196m projection)!
+        let tiltEngine = GeometryEngineBridge()
+        let tiltRad = 30.0 * Double.pi / 180.0
+        var tiltPts: [SIMD3<Double>] = []
+        for ix in 0..<10 {
+            for iv in 0..<10 {
+                let u = -0.50 + (Double(ix) / 9.0) * 1.00
+                let v = -0.30 + (Double(iv) / 9.0) * 0.60
+                let y = 0.80 + v * sin(tiltRad)
+                let z = -1.20 + v * cos(tiltRad)
+                tiltPts.append(SIMD3(u, y, z))
+            }
+        }
+        let tiltFit = tiltEngine.fitMultiShape(
+            worldPoints: tiltPts,
+            seedWorldPos: SIMD3(0, 0.80, -1.20),
+            seedNormalWorld: SIMD3(0, cos(tiltRad), -sin(tiltRad)),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.3)
+        )
+        XCTAssertEqual(tiltFit.detectedKind, .planar)
+        let intrinsicDims = [tiltFit.planeWidthMeters, tiltFit.planeHeightMeters].sorted()
+        XCTAssertEqual(intrinsicDims[0], 0.60, accuracy: 0.015)
+        XCTAssertEqual(intrinsicDims[1], 1.00, accuracy: 0.015)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

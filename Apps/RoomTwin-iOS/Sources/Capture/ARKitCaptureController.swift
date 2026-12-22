@@ -508,7 +508,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         overrideDepthStd: Double? = nil
     ) {
         guard var shape = activeShape, shape.initialized, prim.initialized else { return }
-        let oldYaw = shape.boxState.yawRadians
+        let oldBox = shape.boxState
+        let oldYaw = oldBox.yawRadians
         shape.boxState = prim
         shape.centerX = prim.centerWorld.x
         shape.centerY = prim.centerWorld.y
@@ -543,20 +544,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 shape.planeNormalY = Double(rotN.y)
                 shape.planeNormalZ = Double(rotN.z)
             }
-            if abs(shape.planeNormalY) >= 0.5 {
-                // Horizontal / steeply tilted plane: primitive depth holds the second in-plane span (while height holds thickness).
-                shape.planeWidthMeters = prim.widthMeters
-                shape.planeHeightMeters = prim.depthMeters
-                shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
-                shape.planeHeightStdMeters = overrideDepthStd ?? prim.depthStdMeters
-                shape.heightMeters = prim.depthMeters
-                shape.heightStdMeters = shape.planeHeightStdMeters
-            } else {
-                shape.planeWidthMeters = prim.widthMeters
-                shape.planeHeightMeters = prim.heightMeters
-                shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
-                shape.planeHeightStdMeters = overrideHeightStd ?? prim.heightStdMeters
-            }
+            let isHorizontal = abs(shape.planeNormalY) >= 0.5
+            let oldBoxW = max(1e-4, oldBox.widthMeters)
+            let oldBoxH = max(1e-4, isHorizontal ? oldBox.depthMeters : oldBox.heightMeters)
+            let newBoxH = isHorizontal ? prim.depthMeters : prim.heightMeters
+            let wRatio = prim.widthMeters / oldBoxW
+            let hRatio = newBoxH / oldBoxH
+            // Preserve intrinsic in-plane dimensions for tilted planes while propagating trims, scaling, and manual overrides.
+            shape.planeWidthMeters = max(0.01, shape.planeWidthMeters * wRatio)
+            shape.planeHeightMeters = max(0.01, shape.planeHeightMeters * hRatio)
+            shape.planeWidthStdMeters = overrideWidthStd ?? prim.widthStdMeters
+            shape.planeHeightStdMeters =
+                isHorizontal ? (overrideDepthStd ?? prim.depthStdMeters) : (overrideHeightStd ?? prim.heightStdMeters)
+            shape.widthMeters = shape.planeWidthMeters
+            shape.heightMeters = shape.planeHeightMeters
+            shape.widthStdMeters = shape.planeWidthStdMeters
+            shape.heightStdMeters = shape.planeHeightStdMeters
         case .cylinder:
             let diam = prim.widthMeters
             let diamStd = overrideWidthStd ?? prim.widthStdMeters
@@ -628,6 +631,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         currentEpochIndex = 1
 
         completedSnapshot = nil
+        selectedAssetForFitId = nil
+        showVirtualSlotOverlay = false
         workflowStage = .scanAndSelect
         supportPlaneYWorld = nil
         capturedCount = 0
