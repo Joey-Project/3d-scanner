@@ -1024,6 +1024,30 @@ final class RoomTwinCoreTests: XCTestCase {
         )
         XCTAssertEqual(afterManHypRefit.boxState.widthMeters, 0.780, accuracy: 0.002)
         XCTAssertEqual(afterManHypRefit.planeWidthMeters, 0.780, accuracy: 0.002)
+
+        // 21. FP64 scale refinement after a physical face trim (-50mm) must match subsequent fitMultiShape identically!
+        let trimFP64Eng = GeometryEngineBridge()
+        _ = trimFP64Eng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        _ = trimFP64Eng.trimFace(.rightPosX, deltaMeters: -0.050)
+        let fp64TrimRep = trimFP64Eng.refineFactorGraphFP64(
+            faceObservations: [],
+            lengthObservations: [],
+            scaleObservations: [FactorGraphScaleInput(measuredScale: 1.20, relativeStdDev: 0.003, provenanceRootHash: 941)]
+        )
+        let fp64TrimRefit = trimFP64Eng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: cam
+        )
+        XCTAssertEqual(fp64TrimRefit.widthMeters, fp64TrimRep.widthMeters, accuracy: 0.001)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {

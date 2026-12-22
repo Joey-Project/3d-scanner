@@ -122,24 +122,36 @@ struct RoomTwinCLI {
         let manifest = try reader.loadManifest()
         let engine = GeometryEngineBridge()
         var validDepthFrames = 0
+        var lastFittedShape: FittedShapeState?
 
         for obs in manifest.observations {
             guard let pose = obs.initialPoseWorldFromCamera else { continue }
             let camPos = SIMD3<Double>(pose.tx, pose.ty, pose.tz)
 
-            // Prefer the persisted scoped object selection points when present so offline refinement matches the exact scanned target!
+            // Prefer the persisted scoped object selection points using the same multi-shape fitter as live capture!
             if let selId = obs.selectedPointsBlobId {
                 let rawSel = try reader.readBlob(id: selId, manifest: manifest, verify: true)
                 let mat = try AlignedBinaryBlock.decodeFloat32Depth(rawSel)
                 if mat.width == 3, mat.height >= 8 {
                     var pts: [SIMD3<Double>] = []
                     pts.reserveCapacity(mat.height)
+                    var centroid = SIMD3<Double>(repeating: 0)
                     for i in 0..<mat.height {
                         let base = i * 3
-                        pts.append(
-                            SIMD3<Double>(Double(mat.values[base]), Double(mat.values[base + 1]), Double(mat.values[base + 2])))
+                        let p = SIMD3<Double>(
+                            Double(mat.values[base]), Double(mat.values[base + 1]), Double(mat.values[base + 2]))
+                        pts.append(p)
+                        centroid += p
                     }
-                    _ = engine.ingestDepthPoints(pts, cameraWorldPos: camPos, depthNoiseMeters: 0.015)
+                    centroid /= Double(pts.count)
+                    lastFittedShape = engine.fitMultiShape(
+                        worldPoints: pts,
+                        seedWorldPos: centroid,
+                        seedNormalWorld: SIMD3<Double>(0, 0, 1),
+                        requestedKind: .auto,
+                        cameraWorldPos: camPos,
+                        depthNoiseMeters: 0.015
+                    )
                     validDepthFrames += 1
                     continue
                 }
@@ -192,12 +204,18 @@ struct RoomTwinCLI {
                 report.scaleStdDev
             )
         )
+        let depthText: String
+        if let shape = lastFittedShape, !shape.depthObserved {
+            depthText = "unknown (single-surface)"
+        } else {
+            depthText = String(format: "%.1f±%.1fmm", report.depthMeters * 1000, report.depthStdMeters * 1000)
+        }
         print(
             String(
-                format: "  W=%.1f±%.1fmm  H=%.1f±%.1fmm  D=%.1f±%.1fmm",
+                format: "  W=%.1f±%.1fmm  H=%.1f±%.1fmm  D=%@",
                 report.widthMeters * 1000, report.widthStdMeters * 1000,
                 report.heightMeters * 1000, report.heightStdMeters * 1000,
-                report.depthMeters * 1000, report.depthStdMeters * 1000
+                depthText
             )
         )
     }

@@ -1805,14 +1805,14 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
     // relative to `priorAppliedScale` ensures repeated refinements with the same scale observation
     // are strictly idempotent and NEVER compound scale!
     const double priorAppliedScale = std::clamp(impl_->appliedScaleFactor, 0.5, 2.0);
+    // Separate retained physical trims from sensor-derived face bounds so FP64 global scale
+    // scales only sensor bounds and reapplies physical trims identically to applyScaleCalibration/fitMultiShape!
+    double rawFaceCoord[6] = {};
+    for (int f = 0; f < 6; ++f) {
+        rawFaceCoord[f] = impl_->faces[f].coordinate - impl_->faces[f].userTrimOffset;
+    }
     double x[7] = {
-        impl_->faces[0].coordinate,
-        impl_->faces[1].coordinate,
-        impl_->faces[2].coordinate,
-        impl_->faces[3].coordinate,
-        impl_->faces[4].coordinate,
-        impl_->faces[5].coordinate,
-        1.0,
+        rawFaceCoord[0], rawFaceCoord[1], rawFaceCoord[2], rawFaceCoord[3], rawFaceCoord[4], rawFaceCoord[5], 1.0,
     };
 
     // Deduplicate scale factors sharing the same physical provenance root (Scale Provenance Graph).
@@ -1904,7 +1904,7 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             J[f] = 1.0;
             const double scaleRatio = priorAppliedScale / std::max(0.1, impl_->faces[f].fp64BaselineScale);
             const double priorInfo = std::max(1e-6, impl_->faces[f].fp64BaselineInfo / (scaleRatio * scaleRatio));
-            addFactor(J, state[f] - impl_->faces[f].coordinate, priorInfo, 1e6);
+            addFactor(J, state[f] - rawFaceCoord[f], priorInfo, 1e6);
         }
         // LiDAR baseline scale prior: ~1.5% relative std anchored to original sensor scale 1.0
         // (transformed into incremental coordinates relative to priorAppliedScale so repeated
@@ -1924,17 +1924,19 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
             const double delta = std::max(0.004, faceObs[k].huberDeltaMeters);
             double J[7] = {};
             J[f] = 1.0;
-            addFactor(J, state[f] - faceObs[k].measuredCoordMeters, 1.0 / (sigma * sigma), delta);
+            addFactor(J, state[f] - (faceObs[k].measuredCoordMeters - impl_->faces[f].userTrimOffset),
+                      1.0 / (sigma * sigma), delta);
         }
 
-        // 3. Authoritative manual ruler / tape / laser length factors: r = s * (f_pos - f_neg) - L_meas.
+        // 3. Authoritative manual ruler / tape / laser length factors: r = s * (f_pos - f_neg) + trimDelta - L_meas.
         for (int32_t k = 0; k < lengthObsCount; ++k) {
             const int axis = std::clamp(lengthObs[k].axis, 0, 2);
             const int posIdx = axis * 2;
             const int negIdx = axis * 2 + 1;
             const double sigma = std::max(0.0003, lengthObs[k].stdDevMeters);
             const double span = state[posIdx] - state[negIdx];
-            const double r = state[6] * span - lengthObs[k].measuredLengthMeters;
+            const double trimDelta = impl_->faces[posIdx].userTrimOffset - impl_->faces[negIdx].userTrimOffset;
+            const double r = state[6] * span + trimDelta - lengthObs[k].measuredLengthMeters;
             double J[7] = {};
             J[posIdx] = state[6];
             J[negIdx] = -state[6];
@@ -2085,8 +2087,16 @@ RoomTwinEngineFacade::refineFactorGraphFP64(const FactorGraphFaceObs* faceObs, i
         }
         const double mid = 0.5 * (x[a * 2] + x[a * 2 + 1]);
         const double scaledHalf = std::max(0.005, 0.5 * x[6] * (x[a * 2] - x[a * 2 + 1]));
-        impl_->faces[a * 2].coordinate = mid + scaledHalf;
-        impl_->faces[a * 2 + 1].coordinate = mid - scaledHalf;
+        const double scaledPos = mid + scaledHalf + impl_->faces[a * 2].userTrimOffset;
+        const double scaledNeg = mid - scaledHalf + impl_->faces[a * 2 + 1].userTrimOffset;
+        if (scaledPos - scaledNeg >= 0.01) {
+            impl_->faces[a * 2].coordinate = scaledPos;
+            impl_->faces[a * 2 + 1].coordinate = scaledNeg;
+        } else {
+            const double cMid = 0.5 * (scaledPos + scaledNeg);
+            impl_->faces[a * 2].coordinate = cMid + 0.005;
+            impl_->faces[a * 2 + 1].coordinate = cMid - 0.005;
+        }
         // buildSnapshot computes axisStd = hypot(posStd, negStd); set each face's variance to 0.5 * dimCov[a][a]!
         const double perFaceVar = std::max(1e-8, 0.5 * dimCov[a][a]);
         const double perFaceStd = std::sqrt(perFaceVar);
