@@ -478,7 +478,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         self.libraryAssets = (try? assetStore.loadAll()) ?? []
         self.calibrationTools = (try? toolkitStore.loadAll()) ?? CalibrationTargetRecord.defaultEverydayPresets()
         self.roomDocument = (try? roomStore.load()) ?? RoomPlanDocument()
-        self.preSessionInstanceIds = Set(self.roomDocument.measuredInstances.map(\.id))
+        self.preSessionInstanceIds = Set(
+            self.roomDocument.measuredInstances.map(\.id)
+                + self.roomDocument.designLayouts.flatMap { $0.instances.map(\.id) }
+        )
         if let first = calibrationTools.first {
             self.selectedToolId = first.id
         }
@@ -2014,15 +2017,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = msg
             return msg
         }
-        // If the active room holds pre-session saved data that has NOT been aligned to this AR session yet,
-        // isolate the newly measured shell into an independent submap rather than rebasing saved objects
-        // through an unverified identity transform!
-        let hasUnalignedPreSessionRoom =
-            !hasEstablishedRoomFloorFrame
-            && roomDocument.measuredInstances.contains {
-                $0.roomId == roomDocument.activeRoomId && preSessionInstanceIds.contains($0.id)
-            }
-        if hasUnalignedPreSessionRoom {
+        // If the active room holds pre-session saved data (measured, design, or saved shell openings)
+        // that has NOT been aligned to this AR session yet, isolate the newly measured shell into an
+        // independent submap rather than rebasing saved objects through an unverified identity transform!
+        if !hasEstablishedRoomFloorFrame && hasPreSessionData(inRoomId: roomDocument.activeRoomId) {
             isolateSessionIntoIndependentSubmap(submapId: "submap-\(sessionId.prefix(6))")
         }
         let oldARFromRoom = arFromRoomTransform
@@ -2275,14 +2273,23 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         saveRoomDocument()
     }
 
+    private func hasPreSessionData(inRoomId roomId: String) -> Bool {
+        if roomDocument.measuredInstances.contains(where: { $0.roomId == roomId && preSessionInstanceIds.contains($0.id) }) {
+            return true
+        }
+        if roomDocument.designLayouts.contains(where: { layout in
+            layout.instances.contains { $0.roomId == roomId && preSessionInstanceIds.contains($0.id) }
+        }) {
+            return true
+        }
+        return false
+    }
+
     /// Creates and activates an isolated independent submap room whenever Tier 1 or Tier 2 registration fails,
     /// while retaining `pendingRelocalizationTargetRoomId` so subsequent Tier 2 alignment can still recover the saved room!
     private func isolateSessionIntoIndependentSubmap(submapId: String) {
         let currentId = roomDocument.activeRoomId
-        let existingSaved = roomDocument.measuredInstances.contains {
-            $0.roomId == currentId && preSessionInstanceIds.contains($0.id)
-        }
-        guard existingSaved else { return }
+        guard hasPreSessionData(inRoomId: currentId) else { return }
         if pendingRelocalizationTargetRoomId == nil {
             pendingRelocalizationTargetRoomId = currentId
         }

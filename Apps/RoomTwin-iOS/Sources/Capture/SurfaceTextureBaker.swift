@@ -709,7 +709,7 @@ public enum SurfaceTextureBaker {
         }
         if let rectified = bakeFaceProjective(
             tl: spec.tl, tr: spec.tr, bl: spec.bl, normal: spec.normal,
-            keyframes: [keyframe], fallbackImage: fallback, maxTexDim: 384, depthToleranceMeters: 0.16
+            keyframes: [keyframe], fallbackImage: existingImage ?? fallback, maxTexDim: 384, depthToleranceMeters: 0.16
         ) {
             return opticalKind.rejectsInteriorDepth ? tintOpticalOverlay(image: rectified, kind: opticalKind) : rectified
         }
