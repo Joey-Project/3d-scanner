@@ -2188,6 +2188,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     /// Applies a verified Tier 1 or Tier 2 room transform and rebases ONLY instances created during the
     /// current AR session (never moving pre-session reference objects!) into the aligned target room frame.
     private func applySuccessfulRoomAlignment(newARFromRoom: Transform4DoF, targetRoomId: String) {
+        let sourceRoomId = roomDocument.activeRoomId
         let oldARFromRoom = arFromRoomTransform
         let newRoomFromAR = newARFromRoom.inverted()
         let deltaYaw = oldARFromRoom.yawRadians - newARFromRoom.yawRadians
@@ -2196,7 +2197,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
 
         for i in roomDocument.measuredInstances.indices
-        where currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id) {
+        where roomDocument.measuredInstances[i].roomId == sourceRoomId
+            && currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id)
+        {
             let inst = roomDocument.measuredInstances[i]
             let pNew = rebase(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
             roomDocument.measuredInstances[i].roomId = targetRoomId
@@ -2207,7 +2210,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         for lIdx in roomDocument.designLayouts.indices {
             for i in roomDocument.designLayouts[lIdx].instances.indices
-            where currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id) {
+            where roomDocument.designLayouts[lIdx].instances[i].roomId == sourceRoomId
+                && currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id)
+            {
                 let inst = roomDocument.designLayouts[lIdx].instances[i]
                 let pNew = rebase(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
                 roomDocument.designLayouts[lIdx].instances[i].roomId = targetRoomId
@@ -2264,7 +2269,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let submapFromAR = submapTf.inverted()
         let deltaYaw = oldARFromRoom.yawRadians - submapTf.yawRadians
         for i in roomDocument.measuredInstances.indices
-        where currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id) {
+        where roomDocument.measuredInstances[i].roomId == currentId
+            && currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id)
+        {
             let inst = roomDocument.measuredInstances[i]
             let pSub = submapFromAR.apply(to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
             roomDocument.measuredInstances[i].roomId = submapId
@@ -2275,7 +2282,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         for lIdx in roomDocument.designLayouts.indices {
             for i in roomDocument.designLayouts[lIdx].instances.indices
-            where currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id) {
+            where roomDocument.designLayouts[lIdx].instances[i].roomId == currentId
+                && currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id)
+            {
                 let inst = roomDocument.designLayouts[lIdx].instances[i]
                 let pSub = submapFromAR.apply(to: oldARFromRoom.apply(to: SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters)))
                 roomDocument.designLayouts[lIdx].instances[i].roomId = submapId
@@ -2436,6 +2445,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             useMeasured
             ? roomDocument.measuredInstances.filter { $0.roomId == room.id }
             : (roomDocument.designLayouts.first { $0.id == roomDocument.activeLayoutId }?.instances ?? [])
+                .filter { $0.roomId == room.id }
         let label = useMeasured ? "Measured" : "Design"
         let objText = RoomGeometryExporter.exportRoomOBJ(room: room, instances: items, label: label)
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("RoomTwin_\(label)Room.obj")
@@ -2449,6 +2459,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             useMeasured
             ? roomDocument.measuredInstances.filter { $0.roomId == room.id }
             : (roomDocument.designLayouts.first { $0.id == roomDocument.activeLayoutId }?.instances ?? [])
+                .filter { $0.roomId == room.id }
         let label = useMeasured ? "实测房间报告" : "虚拟排布报告"
         guard let data = try? RoomGeometryExporter.exportJSONReport(title: label, instances: items) else { return nil }
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("RoomTwin_Report.json")

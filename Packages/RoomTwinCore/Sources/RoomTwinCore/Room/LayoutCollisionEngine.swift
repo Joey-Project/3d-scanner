@@ -166,7 +166,9 @@ public enum LayoutCollisionEngine {
             let g2 = corridor2Meters - d2
             let sd2 = max(1e-4, hypot(std2, sC))
             let p2 = 0.5 * erfc(-(g2 / sd2) / sqrt(2.0))
-            return (p1 <= p2) ? (g1, sd1, p1) : (g2, sd2, p2)
+            // Independent clearance events across both corridor arms: joint pass probability is p1 * p2!
+            let pJoint = p1 * p2
+            return (p1 <= p2) ? (g1, sd1, pJoint) : (g2, sd2, pJoint)
         }
         let slideA = evalSlide(alongC1: objWidth, std1: sW, alongC2: objLength, std2: sL)
         let slideB = evalSlide(alongC1: objLength, std1: sL, alongC2: objWidth, std2: sW)

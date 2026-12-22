@@ -1364,6 +1364,13 @@ final class RoomTwinCoreTests: XCTestCase {
             corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.010
         )
         XCTAssertEqual(smallSquare.status, .pass)
+        // Joint probability across both arms: 0.975m ± 1mm in 1.00m ± 10mm corridors -> each 99.36%, joint 98.72% -> marginal!
+        let jointSquare = LayoutCollisionEngine.evaluateCorridorLTurn(
+            objectLengthMeters: 0.975, objectLengthStdMeters: 0.001,
+            objectWidthMeters: 0.975, objectWidthStdMeters: 0.001,
+            corridor1Meters: 1.00, corridor2Meters: 1.00, corridorStdMeters: 0.010
+        )
+        XCTAssertEqual(jointSquare.status, .marginalNeedsRemeasure)
 
         // Concave inward wall notch approaching middle of a wide cabinet edge within 10mm (< 16mm wall margin) -> marginal!
         let notchRoom = RoomShellRecord(
