@@ -420,6 +420,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public private(set) var latestRelocalizationResult: SubmapRegistrationResult?
     @Published public private(set) var pendingChangeEvent: ChangeDetectionEvent?
     private var pendingChangeObservation: (position: SIMD3<Double>, yaw: Double)?
+    private var pendingChangeCandidateInstance: RoomObjectInstance?
+    private var activeOpticalPointPredicate: ((SIMD3<Double>) -> Bool)?
     @Published public var isTier2CornerPickMode: Bool = false
     @Published public private(set) var tier2PickedARCorners: [SIMD3<Double>] = []
     private var roomFloorYWorld: Double = 0.0
@@ -854,6 +856,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         meshManager.clearPaintSelection()
         markedCornersWorld.removeAll()
         clear2DCutLine()
+        activeOpticalPointPredicate = nil
         geometryEngine.resetActivePrimitive()
         autoCaptureSM.reset()
         activePrimitive = nil
@@ -1049,11 +1052,19 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         _ = ensureBundleCommitted()
         let centerF = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
+        let cutPred = active2DCutPredicate
+        let opticalPred = activeOpticalPointPredicate
+        let combinedMeshPredicate: ((SIMD3<Double>) -> Bool)?
+        if let cutPred, let opticalPred {
+            combinedMeshPredicate = { pt in cutPred(pt) && opticalPred(pt) }
+        } else {
+            combinedMeshPredicate = cutPred ?? opticalPred
+        }
         let contours = meshManager.extractSelectedObjectPreviewContours(
             corners: markedCornersWorld,
             useBrushSelection: scopingMode == .brush,
             centerWorld: centerF,
-            cutPredicate: active2DCutPredicate
+            cutPredicate: combinedMeshPredicate
         )
         let camPosD = currentCameraWorldPosition()
         let camPosF = SIMD3<Float>(Float(camPosD.x), Float(camPosD.y), Float(camPosD.z))
@@ -1064,7 +1075,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             yawRadians: Float(prim.yawRadians),
             cameraWorldPos: camPosF,
             requestedKind: requestedShapeKind,
-            cutPredicate: active2DCutPredicate
+            cutPredicate: combinedMeshPredicate
         )
         // Capture current live camera frame into the angular keyframe pool right before baking
         captureTextureKeyframeNow(force: true)
@@ -1129,6 +1140,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         guard points.count >= 8 else {
             if scopingMode == .brush && paintedSurfaceCount == 0 {
                 // User erased the entire brush selection: invalidate fitted shape/primitive & reset engine constraints!
+                activeOpticalPointPredicate = nil
                 geometryEngine.resetActivePrimitive()
                 activePrimitive = nil
                 activeShape = nil
@@ -1149,14 +1161,17 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let seedD = SIMD3<Double>(Double(seedF.x), Double(seedF.y), Double(seedF.z))
         let normalD = SIMD3<Double>(Double(normalF.x), Double(normalF.y), Double(normalF.z))
 
-        // Reject phantom behind-mirror / through-window LiDAR depth points when marked as Mirror or Glass Window!
-        let cleanPoints = OpticalSurfacePointFilter.filterPoints(
-            points,
+        // Reject phantom behind-mirror / through-window LiDAR depth points when marked as Mirror or Glass Window,
+        // and persist the exact same front-plane predicate so real-mesh preview & USDZ export apply identical filtering!
+        let opticalPredicate = OpticalSurfacePointFilter.makeFrontPlanePredicate(
+            from: points,
             seedWorldPos: seedD,
             seedNormalWorld: normalD,
             opticalKind: activeOpticalKind,
             cameraWorldPos: camPos
         )
+        activeOpticalPointPredicate = opticalPredicate
+        let cleanPoints = opticalPredicate.map { points.filter($0) } ?? points
         let effectiveRequestedKind: FittedShapeKind =
             (activeOpticalKind.rejectsInteriorDepth && requestedShapeKind == .auto) ? .planar : requestedShapeKind
 
@@ -1906,53 +1921,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             return
         }
 
-        // Check if this physically coincides with an existing saved measured object (require 3D spatial proximity
-        // including elevation + similar footprint so vertically stacked or adjacent distinct items NEVER collide!):
-        // Record raw current-session AR observation for Tier 1 relocalization without overwriting saved room coords.
-        if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
-            item.roomId == activeRoomId
-                && hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.35
-                && abs(item.yMeters - floorY) < 0.25
-                && abs(item.widthMeters - snapshot.primitive.widthMeters) < 0.15
-                && abs(item.depthMeters - resolvedDepth) < 0.15
-        }) {
-            let existing = roomDocument.measuredInstances[existingIdx]
-            if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
-                currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
-                    centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
-            }
-            if let change = ChangeDetectionEngine.detectChange(
-                previous: existing,
-                newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
-                newYawRadians: yawRoom
-            ) {
-                pendingChangeEvent = change
-                pendingChangeObservation = (SIMD3<Double>(centerRoom.x, floorY, centerRoom.z), yawRoom)
-                lastStatusMessage = "检测到「\(existing.name)」发生位姿变化（已记录本会话重定位观测，请确认或执行 Tier 1 对齐）"
-                return
-            } else {
-                // Preserve existing saved reference pose unchanged; only refresh metadata/dimensions & epoch!
-                var updated = existing
-                updated.name = cleanName
-                updated.rigidity = rigidity
-                updated.surfaceOpticalKind = resolvedOptical
-                updated.widthMeters = snapshot.primitive.widthMeters
-                updated.heightMeters = snapshot.primitive.heightMeters
-                updated.depthMeters = resolvedDepth
-                updated.widthStdMeters = snapshot.primitive.widthStdMeters
-                updated.heightStdMeters = snapshot.primitive.heightStdMeters
-                updated.depthStdMeters = snapshot.primitive.depthStdMeters
-                updated.depthObserved = snapshot.shape.depthObserved
-                updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
-                updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
-                roomDocument.measuredInstances[existingIdx] = updated
-                saveRoomDocument()
-                lastStatusMessage = "已匹配既有锚点「\(cleanName)」（保留原参考坐标，已采集重定位观测）"
-                return
-            }
-        }
-
-        let newInst = RoomObjectInstance(
+        let candidateInst = RoomObjectInstance(
             assetId: snapshot.id,
             name: cleanName,
             roomId: activeRoomId,
@@ -1975,8 +1944,71 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             focusLOD: .lod1RoomContext,
             lastObservedEpochId: "epoch-\(currentEpochIndex)"
         )
-        roomDocument.measuredInstances.append(newInst)
-        currentSessionCreatedInstanceIds.insert(newInst.id)
+
+        // Check if this physically overlaps an existing saved measured object (or explicitly matches its name
+        // within 35 cm). Physically disjoint distinct objects (e.g. two 20 cm items 30 cm apart) NEVER collide
+        // into the rescan branch unless explicitly sharing identity; and when change detection triggers,
+        // the user can always pick "作为新物体添加" to keep both objects!
+        let normalizedNewName = cleanName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
+            guard item.roomId == activeRoomId,
+                abs(item.yMeters - floorY) < 0.25,
+                abs(item.widthMeters - snapshot.primitive.widthMeters) < 0.15,
+                abs(item.depthMeters - resolvedDepth) < 0.15
+            else { return false }
+            let distXZ = hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z)
+            guard distXZ < 0.35 else { return false }
+            let sameExplicitName =
+                !normalizedNewName.isEmpty
+                && item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedNewName
+            let overlapReach =
+                0.5 * (max(item.widthMeters, item.depthMeters) + max(snapshot.primitive.widthMeters, resolvedDepth))
+            return sameExplicitName || distXZ < overlapReach
+        }) {
+            let existing = roomDocument.measuredInstances[existingIdx]
+            if let change = ChangeDetectionEngine.detectChange(
+                previous: existing,
+                newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
+                newYawRadians: yawRoom
+            ) {
+                if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
+                    currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
+                        centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+                }
+                pendingChangeEvent = change
+                pendingChangeObservation = (SIMD3<Double>(centerRoom.x, floorY, centerRoom.z), yawRoom)
+                pendingChangeCandidateInstance = candidateInst
+                lastStatusMessage = "检测到「\(existing.name)」附近位姿变化 — 可确认更新原物体或选择「作为新物体添加」"
+                return
+            } else {
+                // Stationary coincidence (< 6 cm & < 8°): preserve existing saved reference pose unchanged
+                // and record current-session rigid anchor observation for Tier 1 alignment!
+                if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
+                    currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
+                        centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+                }
+                var updated = existing
+                updated.name = cleanName
+                updated.rigidity = rigidity
+                updated.surfaceOpticalKind = resolvedOptical
+                updated.widthMeters = snapshot.primitive.widthMeters
+                updated.heightMeters = snapshot.primitive.heightMeters
+                updated.depthMeters = resolvedDepth
+                updated.widthStdMeters = snapshot.primitive.widthStdMeters
+                updated.heightStdMeters = snapshot.primitive.heightStdMeters
+                updated.depthStdMeters = snapshot.primitive.depthStdMeters
+                updated.depthObserved = snapshot.shape.depthObserved
+                updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
+                updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
+                roomDocument.measuredInstances[existingIdx] = updated
+                saveRoomDocument()
+                lastStatusMessage = "已匹配既有锚点「\(cleanName)」（保留原参考坐标，已采集重定位观测）"
+                return
+            }
+        }
+
+        roomDocument.measuredInstances.append(candidateInst)
+        currentSessionCreatedInstanceIds.insert(candidateInst.id)
         // Newly created current-session objects are NOT pre-session registration references;
         // do NOT insert them into currentSessionRigidAnchors!
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
@@ -1994,6 +2026,25 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         else {
             pendingChangeEvent = nil
             pendingChangeObservation = nil
+            pendingChangeCandidateInstance = nil
+            return
+        }
+        if choice == .addAsSeparateObject, let candidate = pendingChangeCandidateInstance {
+            // Keep the existing pre-session instance completely untouched, drop the tentative anchor sample,
+            // and add the newly scanned object as its own independent room instance!
+            currentSessionRigidAnchors.removeValue(forKey: event.instanceId)
+            roomDocument.measuredInstances.append(candidate)
+            currentSessionCreatedInstanceIds.insert(candidate.id)
+            roomDocument.measuredInstances = RoomLODManager.assignLODs(
+                instances: roomDocument.measuredInstances,
+                activeFocusInstanceId: nil,
+                activeRoomId: candidate.roomId
+            )
+            saveRoomDocument()
+            pendingChangeEvent = nil
+            pendingChangeObservation = nil
+            pendingChangeCandidateInstance = nil
+            lastStatusMessage = "已保留原「\(event.instanceName)」，并将「\(candidate.name)」作为独立新物体加入房间"
             return
         }
         roomDocument.measuredInstances[idx] = ChangeDetectionEngine.applyResolution(
@@ -2010,6 +2061,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         saveRoomDocument()
         pendingChangeEvent = nil
         pendingChangeObservation = nil
+        pendingChangeCandidateInstance = nil
         lastStatusMessage = "已处理变化：\(event.instanceName) → \(choice.displayName)"
     }
 
@@ -2185,6 +2237,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         pendingChangeEvent = nil
         pendingChangeObservation = nil
+        pendingChangeCandidateInstance = nil
         if id == pendingRelocalizationTargetRoomId {
             pendingRelocalizationTargetRoomId = nil
         }
@@ -2276,6 +2329,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         establishedFloorFrameRoomIds.insert(targetRoomId)
         pendingChangeEvent = nil
         pendingChangeObservation = nil
+        pendingChangeCandidateInstance = nil
         saveRoomDocument()
     }
 
@@ -2361,6 +2415,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
         pendingChangeEvent = nil
         pendingChangeObservation = nil
+        pendingChangeCandidateInstance = nil
         currentSessionRigidAnchors.removeAll()
         saveRoomDocument()
     }

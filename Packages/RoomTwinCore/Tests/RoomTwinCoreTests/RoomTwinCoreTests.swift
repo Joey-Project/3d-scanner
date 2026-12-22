@@ -1863,5 +1863,38 @@ final class RoomTwinCoreTests: XCTestCase {
         let obj = RoomGeometryExporter.exportRoomOBJ(room: room, instances: [insideArm])
         XCTAssertTrue(obj.contains("RoomWall_6"))
         XCTAssertTrue(obj.contains("Opening_1_"))
+
+        // Optical front-plane predicate must reject behind-mirror phantom vertices identically to filterPoints
+        var mirrorPts: [SIMD3<Double>] = []
+        for ix in 0..<4 {
+            for iy in 0..<4 {
+                mirrorPts.append(SIMD3(Double(ix) * 0.1, Double(iy) * 0.1, -1.0))  // front pane
+                mirrorPts.append(SIMD3(Double(ix) * 0.1, Double(iy) * 0.1, -2.5))  // behind-mirror phantom
+            }
+        }
+        let opticalPred = try XCTUnwrap(
+            OpticalSurfacePointFilter.makeFrontPlanePredicate(
+                from: mirrorPts,
+                seedWorldPos: SIMD3(0.15, 0.15, -1.0),
+                seedNormalWorld: SIMD3(0, 0, 1),
+                opticalKind: .mirror,
+                cameraWorldPos: SIMD3(0.15, 0.15, 0.0)
+            )
+        )
+        XCTAssertTrue(opticalPred(SIMD3(0.1, 0.1, -1.0)))
+        XCTAssertFalse(opticalPred(SIMD3(0.1, 0.1, -2.5)))
+
+        // Choosing addAsSeparateObject must leave the existing instance unmodified
+        let existingBox = RoomObjectInstance(
+            id: "existing-1", assetId: "a1", name: "左侧小柜", xMeters: 0.0, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 0.20, heightMeters: 0.40, depthMeters: 0.20)
+        let keptExisting = ChangeDetectionEngine.applyResolution(
+            .addAsSeparateObject,
+            to: existingBox,
+            observedPosition: SIMD3(0.30, 0.0, 0.0),
+            observedYawRadians: 0.2,
+            epochId: "epoch-2"
+        )
+        XCTAssertEqual(keptExisting, existingBox)
     }
 }

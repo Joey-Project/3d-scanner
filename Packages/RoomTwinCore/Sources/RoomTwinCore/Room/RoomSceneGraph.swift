@@ -340,6 +340,7 @@ public enum ChangeResolutionChoice: String, Codable, CaseIterable, Sendable {
     case markArticulated
     case markSoft
     case acceptObjectMoved
+    case addAsSeparateObject
     case rejectAsScanOutlier
 
     public var displayName: String {
@@ -347,6 +348,7 @@ public enum ChangeResolutionChoice: String, Codable, CaseIterable, Sendable {
         case .markArticulated: return "可变物体（门/抽屉）"
         case .markSoft: return "软性材料（窗帘/织物）"
         case .acceptObjectMoved: return "物体确实移位了"
+        case .addAsSeparateObject: return "作为新物体添加"
         case .rejectAsScanOutlier: return "忽略本次异常"
         }
     }
@@ -424,7 +426,7 @@ public enum ChangeDetectionEngine {
             updated.zMeters = observedPosition.z
             updated.yawRadians = observedYawRadians
             updated.lastObservedEpochId = epochId
-        case .rejectAsScanOutlier:
+        case .addAsSeparateObject, .rejectAsScanOutlier:
             break
         }
         return updated

@@ -313,14 +313,15 @@ public struct ContentView: View {
             Text("确认属性以保护静态刚性重定位锚点池：")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.8))
-            HStack(spacing: 6) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
                 ForEach(ChangeResolutionChoice.allCases, id: \.self) { choice in
                     Button(choice.displayName) {
                         capture.resolvePendingChange(choice)
                     }
                     .font(.caption2.bold())
+                    .frame(maxWidth: .infinity)
                     .buttonStyle(.borderedProminent)
-                    .tint(choice == event.suggestedChoice ? .orange : .gray)
+                    .tint(choice == event.suggestedChoice ? .orange : (choice == .addAsSeparateObject ? .blue : .gray))
                 }
             }
         }

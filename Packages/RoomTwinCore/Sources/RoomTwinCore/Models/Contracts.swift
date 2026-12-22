@@ -50,15 +50,17 @@ public enum SurfaceOpticalKind: String, Codable, CaseIterable, Sendable {
 /// Filters raw LiDAR / depth points on mirrors and glass windows to reject phantom behind-mirror reflections
 /// or through-window outdoor returns, retaining front-plane and frame/border geometry.
 public enum OpticalSurfacePointFilter {
-    public static func filterPoints(
-        _ points: [SIMD3<Double>],
+    /// Builds the front-pane acceptance predicate used by both point fitting and real-mesh extraction so
+    /// mirror/window exports reject the exact same behind-pane phantom geometry as the fitted shape.
+    public static func makeFrontPlanePredicate(
+        from points: [SIMD3<Double>],
         seedWorldPos: SIMD3<Double>,
         seedNormalWorld: SIMD3<Double>,
         opticalKind: SurfaceOpticalKind,
         cameraWorldPos: SIMD3<Double>
-    ) -> [SIMD3<Double>] {
+    ) -> ((SIMD3<Double>) -> Bool)? {
         guard opticalKind.rejectsInteriorDepth, points.count >= 8 else {
-            return points
+            return nil
         }
         var n = simd_length(seedNormalWorld) > 1e-4 ? simd_normalize(seedNormalWorld) : SIMD3<Double>(0, 0, 1)
         // Orient normal toward the camera so positive signed distance = toward user, negative = behind mirror/window!
@@ -67,7 +69,7 @@ public enum OpticalSurfacePointFilter {
         }
 
         // Anchor reference plane to the seeded front surface (`d == 0.0`) whenever the seed has supporting
-        // frame/pane points (>= 6 within ±6.5cm), so even 90%+ behind-mirror/outdoor returns NEVER hijack the plane!
+        // frame/pane points within ±6.5cm, so even 90%+ behind-mirror/outdoor returns NEVER hijack the plane!
         let signedDists = points.map { simd_dot($0 - seedWorldPos, n) }
         let seedCluster = signedDists.filter { $0 >= -0.065 && $0 <= 0.065 }.sorted()
         let frontRef: Double
@@ -80,12 +82,33 @@ public enum OpticalSurfacePointFilter {
             frontRef = sorted[frontIdx]
         }
 
-        // Keep ONLY points within [-0.055m, +0.065m] of the front frame plane; NEVER fall back to
-        // returning rejected behind-mirror / through-window phantom points when support is insufficient!
-        return zip(points, signedDists).compactMap { pt, d -> SIMD3<Double>? in
-            let rel = d - frontRef
-            return (rel >= -0.055 && rel <= 0.065) ? pt : nil
+        // Keep ONLY geometry within [-0.055m, +0.065m] of the front frame plane.
+        return { pt in
+            let rel = simd_dot(pt - seedWorldPos, n) - frontRef
+            return rel >= -0.055 && rel <= 0.065
         }
+    }
+
+    public static func filterPoints(
+        _ points: [SIMD3<Double>],
+        seedWorldPos: SIMD3<Double>,
+        seedNormalWorld: SIMD3<Double>,
+        opticalKind: SurfaceOpticalKind,
+        cameraWorldPos: SIMD3<Double>
+    ) -> [SIMD3<Double>] {
+        guard
+            let predicate = makeFrontPlanePredicate(
+                from: points,
+                seedWorldPos: seedWorldPos,
+                seedNormalWorld: seedNormalWorld,
+                opticalKind: opticalKind,
+                cameraWorldPos: cameraWorldPos
+            )
+        else {
+            return points
+        }
+        // NEVER fall back to returning rejected behind-mirror / through-window phantom points when support is insufficient!
+        return points.filter(predicate)
     }
 }
 
