@@ -1146,10 +1146,32 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
             czz += dz * dz;
             cxz += dx * dz;
         }
-        const double majorAng = 0.5 * std::atan2(2.0 * cxz, cxx - czz);
-        planeU = normalizeVec({std::cos(majorAng), 0.0, std::sin(majorAng)});
-        if (hasPriorPlanar && dotVec(planeU, impl_->activeShape.planeAxisUWorld) < 0.0) {
-            planeU = {-planeU.x, -planeU.y, -planeU.z};
+        const double aniso = std::hypot(cxx - czz, 2.0 * cxz);
+        const double trace = cxx + czz + 1e-9;
+        if (hasPriorPlanar && aniso <= 0.08 * trace) {
+            // Nearly square horizontal surface: preserve established in-plane U axis so minor sampling shifts
+            // NEVER jump 90° and reassign retained face trims to a different edge!
+            const Vec3d priorU = impl_->activeShape.planeAxisUWorld;
+            const double projN = dotVec(priorU, planeN);
+            planeU =
+                normalizeVec({priorU.x - projN * planeN.x, priorU.y - projN * planeN.y, priorU.z - projN * planeN.z});
+        } else {
+            const double majorAng = 0.5 * std::atan2(2.0 * cxz, cxx - czz);
+            if (hasPriorPlanar) {
+                const Vec3d priorU = impl_->activeShape.planeAxisUWorld;
+                double bestDot = -2.0;
+                for (int k = 0; k < 4; ++k) {
+                    const double ang = majorAng + k * (0.5 * M_PI);
+                    const Vec3d cand = normalizeVec({std::cos(ang), 0.0, std::sin(ang)});
+                    const double d = dotVec(cand, priorU);
+                    if (d > bestDot) {
+                        bestDot = d;
+                        planeU = cand;
+                    }
+                }
+            } else {
+                planeU = normalizeVec({std::cos(majorAng), 0.0, std::sin(majorAng)});
+            }
         }
         planeV = normalizeVec(crossVec(planeN, planeU));
         planeU = normalizeVec(crossVec(planeV, planeN));

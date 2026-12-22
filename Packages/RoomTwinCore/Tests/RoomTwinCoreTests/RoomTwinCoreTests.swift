@@ -1059,6 +1059,42 @@ final class RoomTwinCoreTests: XCTestCase {
             cameraWorldPos: cam
         )
         XCTAssertEqual(fp64TrimRefit.widthMeters, fp64TrimRep.widthMeters, accuracy: 0.001)
+
+        // 22. Square 600x600mm horizontal tabletop must keep its trimmed edge on X even after asymmetric edge samples!
+        let sqTableEng = GeometryEngineBridge()
+        var sqTablePts: [SIMD3<Double>] = []
+        for ix in 0..<8 {
+            for iz in 0..<8 {
+                let x = -0.30 + (Double(ix) / 7.0) * 0.60
+                let z = -1.50 + (Double(iz) / 7.0) * 0.60
+                sqTablePts.append(SIMD3(x, 0.75, z))
+            }
+        }
+        let sqTableInit = sqTableEng.fitMultiShape(
+            worldPoints: sqTablePts,
+            seedWorldPos: SIMD3(0, 0.75, -1.20),
+            seedNormalWorld: SIMD3(0, 1, 0),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.4)
+        )
+        let afterSqTrim = sqTableEng.trimFace(.rightPosX, deltaMeters: -0.010)
+        var perturbedSqPts = sqTablePts
+        // Add 4 extra samples along the +/-Z edges so raw PCA would otherwise rotate 90°!
+        perturbedSqPts.append(contentsOf: [
+            SIMD3(0.0, 0.75, -0.90), SIMD3(0.05, 0.75, -0.90),
+            SIMD3(0.0, 0.75, -1.50), SIMD3(-0.05, 0.75, -1.50),
+        ])
+        let sqTableRefit = sqTableEng.fitMultiShape(
+            worldPoints: perturbedSqPts,
+            seedWorldPos: SIMD3(0, 0.75, -1.20),
+            seedNormalWorld: SIMD3(0, 1, 0),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.4)
+        )
+        XCTAssertEqual(sqTableRefit.planeWidthMeters, 0.590, accuracy: 0.003)
+        XCTAssertEqual(sqTableRefit.centerX, afterSqTrim.centerX, accuracy: 0.002)
+        XCTAssertEqual(sqTableRefit.centerZ, afterSqTrim.centerZ, accuracy: 0.002)
+        XCTAssertEqual(sqTableRefit.planeAxisUX, sqTableInit.planeAxisUX, accuracy: 0.05)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {
