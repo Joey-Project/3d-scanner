@@ -459,7 +459,8 @@ public final class LiveSurfaceMeshManager {
         corners: [SIMD3<Float>],
         useBrushSelection: Bool,
         centerWorld: SIMD3<Float>,
-        yawRadians: Float
+        yawRadians: Float,
+        cutPredicate: ((SIMD3<Double>) -> Bool)? = nil
     ) -> RealScannedTriangleMesh {
         var localVerts: [SIMD3<Float>] = []
         var worldVerts: [SIMD3<Float>] = []
@@ -482,6 +483,17 @@ public final class LiveSurfaceMeshManager {
             for (tIdx, tri) in chunk.triangles.enumerated() {
                 if triCount >= maxTris { break outer }
                 let fc = chunk.faceCentroids[tIdx]
+                if let cutPredicate {
+                    let v0 = chunk.vertices[tri.0]
+                    let v1 = chunk.vertices[tri.1]
+                    let v2 = chunk.vertices[tri.2]
+                    let keep =
+                        cutPredicate(SIMD3<Double>(Double(fc.x), Double(fc.y), Double(fc.z)))
+                        && cutPredicate(SIMD3<Double>(Double(v0.x), Double(v0.y), Double(v0.z)))
+                        && cutPredicate(SIMD3<Double>(Double(v1.x), Double(v1.y), Double(v1.z)))
+                        && cutPredicate(SIMD3<Double>(Double(v2.x), Double(v2.y), Double(v2.z)))
+                    if !keep { continue }
+                }
                 let included: Bool
                 if useBrushSelection {
                     included = isPointPainted(fc)
@@ -773,29 +785,42 @@ public final class LiveSurfaceMeshManager {
         heightMeters: Float,
         depthMeters: Float,
         yawRadians: Float,
+        pitchRadians: Float = 0,
+        rollRadians: Float = 0,
+        scaleFactor: Float = 1.0,
         marginMeters: Float = 0.04
     ) -> (status: FitDecisionStatus, collidingPointCount: Int) {
-        let c = cos(yawRadians)
-        let s = sin(yawRadians)
-        let axX = SIMD3<Float>(c, 0, -s)
-        let axZ = SIMD3<Float>(s, 0, c)
-        let hw = max(0.03, widthMeters * 0.5)
-        let hd = max(0.03, depthMeters * 0.5)
-        let boundRadius = hypot(hw + marginMeters, hd + marginMeters) + heightMeters
+        // Match PrimitiveOverlayGeometryBuilder.appendARPlacementGhost's exact 3-axis rotation & scale!
+        let qYaw = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let qPitch = simd_quatf(angle: pitchRadians, axis: SIMD3<Float>(1, 0, 0))
+        let qRoll = simd_quatf(angle: rollRadians, axis: SIMD3<Float>(0, 0, 1))
+        let rot = qYaw * qPitch * qRoll
+        let axX = rot.act(SIMD3<Float>(1, 0, 0))
+        let axY = rot.act(SIMD3<Float>(0, 1, 0))
+        let axZ = rot.act(SIMD3<Float>(0, 0, 1))
+
+        let sc = max(0.25, min(3.0, scaleFactor))
+        let hw = max(0.03, widthMeters * 0.5 * sc)
+        let hh = max(0.03, heightMeters * sc)
+        let hd = max(0.03, depthMeters * 0.5 * sc)
+        let boxCenterWorld = baseCenter + axY * (hh * 0.5)
+        let boundRadius = simd_length(SIMD3<Float>(hw + marginMeters, hh * 0.5 + marginMeters, hd + marginMeters))
 
         var hardHits = 0
         var nearHits = 0
 
         for chunk in chunks.values {
             let chunkCenter = chunk.boundsCenter
-            if simd_distance(chunkCenter, baseCenter + SIMD3<Float>(0, heightMeters * 0.5, 0)) > boundRadius + chunk.boundsRadius {
+            if simd_distance(chunkCenter, boxCenterWorld) > boundRadius + chunk.boundsRadius {
                 continue
             }
             for (tIdx, _) in chunk.triangles.enumerated() {
                 let fc = chunk.faceCentroids[tIdx]
-                let dy = fc.y - baseCenter.y
-                if dy < 0.06 || dy > heightMeters - 0.02 { continue }
                 let rel = fc - baseCenter
+                let ly = simd_dot(rel, axY)
+                // Ignore floor strip directly beneath the bottom face (and slight top clearance)
+                let floorStrip = min(0.06, hh * 0.2)
+                if ly < floorStrip || ly > hh - 0.02 { continue }
                 let lx = abs(simd_dot(rel, axX))
                 let lz = abs(simd_dot(rel, axZ))
                 if lx < hw - 0.015 && lz < hd - 0.015 {

@@ -168,6 +168,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     @Published public private(set) var latestVerificationSummary: String?
 
     // --- Top-Level Mode: Single Object Scan | Full-Room Scan | Interactive AR Placement ---
+    private var hasExplicitPlacementTarget: Bool = false
+    private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
+    private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
+
     @Published public var appScanMode: AppScanMode = .singleObject {
         didSet {
             if appScanMode != .singleObject {
@@ -179,7 +183,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 refreshLiveRoomShellEstimate()
                 lastStatusMessage = "全屋扫描：原地慢转扫过四周墙面与地面，自动生成房壳"
             } else if appScanMode == .arPlacement {
-                ensurePlacementAssetReady()
+                if !hasExplicitPlacementTarget {
+                    ensurePlacementAssetReady()
+                }
+                hasExplicitPlacementTarget = false
                 lastStatusMessage = "AR 试放：将准星对准地面空位，点「放到此处」落位并检查碰撞"
             }
         }
@@ -989,7 +996,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             corners: markedCornersWorld,
             useBrushSelection: scopingMode == .brush,
             centerWorld: centerF,
-            yawRadians: Float(prim.yawRadians)
+            yawRadians: Float(prim.yawRadians),
+            cutPredicate: active2DCutPredicate
         )
         // Capture current live camera frame into the angular keyframe pool right before baking
         captureTextureKeyframeNow(force: true)
@@ -1784,13 +1792,52 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let yawRoom = snapshot.primitive.yawRadians + roomFromAR.yawRadians
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "物体" : name
 
-        // Check if this overlaps an existing measured object in the room -> trigger ChangeDetectionEngine!
         let activeRoomId = roomDocument.activeRoomId
-        if let existing = roomDocument.measuredInstances.first(where: { item in
+        let resolvedOptical = opticalKind ?? snapshot.surfaceOpticalKind
+        let resolvedDepth = snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.04
+
+        // If this exact snapshot was already added to the measured room (e.g. re-saving after metadata edits),
+        // update the existing instance in place instead of creating a duplicate!
+        if let sameIdx = roomDocument.measuredInstances.firstIndex(where: {
+            $0.roomId == activeRoomId && $0.assetId == snapshot.id
+        }) {
+            var inst = roomDocument.measuredInstances[sameIdx]
+            inst.name = cleanName
+            inst.rigidity = rigidity
+            inst.surfaceOpticalKind = resolvedOptical
+            inst.xMeters = centerRoom.x
+            inst.yMeters = floorY
+            inst.zMeters = centerRoom.z
+            inst.yawRadians = yawRoom
+            inst.widthMeters = snapshot.primitive.widthMeters
+            inst.heightMeters = snapshot.primitive.heightMeters
+            inst.depthMeters = resolvedDepth
+            inst.widthStdMeters = snapshot.primitive.widthStdMeters
+            inst.heightStdMeters = snapshot.primitive.heightStdMeters
+            inst.depthStdMeters = snapshot.primitive.depthStdMeters
+            inst.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
+            inst.swingClearanceMeters = rigidity == .articulated ? 0.45 : 0.0
+            inst.swingOpenEnabled = rigidity == .articulated
+            inst.lastObservedEpochId = "epoch-\(currentEpochIndex)"
+            roomDocument.measuredInstances[sameIdx] = inst
+            if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+                currentSessionRigidAnchors[inst.id] = SIMD3<Double>(
+                    centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+            } else {
+                currentSessionRigidAnchors.removeValue(forKey: inst.id)
+            }
+            saveRoomDocument()
+            lastStatusMessage = "已更新房间实测中的「\(cleanName)」（无重复副本）"
+            return
+        }
+
+        // Check if this overlaps an existing measured object in the room -> trigger ChangeDetectionEngine or update in place!
+        if let existingIdx = roomDocument.measuredInstances.firstIndex(where: { item in
             item.roomId == activeRoomId
                 && (item.name == cleanName
                     || hypot(item.xMeters - centerRoom.x, item.zMeters - centerRoom.z) < 0.45)
         }) {
+            let existing = roomDocument.measuredInstances[existingIdx]
             if let change = ChangeDetectionEngine.detectChange(
                 previous: existing,
                 newPositionWorld: SIMD3<Double>(centerRoom.x, floorY, centerRoom.z),
@@ -1800,6 +1847,35 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 pendingChangeObservation = (SIMD3<Double>(centerRoom.x, floorY, centerRoom.z), yawRoom)
                 lastStatusMessage = "检测到「\(existing.name)」发生位姿变化，请确认是否隔离出刚性锚点池"
                 return
+            } else {
+                // Unmoved match: update existing instance in place (idempotent re-save, zero overlap duplicates!)
+                var updated = existing
+                updated.assetId = snapshot.id
+                updated.name = cleanName
+                updated.rigidity = rigidity
+                updated.surfaceOpticalKind = resolvedOptical
+                updated.xMeters = centerRoom.x
+                updated.yMeters = floorY
+                updated.zMeters = centerRoom.z
+                updated.yawRadians = yawRoom
+                updated.widthMeters = snapshot.primitive.widthMeters
+                updated.heightMeters = snapshot.primitive.heightMeters
+                updated.depthMeters = resolvedDepth
+                updated.widthStdMeters = snapshot.primitive.widthStdMeters
+                updated.heightStdMeters = snapshot.primitive.heightStdMeters
+                updated.depthStdMeters = snapshot.primitive.depthStdMeters
+                updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
+                updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
+                roomDocument.measuredInstances[existingIdx] = updated
+                if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+                    currentSessionRigidAnchors[updated.id] = SIMD3<Double>(
+                        centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+                } else {
+                    currentSessionRigidAnchors.removeValue(forKey: updated.id)
+                }
+                saveRoomDocument()
+                lastStatusMessage = "已更新房间实测中的「\(cleanName)」"
+                return
             }
         }
 
@@ -1808,14 +1884,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             name: cleanName,
             roomId: activeRoomId,
             rigidity: rigidity,
-            surfaceOpticalKind: opticalKind ?? snapshot.surfaceOpticalKind,
+            surfaceOpticalKind: resolvedOptical,
             xMeters: centerRoom.x,
             yMeters: floorY,
             zMeters: centerRoom.z,
             yawRadians: yawRoom,
             widthMeters: snapshot.primitive.widthMeters,
             heightMeters: snapshot.primitive.heightMeters,
-            depthMeters: snapshot.shape.depthObserved ? snapshot.primitive.depthMeters : 0.04,
+            depthMeters: resolvedDepth,
             widthStdMeters: snapshot.primitive.widthStdMeters,
             heightStdMeters: snapshot.primitive.heightStdMeters,
             depthStdMeters: snapshot.primitive.depthStdMeters,
@@ -1826,6 +1902,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastObservedEpochId: "epoch-\(currentEpochIndex)"
         )
         roomDocument.measuredInstances.append(newInst)
+        if rigidity == .static && !resolvedOptical.rejectsInteriorDepth {
+            currentSessionRigidAnchors[newInst.id] = SIMD3<Double>(
+                centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+        }
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
             instances: roomDocument.measuredInstances,
             activeFocusInstanceId: nil,
@@ -1857,6 +1937,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     /// Extracts true non-rectangular room shell polygon (orthogonalized or raw) + persists marked openings.
+    /// Rebases any existing measured furniture, design layouts, and saved openings into the new room origin
+    /// so physical AR world positions remain strictly invariant across room re-measurements!
     @discardableResult
     public func autoMeasureRoomShellFromLiDAR() -> String {
         guard let extracted = meshManager.extractRoomFootprint(style: roomFootprintStyle) else {
@@ -1864,14 +1946,46 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastStatusMessage = msg
             return msg
         }
-        roomFloorYWorld = extracted.floorYWorld
-        arFromRoomTransform = Transform4DoF(
+        let oldARFromRoom = arFromRoomTransform
+        let newARFromRoom = Transform4DoF(
             tx: extracted.centerXZWorld.x,
             ty: extracted.floorYWorld,
             tz: extracted.centerXZWorld.y,
             yawRadians: 0
         )
-        let roomFromAR = arFromRoomTransform.inverted()
+        let newRoomFromAR = newARFromRoom.inverted()
+        let activeRoomId = roomDocument.activeRoomId
+
+        func rebasePoint(_ pOldRoom: SIMD3<Double>) -> SIMD3<Double> {
+            let pAR = oldARFromRoom.apply(to: pOldRoom)
+            return newRoomFromAR.apply(to: pAR)
+        }
+        let deltaYaw = oldARFromRoom.yawRadians - newARFromRoom.yawRadians
+
+        // Rebase all existing measured instances and design-layout instances in the active room
+        for i in roomDocument.measuredInstances.indices where roomDocument.measuredInstances[i].roomId == activeRoomId {
+            let inst = roomDocument.measuredInstances[i]
+            let pNew = rebasePoint(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
+            roomDocument.measuredInstances[i].xMeters = pNew.x
+            roomDocument.measuredInstances[i].yMeters = max(0.0, pNew.y)
+            roomDocument.measuredInstances[i].zMeters = pNew.z
+            roomDocument.measuredInstances[i].yawRadians += deltaYaw
+        }
+        for lIdx in roomDocument.designLayouts.indices {
+            for i in roomDocument.designLayouts[lIdx].instances.indices
+            where roomDocument.designLayouts[lIdx].instances[i].roomId == activeRoomId {
+                let inst = roomDocument.designLayouts[lIdx].instances[i]
+                let pNew = rebasePoint(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
+                roomDocument.designLayouts[lIdx].instances[i].xMeters = pNew.x
+                roomDocument.designLayouts[lIdx].instances[i].yMeters = max(0.0, pNew.y)
+                roomDocument.designLayouts[lIdx].instances[i].zMeters = pNew.z
+                roomDocument.designLayouts[lIdx].instances[i].yawRadians += deltaYaw
+            }
+        }
+
+        roomFloorYWorld = extracted.floorYWorld
+        arFromRoomTransform = newARFromRoom
+        let roomFromAR = newRoomFromAR
 
         // Convert confirmed AR 3D opening frames into persistent room coordinates
         let openingRecords: [RoomOpeningRecord] = markedRoomOpenings.map { op in
@@ -1898,6 +2012,18 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             roomDocument.rooms[idx].footprintStyle = roomFootprintStyle
             if !openingRecords.isEmpty {
                 roomDocument.rooms[idx].openings = openingRecords
+            } else {
+                // Rebase previously persisted openings into the updated room coordinate origin
+                for oIdx in roomDocument.rooms[idx].openings.indices {
+                    let op = roomDocument.rooms[idx].openings[oIdx]
+                    let sNew = rebasePoint(SIMD3<Double>(op.startX, op.floorOffsetMeters, op.startZ))
+                    let eNew = rebasePoint(SIMD3<Double>(op.endX, op.floorOffsetMeters, op.endZ))
+                    roomDocument.rooms[idx].openings[oIdx].startX = sNew.x
+                    roomDocument.rooms[idx].openings[oIdx].startZ = sNew.z
+                    roomDocument.rooms[idx].openings[oIdx].endX = eNew.x
+                    roomDocument.rooms[idx].openings[oIdx].endZ = eNew.z
+                    roomDocument.rooms[idx].openings[oIdx].floorOffsetMeters = max(0.0, sNew.y)
+                }
             }
             saveRoomDocument()
         }
@@ -1921,17 +2047,20 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         lastStatusMessage = "已将 \(roomDocument.designLayouts[lIdx].instances.count) 件实测物体复制到虚拟排布方案"
     }
 
-    /// Tier 1 Automatic Static-Only Relocalization (excludes articulated doors & soft curtains).
+    /// Tier 1 Automatic Static-Only Relocalization (excludes articulated doors, soft curtains & mirrors/glass).
+    /// Requires >= 2 genuinely matched current-session rigid anchor observations before running 4-DoF RANSAC.
     public func attemptRoomRelocalizationTier1() {
         let rigidSaved = RoomLODManager.rigidLocalizationAnchors(
             from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
         let worldAnchors = rigidSaved.map {
             RigidAnchorObservation(anchorId: $0.id, position: SIMD3<Double>($0.xMeters, $0.yMeters, $0.zMeters))
         }
-        // Current AR session observations (if active primitive matches a rigid anchor, include it; otherwise gracefully fall back to Tier 3)
+        // Gather all genuinely matched current-session rigid anchor observations (recorded by instance ID)
         var currentObs: [RigidAnchorObservation] = []
-        if let prim = activePrimitive, prim.initialized, let firstRigid = rigidSaved.first {
-            currentObs.append(RigidAnchorObservation(anchorId: firstRigid.id, position: prim.centerWorld))
+        for saved in rigidSaved {
+            if let obsAR = currentSessionRigidAnchors[saved.id] {
+                currentObs.append(RigidAnchorObservation(anchorId: saved.id, position: obsAR))
+            }
         }
         let res = SubmapRegistrationEngine.attemptTier1AutoAlignment(
             submapId: "submap-\(sessionId.prefix(6))",
@@ -1948,38 +2077,76 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     public func beginTier2CornerRelocalization() {
         isTier2CornerPickMode = true
         tier2PickedARCorners.removeAll()
-        lastStatusMessage = "Tier 2 对齐：用中心准星依次点选房间内 2 个刚性固定物体/墙角"
+        tier2TargetFeatures = buildExplicitTier2TargetFeatures()
+        if let first = tier2TargetFeatures.first {
+            lastStatusMessage = "Tier 2 对齐 [1/2]：请用准星对准「\(first.label)」后点选"
+        } else {
+            lastStatusMessage = "Tier 2 对齐：请先测量房间轮廓或加入 2 件刚性固定物体"
+            isTier2CornerPickMode = false
+        }
+    }
+
+    private func buildExplicitTier2TargetFeatures() -> [(label: String, worldPoint: SIMD3<Double>)] {
+        let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
+        if room.footprintPolygon.count >= 3 {
+            // Prefer the two farthest vertices of the measured room shell wall polygon (explicit wall corners!)
+            var bestI = 0
+            var bestJ = 1
+            var bestDist = -1.0
+            for i in 0..<room.footprintPolygon.count {
+                for j in (i + 1)..<room.footprintPolygon.count {
+                    let d = hypot(
+                        room.footprintPolygon[i].x - room.footprintPolygon[j].x,
+                        room.footprintPolygon[i].z - room.footprintPolygon[j].z
+                    )
+                    if d > bestDist {
+                        bestDist = d
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            if bestDist >= 0.40 {
+                let p1 = room.footprintPolygon[bestI]
+                let p2 = room.footprintPolygon[bestJ]
+                return [
+                    (String(format: "房间墙角 #1 (%.1f, %.1f)m", p1.x, p1.z), SIMD3<Double>(p1.x, 0, p1.z)),
+                    (String(format: "房间墙角 #2 (%.1f, %.1f)m", p2.x, p2.z), SIMD3<Double>(p2.x, 0, p2.z)),
+                ]
+            }
+        }
+        let rigid = RoomLODManager.rigidLocalizationAnchors(
+            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
+        if rigid.count >= 2 {
+            return [
+                ("「\(rigid[0].name)」底部中心", SIMD3(rigid[0].xMeters, rigid[0].yMeters, rigid[0].zMeters)),
+                ("「\(rigid[1].name)」底部中心", SIMD3(rigid[1].xMeters, rigid[1].yMeters, rigid[1].zMeters)),
+            ]
+        }
+        return [
+            ("房间后左墙角 (-W/2, -D/2)", SIMD3(-room.widthMeters * 0.5, 0, -room.depthMeters * 0.5)),
+            ("房间后右墙角 (+W/2, -D/2)", SIMD3(room.widthMeters * 0.5, 0, -room.depthMeters * 0.5)),
+        ]
     }
 
     public func pickTier2CornerAtReticle() {
         guard let hit = surfaceReticle else {
-            lastStatusMessage = "请先将准星对准真实刚性墙角/物体表面"
+            lastStatusMessage = "请先将准星对准真实刚性特征点表面"
             return
+        }
+        if tier2TargetFeatures.count < 2 {
+            tier2TargetFeatures = buildExplicitTier2TargetFeatures()
         }
         let pt = SIMD3<Double>(Double(hit.worldPosition.x), Double(hit.worldPosition.y), Double(hit.worldPosition.z))
         tier2PickedARCorners.append(pt)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         if tier2PickedARCorners.count >= 2 {
-            let rigid = RoomLODManager.rigidLocalizationAnchors(
-                from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
-            let roomTargets: [SIMD3<Double>]
-            if rigid.count >= 2 {
-                roomTargets = [
-                    SIMD3(rigid[0].xMeters, rigid[0].yMeters, rigid[0].zMeters),
-                    SIMD3(rigid[1].xMeters, rigid[1].yMeters, rigid[1].zMeters),
-                ]
-            } else {
-                let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
-                roomTargets = [
-                    SIMD3(-room.widthMeters * 0.5, 0, -room.depthMeters * 0.5),
-                    SIMD3(room.widthMeters * 0.5, 0, -room.depthMeters * 0.5),
-                ]
-            }
+            let roomTargets = tier2TargetFeatures.prefix(2).map(\.worldPoint)
             let res = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
                 submapId: "submap-\(sessionId.prefix(6))",
                 pickedSubmapPoints: Array(tier2PickedARCorners.prefix(2)),
-                pickedWorldPoints: roomTargets
+                pickedWorldPoints: Array(roomTargets)
             )
             latestRelocalizationResult = res
             if res.outcome == .tier2HumanAssistedAligned {
@@ -1989,7 +2156,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             tier2PickedARCorners.removeAll()
             lastStatusMessage = res.reason
         } else {
-            lastStatusMessage = "已选第 1/2 个刚性特征点，请对准第 2 个墙角或固定物体"
+            let nextLabel = tier2TargetFeatures.count > 1 ? tier2TargetFeatures[1].label : "第 2 个特征点"
+            lastStatusMessage = "已选 [1/2]，请对准「\(nextLabel)」后点选"
         }
     }
 
@@ -2138,9 +2306,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         placementShowSwing = (rigidity == .articulated)
         setPlacementBakedTextures(snapshot.bakedTextures)
         isPlacementAnchored = false
+        placementPitchRadians = 0
+        placementRollRadians = 0
+        placementScaleFactor = 1.0
         if let hit = surfaceReticle {
             placementBaseCenter = hit.worldPosition
         }
+        hasExplicitPlacementTarget = true
         appScanMode = .arPlacement
         evaluateARPlacementCollision()
         lastStatusMessage = "AR 试放预览（带实拍贴图）：对准空位查看实尺虚影"
@@ -2620,6 +2792,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if let hit = surfaceReticle {
             placementBaseCenter = hit.worldPosition
         }
+        hasExplicitPlacementTarget = true
         appScanMode = .arPlacement
         evaluateARPlacementCollision()
     }
@@ -2791,12 +2964,16 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     public func evaluateARPlacementCollision() {
+        let sc = max(0.25, min(3.0, placementScaleFactor))
         let check = meshManager.checkOBBCollisionWithLiveMesh(
             baseCenter: placementBaseCenter,
             widthMeters: Float(placementWidthMeters),
             heightMeters: Float(placementHeightMeters),
             depthMeters: Float(placementDepthMeters),
-            yawRadians: placementYawRadians
+            yawRadians: placementYawRadians,
+            pitchRadians: placementPitchRadians,
+            rollRadians: placementRollRadians,
+            scaleFactor: sc
         )
 
         var combinedStatus = check.status
@@ -2811,11 +2988,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         }
 
         if showVirtualSlotOverlay {
-            let slotClearanceMM = slotWidthMM - placementWidthMeters * 1000.0 - requiredMarginMM
+            let scaledWidthMM = placementWidthMeters * Double(sc) * 1000.0
+            let scaledWidthStdMM = placementWidthStdMeters * Double(sc) * 1000.0
+            let slotClearanceMM = slotWidthMM - scaledWidthMM - requiredMarginMM
             if slotClearanceMM < 0 {
                 combinedStatus = .fail
                 message = String(format: "✕ 超出凹槽宽 %.0fmm", abs(slotClearanceMM))
-            } else if slotClearanceMM < placementWidthStdMeters * 2000.0 && combinedStatus == .pass {
+            } else if slotClearanceMM < scaledWidthStdMM * 2.0 && combinedStatus == .pass {
                 combinedStatus = .marginalNeedsRemeasure
                 message = String(format: "⚠ 凹槽临界（余量 %.0fmm 在 ±2σ 内）", slotClearanceMM)
             }

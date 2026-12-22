@@ -1390,6 +1390,39 @@ final class RoomTwinCoreTests: XCTestCase {
         let pt = SIMD3<Double>(0.8, 0.5, -1.7)
         let back = tf.inverted().apply(to: tf.apply(to: pt))
         XCTAssertEqual(simd_distance(pt, back), 0.0, accuracy: 1e-9)
+
+        // 4. PersonalAssetStore preserves optional fittedShape across CBOR save/reload!
+        let shapeEng = GeometryEngineBridge()
+        var planePts: [SIMD3<Double>] = []
+        for ix in 0..<8 {
+            for iz in 0..<8 {
+                planePts.append(SIMD3(-0.5 + Double(ix) / 7.0, 0.75, -1.3 + Double(iz) / 7.0 * 0.6))
+            }
+        }
+        let tableShape = shapeEng.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0.75, -1.0),
+            seedNormalWorld: SIMD3(0, 1, 0),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.3)
+        )
+        let tmpAssetURL = FileManager.default.temporaryDirectory.appendingPathComponent("fitted-shape-\(UUID().uuidString).cbor")
+        defer { try? FileManager.default.removeItem(at: tmpAssetURL) }
+        let assetStore = PersonalAssetStore(fileURL: tmpAssetURL)
+        _ = try assetStore.upsert(
+            PersonalObjectAsset(name: "餐桌", primitive: tableShape.boxState, fittedShape: tableShape)
+        )
+        let reloadedAssets = try assetStore.loadAll()
+        XCTAssertEqual(reloadedAssets.first?.fittedShape?.detectedKind, .planar)
+        XCTAssertEqual(reloadedAssets.first?.fittedShape?.planeWidthMeters ?? 0, tableShape.planeWidthMeters, accuracy: 1e-6)
+
+        // 5. Tier 2 manual alignment rejects mismatched feature-pair distances (> 80mm RMSE)
+        let rejectedTier2 = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
+            submapId: "sub-bad",
+            pickedSubmapPoints: [SIMD3(0, 0, 0), SIMD3(1.0, 0, 0)],
+            pickedWorldPoints: [SIMD3(0, 0, 0), SIMD3(3.0, 0, 0)]
+        )
+        XCTAssertEqual(rejectedTier2.outcome, .tier3IndependentSubmap)
     }
 
     func testSpecialOpticalSurfaceMirrorGlassDepthFilterAndAnchorExclusion() {

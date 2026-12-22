@@ -207,12 +207,17 @@ public enum SubmapRegistrationEngine {
     }
 
     /// Tier 2 Human-in-the-loop alignment from 2–3 user-picked rigid corners/features.
+    /// Rejects incompatible correspondences whose rigid 4-DoF residual exceeds `maxResidualMeters`.
     public static func applyTier2ManualPointAlignment(
         submapId: String,
         pickedSubmapPoints: [SIMD3<Double>],
-        pickedWorldPoints: [SIMD3<Double>]
+        pickedWorldPoints: [SIMD3<Double>],
+        maxResidualMeters: Double = 0.08
     ) -> SubmapRegistrationResult {
-        guard let tf = solve4DoFProcrustes(source: pickedSubmapPoints, target: pickedWorldPoints) else {
+        guard pickedSubmapPoints.count >= 2,
+            pickedSubmapPoints.count == pickedWorldPoints.count,
+            let tf = solve4DoFProcrustes(source: pickedSubmapPoints, target: pickedWorldPoints)
+        else {
             return SubmapRegistrationResult(
                 outcome: .tier3IndependentSubmap,
                 transformWorldFromSubmap: Transform4DoF(),
@@ -228,6 +233,18 @@ public enum SubmapRegistrationEngine {
             sumSq += e * e
         }
         let rmse = sqrt(sumSq / Double(pickedSubmapPoints.count))
+        guard rmse <= maxResidualMeters else {
+            return SubmapRegistrationResult(
+                outcome: .tier3IndependentSubmap,
+                transformWorldFromSubmap: Transform4DoF(),
+                inlierCount: 0,
+                inlierRMSE: rmse,
+                submapId: submapId,
+                reason: String(
+                    format: "Tier 2 对应点几何间距不匹配（RMSE %.0fmm > %.0fmm），已拒绝错误对齐，请核对特征点顺序后重试",
+                    rmse * 1000.0, maxResidualMeters * 1000.0)
+            )
+        }
         return SubmapRegistrationResult(
             outcome: .tier2HumanAssistedAligned,
             transformWorldFromSubmap: tf,

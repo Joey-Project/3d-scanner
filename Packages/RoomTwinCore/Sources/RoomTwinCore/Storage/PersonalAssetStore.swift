@@ -56,6 +56,7 @@ public struct PersonalObjectAsset: Codable, Sendable, Equatable, Identifiable {
         surfaceOpticalKind = try c.decodeIfPresent(SurfaceOpticalKind.self, forKey: .surfaceOpticalKind) ?? .standard
         isReferenceItem = try c.decode(Bool.self, forKey: .isReferenceItem)
         primitive = try c.decode(PrimitiveBoxState.self, forKey: .primitive)
+        fittedShape = try c.decodeIfPresent(FittedShapeState.self, forKey: .fittedShape)
         articulatedSwingMeters = try c.decode(Double.self, forKey: .articulatedSwingMeters)
         sourceBundleId = try c.decodeIfPresent(String.self, forKey: .sourceBundleId)
         notes = try c.decodeIfPresent(String.self, forKey: .notes)
