@@ -1618,15 +1618,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                 const double effectiveSpan = std::max(0.01, measuredSpan + impl_->faces[pIdx].hypothesisOffset +
                                                                 impl_->faces[nIdx].hypothesisOffset);
                 if (a == 0) {
-                    finalPlaneW = effectiveSpan;
                     finalCylRadius = 0.5 * effectiveSpan;
                 } else if (a == 1) {
-                    if (!isHorizontalPlanar) {
-                        finalPlaneH = effectiveSpan;
-                    }
                     finalCylHeight = effectiveSpan;
-                } else if (a == 2 && isHorizontalPlanar) {
-                    finalPlaneH = effectiveSpan;
                 }
             }
         }
@@ -1647,11 +1641,6 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
                                        std::abs(impl_->appliedScaleFactor - 1.0) > 1e-6 ||
                                        !impl_->appliedScaleProvenances.empty();
 
-    const bool widthIsUserMeasured = impl_->faces[0].observability == FaceObservabilityCode::UserMeasured ||
-                                     impl_->faces[1].observability == FaceObservabilityCode::UserMeasured;
-    const bool heightIsUserMeasured =
-        impl_->faces[planarHeightAxis * 2].observability == FaceObservabilityCode::UserMeasured ||
-        impl_->faces[planarHeightAxis * 2 + 1].observability == FaceObservabilityCode::UserMeasured;
     const double postEditBoxH = isHorizontalPlanar ? snap.boxSnapshot.depthMeters : snap.boxSnapshot.heightMeters;
     const double widthEditRatio = snap.boxSnapshot.widthMeters / preEditBoxW;
     const double heightEditRatio = postEditBoxH / preEditBoxH;
@@ -1659,10 +1648,10 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     snap.planeNormalWorld = planeN;
     snap.planeAxisUWorld = planeU;
     snap.planeAxisVWorld = planeV;
-    // Preserve intrinsic in-plane dimensions for tilted planes while reflecting any restored trims/hypotheses/manual
-    // overrides!
-    snap.planeWidthMeters = widthIsUserMeasured ? finalPlaneW : std::max(0.01, finalPlaneW * widthEditRatio);
-    snap.planeHeightMeters = heightIsUserMeasured ? finalPlaneH : std::max(0.01, finalPlaneH * heightEditRatio);
+    // Uniformly scale intrinsic planar dimensions by the post-edit bounding ratio (including UserMeasured axes,
+    // trims, and hypotheses) so tilted planes stay 100% consistent with syncActiveShape() across refits!
+    snap.planeWidthMeters = std::max(0.01, finalPlaneW * widthEditRatio);
+    snap.planeHeightMeters = std::max(0.01, finalPlaneH * heightEditRatio);
     snap.planeWidthStdMeters = snap.boxSnapshot.widthStdMeters;
     snap.planeHeightStdMeters = isHorizontalPlanar ? snap.boxSnapshot.depthStdMeters : snap.boxSnapshot.heightStdMeters;
     snap.planeThicknessMeters = planeThick;

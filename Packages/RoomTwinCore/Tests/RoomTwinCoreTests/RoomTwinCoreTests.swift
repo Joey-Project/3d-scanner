@@ -839,6 +839,17 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(intrinsicDims[0], 0.60, accuracy: 0.015)
         XCTAssertEqual(intrinsicDims[1], 1.00, accuracy: 0.015)
 
+        // Entering 500mm projected depth on the 30°-tilted plane must preserve intrinsic ~577.35mm after refit!
+        _ = tiltEngine.applyManualDimension(axis: 2, measuredMeters: 0.500, instrumentStdMeters: 0.001)
+        let tiltAfterManualRefit = tiltEngine.fitMultiShape(
+            worldPoints: tiltPts,
+            seedWorldPos: SIMD3(0, 0.80, -1.20),
+            seedNormalWorld: SIMD3(0, cos(tiltRad), -sin(tiltRad)),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 1.5, -0.3)
+        )
+        XCTAssertEqual(tiltAfterManualRefit.planeHeightMeters, 0.500 / cos(tiltRad), accuracy: 0.010)
+
         // 11. Isotropic 600mm square-footprint box must preserve established yaw when camera moves 45°!
         let sqEngine = GeometryEngineBridge()
         var sqPts: [SIMD3<Double>] = []
