@@ -281,7 +281,8 @@ public final class LiveSurfaceMeshManager {
     public func extractSelectedObjectPreviewContours(
         corners: [SIMD3<Float>],
         useBrushSelection: Bool,
-        centerWorld: SIMD3<Float>
+        centerWorld: SIMD3<Float>,
+        cutPredicate: ((SIMD3<Double>) -> Bool)? = nil
     ) -> [(SIMD3<Float>, SIMD3<Float>)] {
         var segs: [(SIMD3<Float>, SIMD3<Float>)] = []
         segs.reserveCapacity(600)
@@ -291,6 +292,14 @@ public final class LiveSurfaceMeshManager {
                 let p0 = chunk.vertices[edge.0]
                 let p1 = chunk.vertices[edge.1]
                 let mid = (p0 + p1) * 0.5
+                if let cutPredicate {
+                    let p0D = SIMD3<Double>(Double(p0.x), Double(p0.y), Double(p0.z))
+                    let p1D = SIMD3<Double>(Double(p1.x), Double(p1.y), Double(p1.z))
+                    let midD = SIMD3<Double>(Double(mid.x), Double(mid.y), Double(mid.z))
+                    if !(cutPredicate(midD) && cutPredicate(p0D) && cutPredicate(p1D)) {
+                        continue
+                    }
+                }
                 let included: Bool
                 if useBrushSelection {
                     included = isPointPainted(mid)

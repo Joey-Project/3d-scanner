@@ -525,11 +525,15 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         shape.heightMeters = prim.heightMeters
         shape.widthStdMeters = overrideWidthStd ?? prim.widthStdMeters
         shape.heightStdMeters = overrideHeightStd ?? prim.heightStdMeters
-        if shape.detectedKind != .planar,
-            prim.faces.count >= 6,
-            prim.faces[4].observability == .userMeasured || prim.faces[5].observability == .userMeasured
-        {
-            shape.depthObserved = true
+        if shape.detectedKind != .planar, prim.faces.count >= 6 {
+            let isHoriz = abs(shape.planeNormalY) >= 0.5
+            let missingMeasured =
+                isHoriz
+                ? (prim.faces[2].observability == .userMeasured || prim.faces[3].observability == .userMeasured)
+                : (prim.faces[4].observability == .userMeasured || prim.faces[5].observability == .userMeasured)
+            if missingMeasured {
+                shape.depthObserved = true
+            }
         }
         if shape.depthObserved {
             shape.depthMeters = prim.depthMeters
@@ -840,7 +844,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let contours = meshManager.extractSelectedObjectPreviewContours(
             corners: markedCornersWorld,
             useBrushSelection: scopingMode == .brush,
-            centerWorld: centerF
+            centerWorld: centerF,
+            cutPredicate: active2DCutPredicate
         )
         completedSnapshot = CompletedObjectSnapshot(
             shape: shape,

@@ -1153,6 +1153,18 @@ final class RoomTwinCoreTests: XCTestCase {
                 cameraWorldPos: SIMD3(0, 1.5, -0.5)
             )
             XCTAssertTrue(horizFit.hasUnboundedUnknownFace)
+            // Entering manual Y-thickness (120mm) on the horizontal tabletop must clear unknown & publish depthObserved == true!
+            _ = horizSingleEng.applyManualDimension(axis: 1, measuredMeters: 0.120, instrumentStdMeters: 0.001)
+            let horizAfterManualY = horizSingleEng.fitMultiShape(
+                worldPoints: tablePts,
+                seedWorldPos: SIMD3(0, 0.75, -1.20),
+                seedNormalWorld: SIMD3(0, 1, 0),
+                requestedKind: reqKind,
+                cameraWorldPos: SIMD3(0, 1.5, -0.5)
+            )
+            XCTAssertFalse(horizAfterManualY.hasUnboundedUnknownFace)
+            XCTAssertTrue(horizAfterManualY.depthObserved)
+            XCTAssertGreaterThan(horizAfterManualY.depthMeters, 0.50)
         }
 
         // 26. Empty-observation FP64 refinement after applyScaleCalibration(1.04) must retain 624mm (never revert to 600mm)!

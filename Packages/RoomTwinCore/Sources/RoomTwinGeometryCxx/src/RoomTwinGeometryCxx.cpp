@@ -1743,13 +1743,17 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     case ShapeKind::Box:
     case ShapeKind::Freeform:
     case ShapeKind::Auto: {
-        const bool depthIsUserMeasured = impl_->faces[4].observability == FaceObservabilityCode::UserMeasured ||
-                                         impl_->faces[5].observability == FaceObservabilityCode::UserMeasured;
+        const bool isHorizSurf = std::abs(planeN.y) >= 0.5;
+        const bool missingNormalAxisMeasured =
+            isHorizSurf ? (impl_->faces[2].observability == FaceObservabilityCode::UserMeasured ||
+                           impl_->faces[3].observability == FaceObservabilityCode::UserMeasured)
+                        : (impl_->faces[4].observability == FaceObservabilityCode::UserMeasured ||
+                           impl_->faces[5].observability == FaceObservabilityCode::UserMeasured);
         snap.centerWorld = snap.boxSnapshot.centerWorld;
         snap.yawRadians = snap.boxSnapshot.yawRadians;
         snap.widthMeters = snap.boxSnapshot.widthMeters;
         snap.heightMeters = snap.boxSnapshot.heightMeters;
-        snap.depthObserved = (!isUnobservedSingleSurface) || depthIsUserMeasured;
+        snap.depthObserved = (!isUnobservedSingleSurface) || missingNormalAxisMeasured;
         snap.depthMeters = snap.depthObserved ? snap.boxSnapshot.depthMeters : 0.0;
         snap.widthStdMeters = snap.boxSnapshot.widthStdMeters;
         snap.heightStdMeters = snap.boxSnapshot.heightStdMeters;
