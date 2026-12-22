@@ -1,0 +1,720 @@
+import Foundation
+import simd
+
+/// Controls how back-facing (self-occluded) edges of the 3D primitive are rendered.
+public enum HiddenLineDisplayMode: String, Codable, CaseIterable, Sendable {
+    case hidden
+    case dashed
+    case xray
+
+    public var displayName: String {
+        switch self {
+        case .hidden: return "Visible Only"
+        case .dashed: return "Dashed Back"
+        case .xray: return "X-Ray"
+        }
+    }
+}
+
+/// Apple Measure-style 3D surface aim reticle placed at the live raycast hit point.
+public struct SurfaceReticleState: Sendable, Equatable {
+    public var worldPosition: SIMD3<Float>
+    public var worldNormal: SIMD3<Float>
+    public var isSnappedToPlane: Bool
+    public var radiusMeters: Float
+
+    public init(
+        worldPosition: SIMD3<Float>,
+        worldNormal: SIMD3<Float> = SIMD3<Float>(0, 1, 0),
+        isSnappedToPlane: Bool = false,
+        radiusMeters: Float = 0.045
+    ) {
+        self.worldPosition = worldPosition
+        self.worldNormal = worldNormal
+        self.isSnappedToPlane = isSnappedToPlane
+        self.radiusMeters = radiusMeters
+    }
+}
+
+/// GPU-ready colored 3D vertex for lines and live surface anchor points.
+public struct OverlayColoredVertex: Sendable, Equatable {
+    public var position: SIMD3<Float>
+    public var color: SIMD4<Float>
+
+    public init(position: SIMD3<Float>, color: SIMD4<Float>) {
+        self.position = position
+        self.color = color
+    }
+}
+
+public struct LiveOverlayGeometry: Sendable {
+    /// Pairwise foreground line-segment vertices in world coordinates (depth-tested against real scanned surface).
+    public var lineVertices: [OverlayColoredVertex]
+    /// Pairwise background / x-ray / always-visible line segments (drawn without depth culling when Dashed/X-Ray active).
+    public var overlayUnoccludedLineVertices: [OverlayColoredVertex]
+    /// Optional surface anchor points in world coordinates (hidden by default to keep viewport clean).
+    public var pointVertices: [OverlayColoredVertex]
+    /// Real scanned LiDAR surface triangles written into the depth-only occlusion prepass (count is multiple of 3).
+    public var occluderTriangleVertices: [SIMD3<Float>]
+
+    public init(
+        lineVertices: [OverlayColoredVertex] = [],
+        overlayUnoccludedLineVertices: [OverlayColoredVertex] = [],
+        pointVertices: [OverlayColoredVertex] = [],
+        occluderTriangleVertices: [SIMD3<Float>] = []
+    ) {
+        self.lineVertices = lineVertices
+        self.overlayUnoccludedLineVertices = overlayUnoccludedLineVertices
+        self.pointVertices = pointVertices
+        self.occluderTriangleVertices = occluderTriangleVertices
+    }
+}
+
+/// Builds live 3D geometric overlay lines from real growing LiDAR surface meshes + multi-shape fits:
+/// - Real surface growth edges (crease + silhouette + clean contour lines directly on scanned doors/tables/cylinders)
+/// - Hardware depth-tested occlusion via `occluderTriangleVertices`
+/// - Multi-shape parametric wireframe: Planar (dynamic growing door/wall), Cylinder (36-seg rings + silhouette), Box, Freeform
+/// - Apple Measure-style 3D surface reticle aligned to real plane normal
+public enum PrimitiveOverlayGeometryBuilder {
+    public static func build(
+        primitive: PrimitiveBoxState?,
+        fittedShape: FittedShapeState? = nil,
+        cameraWorldPosition: SIMD3<Float>? = nil,
+        hiddenLineMode: HiddenLineDisplayMode = .hidden,
+        surfaceReticle: SurfaceReticleState? = nil,
+        liveSurfaceEdgeVertices: [OverlayColoredVertex] = [],
+        occluderTriangleVertices: [SIMD3<Float>] = [],
+        sampledWorldPoints: [SIMD3<Float>] = [],
+        showSampledPoints: Bool = false,
+        showUncertaintyShell: Bool = true,
+        virtualSlotWidthMeters: Double? = nil,
+        virtualSlotDecision: FitDecisionStatus? = nil,
+        gravityLevelRotation: simd_float4x4 = matrix_identity_float4x4,
+        rulerEndpointsWorld: (SIMD3<Float>, SIMD3<Float>)? = nil,
+        sideProfileFace: PrimitiveFace? = nil,
+        translucentRelocalizeTint: Bool = false
+    ) -> LiveOverlayGeometry {
+        var lines: [OverlayColoredVertex] = []
+        var unoccludedLines: [OverlayColoredVertex] = []
+        var points: [OverlayColoredVertex] = []
+
+        // 0. Real scanned surface edges (grows live directly onto doors, walls, cylinders, tables!)
+        if !liveSurfaceEdgeVertices.isEmpty {
+            lines.append(contentsOf: liveSurfaceEdgeVertices)
+        }
+
+        // 0b. Apple Measure-style 3D surface reticle ring + center cross + surface normal tick (always visible on top)
+        if let reticle = surfaceReticle {
+            appendSurfaceReticle(reticle, into: &unoccludedLines, points: &points)
+        }
+
+        // 1. Optional LiDAR debug points (OFF by default to keep camera view clean)
+        if showSampledPoints && !sampledWorldPoints.isEmpty {
+            let ptColor = SIMD4<Float>(0.35, 0.95, 1.0, 0.75)
+            points.reserveCapacity(min(sampledWorldPoints.count, 384))
+            let strideStep = max(1, sampledWorldPoints.count / 384)
+            for idx in stride(from: 0, to: sampledWorldPoints.count, by: strideStep) {
+                points.append(OverlayColoredVertex(position: sampledWorldPoints[idx], color: ptColor))
+            }
+        }
+
+        // 1b. Live 3D ruler calibration baseline + graduation ticks (always crisp on top)
+        if let (rA, rB) = rulerEndpointsWorld {
+            let rulerCol = SIMD4<Float>(1.0, 0.92, 0.15, 1.0)
+            appendSegment(rA, rB, color: rulerCol, into: &unoccludedLines)
+            points.append(OverlayColoredVertex(position: rA, color: rulerCol))
+            points.append(OverlayColoredVertex(position: rB, color: rulerCol))
+
+            let span = rB - rA
+            let len = simd_length(span)
+            if len > 0.01 {
+                let dir = span / len
+                let upRef = abs(dir.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+                let tickAxis = simd_normalize(simd_cross(dir, upRef))
+                let tickHalf: Float = min(0.025, len * 0.08)
+                for step in 0...6 {
+                    let t = Float(step) / 6.0
+                    let p = rA + span * t
+                    let scale: Float = (step == 0 || step == 3 || step == 6) ? 1.4 : 0.75
+                    appendSegment(
+                        p - tickAxis * (tickHalf * scale), p + tickAxis * (tickHalf * scale), color: rulerCol, into: &unoccludedLines)
+                }
+            }
+        }
+
+        // 2. Multi-shape parametric overlay when a fitted shape is active!
+        if let shape = fittedShape, shape.initialized {
+            switch shape.detectedKind {
+            case .planar:
+                appendPlanarShape(
+                    shape,
+                    showUncertaintyShell: showUncertaintyShell,
+                    translucentTint: translucentRelocalizeTint,
+                    into: &unoccludedLines
+                )
+                if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
+                    let primBox = primitive ?? shape.boxState
+                    appendVirtualSlotWalls(
+                        center: SIMD3<Float>(Float(primBox.centerX), Float(primBox.centerY), Float(primBox.centerZ)),
+                        yaw: Float(primBox.yawRadians),
+                        gravityRot: gravityLevelRotation,
+                        slotW: Float(slotW),
+                        hy: Float(max(0.15, primBox.heightMeters * 0.5)),
+                        hz: Float(max(0.15, primBox.depthMeters * 0.5)),
+                        decision: virtualSlotDecision,
+                        into: &unoccludedLines
+                    )
+                }
+                return LiveOverlayGeometry(
+                    lineVertices: lines,
+                    overlayUnoccludedLineVertices: unoccludedLines,
+                    pointVertices: points,
+                    occluderTriangleVertices: occluderTriangleVertices
+                )
+
+            case .cylinder:
+                appendCylinderShape(
+                    shape,
+                    cameraWorldPosition: cameraWorldPosition,
+                    hiddenLineMode: hiddenLineMode,
+                    showUncertaintyShell: showUncertaintyShell,
+                    translucentTint: translucentRelocalizeTint,
+                    depthTestedLines: &lines,
+                    unoccludedLines: &unoccludedLines
+                )
+                if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
+                    appendVirtualSlotWalls(
+                        center: SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ)),
+                        yaw: Float(shape.yawRadians),
+                        gravityRot: gravityLevelRotation,
+                        slotW: Float(slotW),
+                        hy: Float(shape.cylinderHeightMeters * 0.5),
+                        hz: Float(shape.cylinderRadiusMeters),
+                        decision: virtualSlotDecision,
+                        into: &unoccludedLines
+                    )
+                }
+                return LiveOverlayGeometry(
+                    lineVertices: lines,
+                    overlayUnoccludedLineVertices: unoccludedLines,
+                    pointVertices: points,
+                    occluderTriangleVertices: occluderTriangleVertices
+                )
+
+            case .freeform:
+                // Freeform preserves real scanned contours in `lines` and draws a clean subtle uncertainty outer envelope.
+                if let prim = primitive, prim.initialized, showUncertaintyShell {
+                    appendFreeformEnvelope(
+                        prim: prim,
+                        cameraWorldPosition: cameraWorldPosition,
+                        hiddenLineMode: hiddenLineMode,
+                        gravityRot: gravityLevelRotation,
+                        into: &unoccludedLines
+                    )
+                }
+                if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
+                    let primBox = primitive ?? shape.boxState
+                    appendVirtualSlotWalls(
+                        center: SIMD3<Float>(Float(primBox.centerX), Float(primBox.centerY), Float(primBox.centerZ)),
+                        yaw: Float(primBox.yawRadians),
+                        gravityRot: gravityLevelRotation,
+                        slotW: Float(slotW),
+                        hy: Float(max(0.15, primBox.heightMeters * 0.5)),
+                        hz: Float(max(0.15, primBox.depthMeters * 0.5)),
+                        decision: virtualSlotDecision,
+                        into: &unoccludedLines
+                    )
+                }
+                return LiveOverlayGeometry(
+                    lineVertices: lines,
+                    overlayUnoccludedLineVertices: unoccludedLines,
+                    pointVertices: points,
+                    occluderTriangleVertices: occluderTriangleVertices
+                )
+
+            case .box, .auto:
+                break  // fall through to crisp 6-face Box renderer below
+            }
+        }
+
+        guard let prim = primitive, prim.initialized else {
+            return LiveOverlayGeometry(
+                lineVertices: lines,
+                overlayUnoccludedLineVertices: unoccludedLines,
+                pointVertices: points,
+                occluderTriangleVertices: occluderTriangleVertices
+            )
+        }
+
+        let center = SIMD3<Float>(Float(prim.centerX), Float(prim.centerY), Float(prim.centerZ))
+        let yawQ = simd_quatf(angle: Float(prim.yawRadians), axis: SIMD3<Float>(0, 1, 0))
+        let rot = simd_float4x4(yawQ) * gravityLevelRotation
+
+        func toWorld(_ local: SIMD3<Float>) -> SIMD3<Float> {
+            let r = rot * SIMD4<Float>(local.x, local.y, local.z, 1.0)
+            return center + SIMD3<Float>(r.x, r.y, r.z)
+        }
+        func dirToWorld(_ localDir: SIMD3<Float>) -> SIMD3<Float> {
+            let r = rot * SIMD4<Float>(localDir.x, localDir.y, localDir.z, 0.0)
+            return simd_normalize(SIMD3<Float>(r.x, r.y, r.z))
+        }
+
+        let hx = Float(prim.widthMeters * 0.5)
+        let hy = Float(prim.heightMeters * 0.5)
+        let hz = Float(prim.depthMeters * 0.5)
+
+        // Inner core box corners in local coords:
+        // 0:(-,-,-) 1:(+,-,-) 2:(+,+,-) 3:(-,+,-) 4:(-,-,+) 5:(+,-,+) 6:(+,+,+) 7:(-,+,+)
+        let c: [SIMD3<Float>] = [
+            SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz),
+            SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+            SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz),
+            SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+        ].map(toWorld)
+
+        let faceQuads: [(PrimitiveFace, [Int], SIMD3<Float>, SIMD3<Float>)] = [
+            (.rightPosX, [1, 5, 6, 2], SIMD3(1, 0, 0), SIMD3(hx, 0, 0)),
+            (.leftNegX, [4, 0, 3, 7], SIMD3(-1, 0, 0), SIMD3(-hx, 0, 0)),
+            (.topPosY, [3, 2, 6, 7], SIMD3(0, 1, 0), SIMD3(0, hy, 0)),
+            (.bottomNegY, [4, 5, 1, 0], SIMD3(0, -1, 0), SIMD3(0, -hy, 0)),
+            (.frontPosZ, [4, 5, 6, 7], SIMD3(0, 0, 1), SIMD3(0, 0, hz)),
+            (.backNegZ, [0, 1, 2, 3], SIMD3(0, 0, -1), SIMD3(0, 0, -hz)),
+        ]
+
+        // Analytical convex-box front-face visibility test from current camera world position.
+        var faceVisible: [PrimitiveFace: Bool] = [:]
+        if let camPos = cameraWorldPosition {
+            for (faceKey, _, localN, localCenter) in faceQuads {
+                let nW = dirToWorld(localN)
+                let fcW = toWorld(localCenter)
+                faceVisible[faceKey] = simd_dot(nW, camPos - fcW) > 0.0
+            }
+        } else {
+            for (faceKey, _, _, _) in faceQuads {
+                faceVisible[faceKey] = true
+            }
+        }
+
+        let faceByKey = Dictionary(uniqueKeysWithValues: prim.faces.map { ($0.face, $0) })
+
+        // 12 unique box edges with their 2 adjacent faces: eliminates double-drawing and enables crisp hidden-line culling!
+        let uniqueEdges: [(Int, Int, PrimitiveFace, PrimitiveFace)] = [
+            (0, 1, .backNegZ, .bottomNegY),
+            (1, 2, .backNegZ, .rightPosX),
+            (2, 3, .backNegZ, .topPosY),
+            (3, 0, .backNegZ, .leftNegX),
+            (4, 5, .frontPosZ, .bottomNegY),
+            (5, 6, .frontPosZ, .rightPosX),
+            (6, 7, .frontPosZ, .topPosY),
+            (7, 4, .frontPosZ, .leftNegX),
+            (0, 4, .leftNegX, .bottomNegY),
+            (1, 5, .rightPosX, .bottomNegY),
+            (2, 6, .rightPosX, .topPosY),
+            (3, 7, .leftNegX, .topPosY),
+        ]
+
+        for (iA, iB, fA, fB) in uniqueEdges {
+            let visA = faceVisible[fA] ?? true
+            let visB = faceVisible[fB] ?? true
+            let edgeVisible = visA || visB
+
+            let chosenFace: PrimitiveFace
+            if visA && !visB {
+                chosenFace = fA
+            } else if visB && !visA {
+                chosenFace = fB
+            } else {
+                // Both visible (or both hidden): prefer observed/userMeasured over inferred.
+                let sA = faceByKey[fA]?.observability
+                chosenFace = (sA == .observed || sA == .userMeasured) ? fA : fB
+            }
+
+            var color = colorForFace(faceByKey[chosenFace])
+            if translucentRelocalizeTint {
+                color = SIMD4<Float>(0.35, 0.82, 1.0, 0.70)
+            }
+
+            if edgeVisible {
+                appendSegment(c[iA], c[iB], color: color, into: &lines)
+            } else {
+                switch hiddenLineMode {
+                case .hidden:
+                    break
+                case .dashed:
+                    let backCol = SIMD4<Float>(color.x, color.y, color.z, 0.42)
+                    // Route dashed rear box edges through unoccludedLines so foreground LiDAR mesh depth doesn't hide them!
+                    appendDashedSegment(c[iA], c[iB], color: backCol, dashCount: 7, into: &unoccludedLines)
+                case .xray:
+                    let backCol = SIMD4<Float>(color.x, color.y, color.z, 0.32)
+                    appendSegment(c[iA], c[iB], color: backCol, into: &unoccludedLines)
+                }
+            }
+        }
+
+        // Face-level overlays: side-profile magenta guide + cross-hatching for unverified faces (respecting occlusion)
+        for (faceKey, q, _, _) in faceQuads {
+            let isVis = faceVisible[faceKey] ?? true
+            let state = faceByKey[faceKey]
+            let p0 = c[q[0]], p1 = c[q[1]], p2 = c[q[2]], p3 = c[q[3]]
+
+            if sideProfileFace == faceKey {
+                let guideCol = SIMD4<Float>(1.0, 0.20, 0.85, 0.95)
+                let centerFace = (p0 + p1 + p2 + p3) * 0.25
+                let uDir = simd_normalize(p1 - p0)
+                let vDir = simd_normalize(p3 - p0)
+                let extU = simd_length(p1 - p0) * 0.75
+                let extV = simd_length(p3 - p0) * 0.75
+                appendSegment(centerFace - uDir * extU, centerFace + uDir * extU, color: guideCol, into: &lines)
+                appendSegment(centerFace - vDir * extV, centerFace + vDir * extV, color: guideCol, into: &lines)
+            }
+
+            if let obs = state?.observability, obs != .observed && obs != .userMeasured {
+                let shouldHatch = isVis || hiddenLineMode != .hidden
+                if shouldHatch {
+                    let baseCol = colorForFace(state)
+                    let alpha: Float = isVis ? 0.50 : 0.20
+                    let hatchColor = SIMD4<Float>(baseCol.x, baseCol.y, baseCol.z, alpha)
+                    if isVis || hiddenLineMode == .xray {
+                        appendSegment(p0, p2, color: hatchColor, into: &lines)
+                        appendSegment(p1, p3, color: hatchColor, into: &lines)
+                    } else {
+                        appendDashedSegment(p0, p2, color: hatchColor, dashCount: 6, into: &lines)
+                        appendDashedSegment(p1, p3, color: hatchColor, dashCount: 6, into: &lines)
+                    }
+                }
+            }
+        }
+
+        // 2. +/- 2-sigma Outer Uncertainty Shell (also backface-culled so only clean outer visible edges show)
+        if showUncertaintyShell {
+            let padX = min(0.10, Float(prim.widthStdMeters * 2.0))
+            let padY = min(0.10, Float(prim.heightStdMeters * 2.0))
+            let padZ = min(0.10, Float(prim.depthStdMeters * 2.0))
+            let ox = hx + padX
+            let oy = hy + padY
+            let oz = hz + padZ
+            let o: [SIMD3<Float>] = [
+                SIMD3(-ox, -oy, -oz), SIMD3(ox, -oy, -oz),
+                SIMD3(ox, oy, -oz), SIMD3(-ox, oy, -oz),
+                SIMD3(-ox, -oy, oz), SIMD3(ox, -oy, oz),
+                SIMD3(ox, oy, oz), SIMD3(-ox, oy, oz),
+            ].map(toWorld)
+            let shellColor = SIMD4<Float>(0.25, 0.85, 1.0, 0.35)
+            for (iA, iB, fA, fB) in uniqueEdges {
+                let edgeVis = (faceVisible[fA] ?? true) || (faceVisible[fB] ?? true)
+                if edgeVis || hiddenLineMode == .xray {
+                    appendDashedSegment(o[iA], o[iB], color: shellColor, dashCount: 5, into: &lines)
+                }
+            }
+        }
+
+        // 3. Optional virtual target slot walls (left & right boundary planes for 4-state fit preview)
+        if let slotW = virtualSlotWidthMeters, slotW > 0.05 {
+            let sx = Float(slotW * 0.5)
+            let sy = hy + 0.08
+            let sz = hz + 0.06
+            let slotColor: SIMD4<Float>
+            switch virtualSlotDecision {
+            case .pass: slotColor = SIMD4<Float>(0.15, 0.98, 0.45, 0.90)
+            case .fail: slotColor = SIMD4<Float>(1.0, 0.25, 0.25, 0.95)
+            case .marginalNeedsRemeasure: slotColor = SIMD4<Float>(1.0, 0.82, 0.15, 0.92)
+            case .blockedByUnknown, .none: slotColor = SIMD4<Float>(0.78, 0.40, 1.0, 0.92)
+            }
+            for sign in [Float(-1.0), Float(1.0)] {
+                let x = sign * sx
+                let w0 = toWorld(SIMD3(x, -sy, -sz))
+                let w1 = toWorld(SIMD3(x, -sy, sz))
+                let w2 = toWorld(SIMD3(x, sy, sz))
+                let w3 = toWorld(SIMD3(x, sy, -sz))
+                appendSegment(w0, w1, color: slotColor, into: &lines)
+                appendSegment(w1, w2, color: slotColor, into: &lines)
+                appendSegment(w2, w3, color: slotColor, into: &lines)
+                appendSegment(w3, w0, color: slotColor, into: &lines)
+            }
+        }
+
+        return LiveOverlayGeometry(
+            lineVertices: lines,
+            overlayUnoccludedLineVertices: unoccludedLines,
+            pointVertices: points,
+            occluderTriangleVertices: occluderTriangleVertices
+        )
+    }
+
+    // MARK: - Planar / Cylinder / Freeform Parametric Wireframe Builders
+
+    private static func appendPlanarShape(
+        _ shape: FittedShapeState,
+        showUncertaintyShell: Bool,
+        translucentTint: Bool,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        let c = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
+        let u = shape.planeAxisUWorld
+        let v = shape.planeAxisVWorld
+        let n = shape.planeNormalWorld
+        let lift = n * 0.004
+
+        let hw = Float(shape.planeWidthMeters * 0.5)
+        let hh = Float(shape.planeHeightMeters * 0.5)
+        let p0 = c - u * hw - v * hh + lift
+        let p1 = c + u * hw - v * hh + lift
+        let p2 = c + u * hw + v * hh + lift
+        let p3 = c - u * hw + v * hh + lift
+
+        let col = translucentTint ? SIMD4<Float>(0.35, 0.82, 1.0, 0.75) : SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        appendSegment(p0, p1, color: col, into: &out)
+        appendSegment(p1, p2, color: col, into: &out)
+        appendSegment(p2, p3, color: col, into: &out)
+        appendSegment(p3, p0, color: col, into: &out)
+
+        // Subtle center axis ticks showing live W x H orientation on doors / walls / tabletops.
+        let tickCol = SIMD4<Float>(0.35, 0.95, 1.0, 0.70)
+        appendDashedSegment(c - u * hw + lift, c + u * hw + lift, color: tickCol, dashCount: 8, into: &out)
+        appendDashedSegment(c - v * hh + lift, c + v * hh + lift, color: tickCol, dashCount: 8, into: &out)
+
+        if showUncertaintyShell {
+            let ow = hw + min(0.08, Float(shape.planeWidthStdMeters * 2.0))
+            let oh = hh + min(0.08, Float(shape.planeHeightStdMeters * 2.0))
+            let q0 = c - u * ow - v * oh + lift
+            let q1 = c + u * ow - v * oh + lift
+            let q2 = c + u * ow + v * oh + lift
+            let q3 = c - u * ow + v * oh + lift
+            let shellCol = SIMD4<Float>(0.25, 0.85, 1.0, 0.40)
+            appendDashedSegment(q0, q1, color: shellCol, dashCount: 8, into: &out)
+            appendDashedSegment(q1, q2, color: shellCol, dashCount: 8, into: &out)
+            appendDashedSegment(q2, q3, color: shellCol, dashCount: 8, into: &out)
+            appendDashedSegment(q3, q0, color: shellCol, dashCount: 8, into: &out)
+        }
+    }
+
+    private static func appendCylinderShape(
+        _ shape: FittedShapeState,
+        cameraWorldPosition: SIMD3<Float>?,
+        hiddenLineMode: HiddenLineDisplayMode,
+        showUncertaintyShell: Bool,
+        translucentTint: Bool,
+        depthTestedLines: inout [OverlayColoredVertex],
+        unoccludedLines: inout [OverlayColoredVertex]
+    ) {
+        let c = SIMD3<Float>(Float(shape.centerX), Float(shape.centerY), Float(shape.centerZ))
+        let r = max(0.015, Float(shape.cylinderRadiusMeters))
+        let hh = max(0.015, Float(shape.cylinderHeightMeters * 0.5))
+        let topC = c + SIMD3<Float>(0, hh, 0)
+        let botC = c - SIMD3<Float>(0, hh, 0)
+
+        let col = translucentTint ? SIMD4<Float>(0.35, 0.82, 1.0, 0.75) : SIMD4<Float>(0.15, 0.98, 0.55, 1.0)
+        let backCol = SIMD4<Float>(col.x, col.y, col.z, hiddenLineMode == .dashed ? 0.38 : 0.28)
+        let segments = 36
+
+        let camXZ: SIMD2<Float>
+        let camY: Float
+        if let cam = cameraWorldPosition {
+            camXZ = SIMD2<Float>(cam.x - c.x, cam.z - c.z)
+            camY = cam.y
+        } else {
+            camXZ = SIMD2<Float>(0, 1)
+            camY = c.y + 0.3
+        }
+        let camHorizLen = max(1e-4, simd_length(camXZ))
+        let camDirXZ = camXZ / camHorizLen
+        let topVisible = camY >= topC.y - 0.02
+        let botVisible = camY <= botC.y + 0.02
+
+        for i in 0..<segments {
+            let a0 = (Float(i) / Float(segments)) * 2.0 * Float.pi
+            let a1 = (Float(i + 1) / Float(segments)) * 2.0 * Float.pi
+            let midA = 0.5 * (a0 + a1)
+            let midNormXZ = SIMD2<Float>(cos(midA), sin(midA))
+            let arcFrontFacing = simd_dot(midNormXZ, camDirXZ) >= -0.08
+
+            let off0 = SIMD3<Float>(cos(a0) * r, 0, sin(a0) * r)
+            let off1 = SIMD3<Float>(cos(a1) * r, 0, sin(a1) * r)
+
+            // Top ring: always visible if viewing from above, otherwise only front half is visible.
+            if topVisible || arcFrontFacing {
+                appendSegment(topC + off0, topC + off1, color: col, into: &unoccludedLines)
+            } else if hiddenLineMode == .dashed && (i % 2 == 0) {
+                appendSegment(topC + off0, topC + off1, color: backCol, into: &unoccludedLines)
+            } else if hiddenLineMode == .xray {
+                appendSegment(topC + off0, topC + off1, color: backCol, into: &unoccludedLines)
+            }
+
+            // Bottom ring: front half visible; back half occluded by cylinder body unless dashed/xray.
+            if botVisible || arcFrontFacing {
+                appendSegment(botC + off0, botC + off1, color: col, into: &unoccludedLines)
+            } else if hiddenLineMode == .dashed && (i % 2 == 0) {
+                appendSegment(botC + off0, botC + off1, color: backCol, into: &unoccludedLines)
+            } else if hiddenLineMode == .xray {
+                appendSegment(botC + off0, botC + off1, color: backCol, into: &unoccludedLines)
+            }
+        }
+
+        // Exact left & right silhouette vertical generators perpendicular to camera horizontal ray!
+        let silRight = SIMD3<Float>(-camDirXZ.y * r, 0, camDirXZ.x * r)
+        appendSegment(botC + silRight, topC + silRight, color: col, into: &unoccludedLines)
+        appendSegment(botC - silRight, topC - silRight, color: col, into: &unoccludedLines)
+
+        // Front center meridian rib for strong 3D cylindrical curvature cue
+        let frontRib = SIMD3<Float>(camDirXZ.x * r, 0, camDirXZ.y * r)
+        appendDashedSegment(
+            botC + frontRib, topC + frontRib, color: SIMD4<Float>(col.x, col.y, col.z, 0.55), dashCount: 6, into: &depthTestedLines)
+
+        if showUncertaintyShell {
+            let orad = r + min(0.06, Float(shape.cylinderRadiusStdMeters * 2.0))
+            let shellCol = SIMD4<Float>(0.25, 0.85, 1.0, 0.35)
+            for i in stride(from: 0, to: segments, by: 2) {
+                let a0 = (Float(i) / Float(segments)) * 2.0 * Float.pi
+                let a1 = (Float(i + 1) / Float(segments)) * 2.0 * Float.pi
+                let off0 = SIMD3<Float>(cos(a0) * orad, 0, sin(a0) * orad)
+                let off1 = SIMD3<Float>(cos(a1) * orad, 0, sin(a1) * orad)
+                appendSegment(topC + off0, topC + off1, color: shellCol, into: &unoccludedLines)
+                appendSegment(botC + off0, botC + off1, color: shellCol, into: &unoccludedLines)
+            }
+        }
+    }
+
+    private static func appendFreeformEnvelope(
+        prim: PrimitiveBoxState,
+        cameraWorldPosition: SIMD3<Float>?,
+        hiddenLineMode: HiddenLineDisplayMode,
+        gravityRot: simd_float4x4,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        let center = SIMD3<Float>(Float(prim.centerX), Float(prim.centerY), Float(prim.centerZ))
+        let yawQ = simd_quatf(angle: Float(prim.yawRadians), axis: SIMD3<Float>(0, 1, 0))
+        let rot = simd_float4x4(yawQ) * gravityRot
+        func toWorld(_ local: SIMD3<Float>) -> SIMD3<Float> {
+            let r = rot * SIMD4<Float>(local.x, local.y, local.z, 1.0)
+            return center + SIMD3<Float>(r.x, r.y, r.z)
+        }
+        let hx = Float(prim.widthMeters * 0.5), hy = Float(prim.heightMeters * 0.5), hz = Float(prim.depthMeters * 0.5)
+        let c: [SIMD3<Float>] = [
+            SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz), SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+            SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz), SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+        ].map(toWorld)
+        let col = SIMD4<Float>(0.35, 0.90, 1.0, 0.48)
+        let edges: [(Int, Int)] = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+        _ = (cameraWorldPosition, hiddenLineMode)
+        for (a, b) in edges {
+            appendDashedSegment(c[a], c[b], color: col, dashCount: 6, into: &out)
+        }
+    }
+
+    private static func appendVirtualSlotWalls(
+        center: SIMD3<Float>,
+        yaw: Float,
+        gravityRot: simd_float4x4,
+        slotW: Float,
+        hy: Float,
+        hz: Float,
+        decision: FitDecisionStatus?,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        let rot = simd_float4x4(simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))) * gravityRot
+        func toWorld(_ local: SIMD3<Float>) -> SIMD3<Float> {
+            let r = rot * SIMD4<Float>(local.x, local.y, local.z, 1.0)
+            return center + SIMD3<Float>(r.x, r.y, r.z)
+        }
+        let sx = slotW * 0.5
+        let sy = hy + 0.08
+        let sz = hz + 0.06
+        let slotColor: SIMD4<Float>
+        switch decision {
+        case .pass: slotColor = SIMD4<Float>(0.15, 0.98, 0.45, 0.90)
+        case .fail: slotColor = SIMD4<Float>(1.0, 0.25, 0.25, 0.95)
+        case .marginalNeedsRemeasure: slotColor = SIMD4<Float>(1.0, 0.82, 0.15, 0.92)
+        case .blockedByUnknown, .none: slotColor = SIMD4<Float>(0.78, 0.40, 1.0, 0.92)
+        }
+        for sign in [Float(-1.0), Float(1.0)] {
+            let x = sign * sx
+            let w0 = toWorld(SIMD3(x, -sy, -sz))
+            let w1 = toWorld(SIMD3(x, -sy, sz))
+            let w2 = toWorld(SIMD3(x, sy, sz))
+            let w3 = toWorld(SIMD3(x, sy, -sz))
+            appendSegment(w0, w1, color: slotColor, into: &out)
+            appendSegment(w1, w2, color: slotColor, into: &out)
+            appendSegment(w2, w3, color: slotColor, into: &out)
+            appendSegment(w3, w0, color: slotColor, into: &out)
+        }
+    }
+
+    private static func appendSurfaceReticle(
+        _ reticle: SurfaceReticleState,
+        into lines: inout [OverlayColoredVertex],
+        points: inout [OverlayColoredVertex]
+    ) {
+        let n = simd_length(reticle.worldNormal) > 1e-4 ? simd_normalize(reticle.worldNormal) : SIMD3<Float>(0, 1, 0)
+        let ref = abs(n.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+        let tangentU = simd_normalize(simd_cross(n, ref))
+        let tangentV = simd_cross(n, tangentU)
+
+        let ringCol =
+            reticle.isSnappedToPlane
+            ? SIMD4<Float>(1.0, 0.92, 0.25, 0.95)  // Crisp Measure-style yellow when snapped to real plane
+            : SIMD4<Float>(1.0, 1.0, 1.0, 0.80)
+
+        let segments = 24
+        let r = max(0.015, reticle.radiusMeters)
+        let lift = n * 0.002  // 2mm above plane to avoid z-ambiguity
+        let center = reticle.worldPosition + lift
+
+        for i in 0..<segments {
+            let a0 = (Float(i) / Float(segments)) * 2.0 * Float.pi
+            let a1 = (Float(i + 1) / Float(segments)) * 2.0 * Float.pi
+            let p0 = center + (tangentU * cos(a0) + tangentV * sin(a0)) * r
+            let p1 = center + (tangentU * cos(a1) + tangentV * sin(a1)) * r
+            appendSegment(p0, p1, color: ringCol, into: &lines)
+        }
+
+        // Inner center crosshair + short normal indicator
+        let crossLen = r * 0.35
+        appendSegment(center - tangentU * crossLen, center + tangentU * crossLen, color: ringCol, into: &lines)
+        appendSegment(center - tangentV * crossLen, center + tangentV * crossLen, color: ringCol, into: &lines)
+        appendSegment(center, center + n * (r * 0.7), color: SIMD4<Float>(0.30, 0.95, 1.0, 0.90), into: &lines)
+        points.append(OverlayColoredVertex(position: center, color: ringCol))
+    }
+
+    private static func colorForFace(_ state: PrimitiveFaceState?) -> SIMD4<Float> {
+        guard let state else { return SIMD4<Float>(0.95, 0.72, 0.20, 0.85) }
+        switch state.observability {
+        case .observed:
+            return SIMD4<Float>(0.15, 0.98, 0.52, 1.0)
+        case .userMeasured:
+            return SIMD4<Float>(0.20, 0.72, 1.0, 1.0)
+        case .constrained:
+            return SIMD4<Float>(0.40, 0.92, 0.82, 0.95)
+        case .inferred, .userAssumed:
+            return SIMD4<Float>(1.0, 0.68, 0.15, 0.90)
+        case .unknown:
+            return SIMD4<Float>(0.80, 0.35, 1.0, 0.95)
+        }
+    }
+
+    private static func appendSegment(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: SIMD4<Float>, into out: inout [OverlayColoredVertex]) {
+        out.append(OverlayColoredVertex(position: a, color: color))
+        out.append(OverlayColoredVertex(position: b, color: color))
+    }
+
+    private static func appendDashedSegment(
+        _ a: SIMD3<Float>,
+        _ b: SIMD3<Float>,
+        color: SIMD4<Float>,
+        dashCount: Int,
+        into out: inout [OverlayColoredVertex]
+    ) {
+        let count = max(2, dashCount)
+        let step = 1.0 / Float(count)
+        let span = b - a
+        for i in 0..<count {
+            let t0 = Float(i) * step
+            let t1 = min(1.0, t0 + step * 0.55)
+            out.append(OverlayColoredVertex(position: a + span * t0, color: color))
+            out.append(OverlayColoredVertex(position: a + span * t1, color: color))
+        }
+    }
+}

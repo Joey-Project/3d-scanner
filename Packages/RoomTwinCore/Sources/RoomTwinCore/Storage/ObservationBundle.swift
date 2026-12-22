@@ -244,7 +244,9 @@ public struct ObservationBundleReader: Sendable {
         let manifest = try loadManifest()
         let validBlobIds = Set(manifest.blobs.map(\.id))
         for obs in manifest.observations {
-            let referencedIds = [obs.imageBlobId, obs.rawBlobId, obs.depthBlobId, obs.confidenceBlobId, obs.imuBlobId].compactMap { $0 }
+            let referencedIds = [
+                obs.imageBlobId, obs.rawBlobId, obs.depthBlobId, obs.confidenceBlobId, obs.imuBlobId, obs.selectedPointsBlobId,
+            ].compactMap { $0 }
             for refId in referencedIds where !validBlobIds.contains(refId) {
                 throw ObservationBundleError.blobNotFound(refId)
             }

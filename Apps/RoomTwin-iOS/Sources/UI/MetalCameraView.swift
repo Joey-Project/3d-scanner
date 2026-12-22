@@ -13,6 +13,8 @@ public struct MetalCameraView: UIViewRepresentable {
         let view = MTKView()
         view.device = context.coordinator.renderer?.device ?? MTLCreateSystemDefaultDevice()
         view.colorPixelFormat = .bgra8Unorm
+        view.depthStencilPixelFormat = .depth32Float
+        view.clearDepth = 1.0
         view.preferredFramesPerSecond = 60
         view.isPaused = false
         view.enableSetNeedsDisplay = false
@@ -29,7 +31,7 @@ public struct MetalCameraView: UIViewRepresentable {
 
         init(captureController: ARKitCaptureController) {
             self.captureController = captureController
-            self.renderer = try? MetalOverlayRenderer()
+            self.renderer = try? MetalOverlayRenderer(depthPixelFormat: .depth32Float)
         }
 
         public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -44,8 +46,9 @@ public struct MetalCameraView: UIViewRepresentable {
                 else {
                     return
                 }
-                let (pb, config) = captureController.currentRenderSnapshot(viewportSize: view.drawableSize, renderer: renderer)
-                renderer.encodeFrame(into: rpd, commandBuffer: cmd, pixelBuffer: pb, config: config)
+                let (pb, config, liveGeometry) = captureController.currentRenderSnapshot(
+                    viewportSize: view.drawableSize, renderer: renderer)
+                renderer.encodeFrame(into: rpd, commandBuffer: cmd, pixelBuffer: pb, config: config, liveGeometry: liveGeometry)
                 cmd.present(drawable)
                 cmd.commit()
             }
