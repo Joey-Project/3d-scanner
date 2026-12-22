@@ -1046,6 +1046,23 @@ public final class LiveSurfaceMeshManager {
         var nearHits = 0
         var coverageTriangles = 0
 
+        // Reject placements whose solid lower bounds penetrate or sit completely underneath the scanned floor
+        // (even if floor triangles no longer intersect the underground OBB itself).
+        if let detectedFloorY = estimateNearestFloorY(near: boxCenterWorld) {
+            let innerHalfYWorld =
+                innerExt.x * abs(axX.y) + innerExt.y * abs(axY.y) + innerExt.z * abs(axZ.y)
+            let nominalHalfYWorld =
+                hw * abs(axX.y) + localHalfY * abs(axY.y) + hd * abs(axZ.y)
+            let innerMinYWorld = boxCenterWorld.y - innerHalfYWorld
+            let nominalMinYWorld = boxCenterWorld.y - nominalHalfYWorld
+            if innerMinYWorld < detectedFloorY - 0.02 {
+                return (.fail, 3)
+            }
+            if nominalMinYWorld < detectedFloorY - 0.015 {
+                nearHits += 6
+            }
+        }
+
         for chunk in chunks.values {
             let chunkCenter = chunk.boundsCenter
             let distToChunk = simd_distance(chunkCenter, boxCenterWorld)

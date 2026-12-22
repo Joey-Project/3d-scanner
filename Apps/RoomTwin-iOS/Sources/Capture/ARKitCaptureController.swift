@@ -2004,6 +2004,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 if preSessionInstanceIds.contains(existing.id), rigidity == .static, !resolvedOptical.rejectsInteriorDepth {
                     currentSessionRigidAnchors[existing.id] = SIMD3<Double>(
                         centerAR.x, centerAR.y - snapshot.primitive.heightMeters * 0.5, centerAR.z)
+                } else {
+                    currentSessionRigidAnchors.removeValue(forKey: existing.id)
                 }
                 var updated = existing
                 updated.name = cleanName
@@ -2017,6 +2019,9 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 updated.depthStdMeters = snapshot.primitive.depthStdMeters
                 updated.depthObserved = snapshot.shape.depthObserved
                 updated.hasUnboundedUnknownFace = snapshot.primitive.hasUnboundedUnknownFace
+                updated.swingClearanceMeters =
+                    rigidity == .articulated ? max(0.45, existing.swingClearanceMeters) : 0.0
+                updated.swingOpenEnabled = rigidity == .articulated
                 updated.lastObservedEpochId = "epoch-\(currentEpochIndex)"
                 roomDocument.measuredInstances[existingIdx] = updated
                 saveRoomDocument()
