@@ -52,6 +52,27 @@ struct RoomLayoutWorkbenchView: View {
             }
             .pickerStyle(.segmented)
 
+            if capture.roomDocument.rooms.count > 1 {
+                HStack(spacing: 8) {
+                    Text("当前房间 / 子图")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "房间",
+                        selection: Binding(
+                            get: { capture.roomDocument.activeRoomId },
+                            set: { capture.selectActiveRoom(id: $0) }
+                        )
+                    ) {
+                        ForEach(capture.roomDocument.rooms) { r in
+                            Text(r.name).tag(r.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .font(.caption2.bold())
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button {

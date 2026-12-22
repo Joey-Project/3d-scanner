@@ -187,6 +187,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     private var hasExplicitPlacementTarget: Bool = false
     private var hasEstablishedRoomFloorFrame: Bool = false
     private var preSessionInstanceIds: Set<String> = []
+    private var currentSessionCreatedInstanceIds: Set<String> = []
+    private var pendingRelocalizationTargetRoomId: String?
     private var currentSessionRigidAnchors: [String: SIMD3<Double>] = [:]
     private var tier2TargetFeatures: [(label: String, worldPoint: SIMD3<Double>)] = []
 
@@ -1949,6 +1951,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             lastObservedEpochId: "epoch-\(currentEpochIndex)"
         )
         roomDocument.measuredInstances.append(newInst)
+        currentSessionCreatedInstanceIds.insert(newInst.id)
         // Newly created current-session objects are NOT pre-session registration references;
         // do NOT insert them into currentSessionRigidAnchors!
         roomDocument.measuredInstances = RoomLODManager.assignLODs(
@@ -2112,11 +2115,22 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         lastStatusMessage = "已将当前房间 \(activeMeasured.count) 件实测物体复制到虚拟排布方案（保留其他房间方案）"
     }
 
+    /// Switches the active room in the room document (e.g. returning to a saved room after inspecting an isolated submap).
+    public func selectActiveRoom(id: String) {
+        guard roomDocument.rooms.contains(where: { $0.id == id }) else { return }
+        roomDocument.activeRoomId = id
+        if id == pendingRelocalizationTargetRoomId {
+            pendingRelocalizationTargetRoomId = nil
+        }
+        saveRoomDocument()
+    }
+
     /// Tier 1 Automatic Static-Only Relocalization (excludes articulated doors, soft curtains & mirrors/glass).
     /// Requires >= 2 genuinely matched current-session rigid anchor observations before running 4-DoF RANSAC.
     public func attemptRoomRelocalizationTier1() {
+        let targetRoomId = pendingRelocalizationTargetRoomId ?? roomDocument.activeRoomId
         let rigidSaved = RoomLODManager.rigidLocalizationAnchors(
-            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId
+            from: roomDocument.measuredInstances, inRoomId: targetRoomId
         ).filter { preSessionInstanceIds.contains($0.id) }
         let worldAnchors = rigidSaved.map {
             RigidAnchorObservation(anchorId: $0.id, position: SIMD3<Double>($0.xMeters, $0.yMeters, $0.zMeters))
@@ -2135,23 +2149,68 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         )
         latestRelocalizationResult = res
         if res.outcome == .tier1AutoStaticAligned {
-            arFromRoomTransform = res.transformWorldFromSubmap.inverted()
-            roomFloorYWorld = arFromRoomTransform.ty
-            hasEstablishedRoomFloorFrame = true
-            // Invalidate any stale change banner computed under the old unaligned room transform!
-            pendingChangeEvent = nil
-            pendingChangeObservation = nil
+            applySuccessfulRoomAlignment(
+                newARFromRoom: res.transformWorldFromSubmap.inverted(), targetRoomId: targetRoomId)
         } else if res.outcome == .tier3IndependentSubmap {
             isolateSessionIntoIndependentSubmap(submapId: res.submapId)
         }
         lastStatusMessage = res.reason
     }
 
+    /// Applies a verified Tier 1 or Tier 2 room transform and rebases ONLY instances created during the
+    /// current AR session (never moving pre-session reference objects!) into the aligned target room frame.
+    private func applySuccessfulRoomAlignment(newARFromRoom: Transform4DoF, targetRoomId: String) {
+        let oldARFromRoom = arFromRoomTransform
+        let newRoomFromAR = newARFromRoom.inverted()
+        let deltaYaw = oldARFromRoom.yawRadians - newARFromRoom.yawRadians
+        func rebase(_ pOld: SIMD3<Double>) -> SIMD3<Double> {
+            newRoomFromAR.apply(to: oldARFromRoom.apply(to: pOld))
+        }
+
+        for i in roomDocument.measuredInstances.indices
+        where currentSessionCreatedInstanceIds.contains(roomDocument.measuredInstances[i].id) {
+            let inst = roomDocument.measuredInstances[i]
+            let pNew = rebase(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
+            roomDocument.measuredInstances[i].roomId = targetRoomId
+            roomDocument.measuredInstances[i].xMeters = pNew.x
+            roomDocument.measuredInstances[i].yMeters = max(0.0, pNew.y)
+            roomDocument.measuredInstances[i].zMeters = pNew.z
+            roomDocument.measuredInstances[i].yawRadians += deltaYaw
+        }
+        for lIdx in roomDocument.designLayouts.indices {
+            for i in roomDocument.designLayouts[lIdx].instances.indices
+            where currentSessionCreatedInstanceIds.contains(roomDocument.designLayouts[lIdx].instances[i].id) {
+                let inst = roomDocument.designLayouts[lIdx].instances[i]
+                let pNew = rebase(SIMD3<Double>(inst.xMeters, inst.yMeters, inst.zMeters))
+                roomDocument.designLayouts[lIdx].instances[i].roomId = targetRoomId
+                roomDocument.designLayouts[lIdx].instances[i].xMeters = pNew.x
+                roomDocument.designLayouts[lIdx].instances[i].yMeters = max(0.0, pNew.y)
+                roomDocument.designLayouts[lIdx].instances[i].zMeters = pNew.z
+                roomDocument.designLayouts[lIdx].instances[i].yawRadians += deltaYaw
+            }
+        }
+
+        roomDocument.activeRoomId = targetRoomId
+        pendingRelocalizationTargetRoomId = nil
+        arFromRoomTransform = newARFromRoom
+        roomFloorYWorld = newARFromRoom.ty
+        hasEstablishedRoomFloorFrame = true
+        pendingChangeEvent = nil
+        pendingChangeObservation = nil
+        saveRoomDocument()
+    }
+
     /// Creates and activates an isolated independent submap room whenever Tier 1 or Tier 2 registration fails,
-    /// guaranteeing subsequent scans never overwrite or corrupt previously saved rooms!
+    /// while retaining `pendingRelocalizationTargetRoomId` so subsequent Tier 2 alignment can still recover the saved room!
     private func isolateSessionIntoIndependentSubmap(submapId: String) {
-        let existingSaved = roomDocument.measuredInstances.contains { $0.roomId == roomDocument.activeRoomId }
+        let currentId = roomDocument.activeRoomId
+        let existingSaved = roomDocument.measuredInstances.contains {
+            $0.roomId == currentId && preSessionInstanceIds.contains($0.id)
+        }
         guard existingSaved else { return }
+        if pendingRelocalizationTargetRoomId == nil {
+            pendingRelocalizationTargetRoomId = currentId
+        }
         if !roomDocument.rooms.contains(where: { $0.id == submapId }) {
             let shortTag = String(submapId.suffix(6))
             let isolatedRoom = RoomShellRecord(
@@ -2185,7 +2244,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
     }
 
     private func buildExplicitTier2TargetFeatures() -> [(label: String, worldPoint: SIMD3<Double>)] {
-        let room = roomDocument.rooms.first { $0.id == roomDocument.activeRoomId } ?? RoomShellRecord()
+        let targetRoomId = pendingRelocalizationTargetRoomId ?? roomDocument.activeRoomId
+        let room = roomDocument.rooms.first { $0.id == targetRoomId } ?? RoomShellRecord()
         if room.footprintPolygon.count >= 3 {
             // Prefer the two farthest vertices of the measured room shell wall polygon (explicit wall corners!)
             var bestI = 0
@@ -2214,7 +2274,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             }
         }
         let rigid = RoomLODManager.rigidLocalizationAnchors(
-            from: roomDocument.measuredInstances, inRoomId: roomDocument.activeRoomId)
+            from: roomDocument.measuredInstances, inRoomId: targetRoomId)
         if rigid.count >= 2 {
             return [
                 ("「\(rigid[0].name)」底部中心", SIMD3(rigid[0].xMeters, rigid[0].yMeters, rigid[0].zMeters)),
@@ -2240,6 +2300,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         if tier2PickedARCorners.count >= 2 {
+            let targetRoomId = pendingRelocalizationTargetRoomId ?? roomDocument.activeRoomId
             let roomTargets = tier2TargetFeatures.prefix(2).map(\.worldPoint)
             let res = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
                 submapId: "submap-\(sessionId.prefix(6))",
@@ -2248,12 +2309,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             )
             latestRelocalizationResult = res
             if res.outcome == .tier2HumanAssistedAligned {
-                arFromRoomTransform = res.transformWorldFromSubmap.inverted()
-                roomFloorYWorld = arFromRoomTransform.ty
-                hasEstablishedRoomFloorFrame = true
-                // Invalidate any stale change banner computed under the old unaligned room transform!
-                pendingChangeEvent = nil
-                pendingChangeObservation = nil
+                applySuccessfulRoomAlignment(
+                    newARFromRoom: res.transformWorldFromSubmap.inverted(), targetRoomId: targetRoomId)
             } else if res.outcome == .tier3IndependentSubmap {
                 isolateSessionIntoIndependentSubmap(submapId: res.submapId)
             }
@@ -3223,6 +3280,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         )
         if let idx = roomDocument.designLayouts.firstIndex(where: { $0.id == roomDocument.activeLayoutId }) {
             roomDocument.designLayouts[idx].instances.append(inst)
+            currentSessionCreatedInstanceIds.insert(inst.id)
             saveRoomDocument()
             UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
             lastStatusMessage = "已将「\(placementTargetName)」存入虚拟房间排布方案 ✓"
