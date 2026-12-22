@@ -1407,6 +1407,26 @@ final class RoomTwinCoreTests: XCTestCase {
         let uncRep = LayoutCollisionEngine.evaluateRoomLayout(room: room, instances: [uncA, uncB])
         XCTAssertEqual(uncRep["uncA"]?.status, .marginalNeedsRemeasure)
         XCTAssertEqual(uncRep["uncB"]?.status, .marginalNeedsRemeasure)
+
+        // Wall uncertainty check: 4m room with 20mm wallStd (wallMargin = 40mm); 1m object at X = 1.51m extends
+        // only 8mm past nominal X = 2.0m (well inside 40mm wall uncertainty) -> marginal; at X = 1.55m (48mm > 40mm) -> fail!
+        let uncWallRoom = RoomShellRecord(widthMeters: 4.0, depthMeters: 4.0, heightMeters: 2.6, wallStdMeters: 0.020)
+        let wallMarginalObj = RoomObjectInstance(
+            id: "wm", assetId: "wm", name: "贴墙柜", roomId: uncWallRoom.id,
+            xMeters: 1.51, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 1.00, heightMeters: 0.80, depthMeters: 0.40,
+            widthStdMeters: 0.001, heightStdMeters: 0.001, depthStdMeters: 0.001
+        )
+        let wallDefiniteObj = RoomObjectInstance(
+            id: "wd", assetId: "wd", name: "穿墙柜", roomId: uncWallRoom.id,
+            xMeters: 1.55, yMeters: 0.0, zMeters: 0.0,
+            widthMeters: 1.00, heightMeters: 0.80, depthMeters: 0.40,
+            widthStdMeters: 0.001, heightStdMeters: 0.001, depthStdMeters: 0.001
+        )
+        let wallMarginalRep = LayoutCollisionEngine.evaluateRoomLayout(room: uncWallRoom, instances: [wallMarginalObj])
+        let wallDefiniteRep = LayoutCollisionEngine.evaluateRoomLayout(room: uncWallRoom, instances: [wallDefiniteObj])
+        XCTAssertEqual(wallMarginalRep["wm"]?.status, .marginalNeedsRemeasure)
+        XCTAssertEqual(wallDefiniteRep["wd"]?.status, .fail)
     }
 
     func testS2ActiveExperimentPlannerOBJExporterAndLOD1Overlay() throws {

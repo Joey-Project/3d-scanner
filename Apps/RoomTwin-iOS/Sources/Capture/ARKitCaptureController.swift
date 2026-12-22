@@ -3207,9 +3207,6 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             pendingOpeningPointsWorld.removeLast()
         } else if let removed = markedRoomOpenings.popLast() {
             removedOpeningCentersAR.append((removed.startWorld + removed.endWorld) * 0.5)
-            if markedRoomOpenings.isEmpty {
-                hasExplicitlyClearedRoomOpenings = true
-            }
         }
         refreshLiveRoomShellEstimate()
     }

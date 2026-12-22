@@ -49,8 +49,10 @@ public enum LayoutCollisionEngine {
             var wallDefinite = false
             var wallMarginal = false
 
-            // 1. Room wall bounds against ACTUAL concave/orthogonal polygon (handles L-shaped & 凹字形 corridors!)
-            if obbViolatesPolygon(innerA, polygon: roomPoly, insetMargin: 0.0) {
+            // 1. Room wall bounds against ACTUAL concave/orthogonal polygon (handles L-shaped & 凹字形 corridors!):
+            // Definite wall collision requires the -2σ contracted solid core to penetrate OUTSIDE the nominal
+            // wall polygon beyond the wall's own 2σ uncertainty band (`wallMargin`); smaller overlaps are marginal!
+            if obbExceedsPolygonOutset(innerA, polygon: roomPoly, outsetMargin: wallMargin) {
                 wallDefinite = true
             } else if obbViolatesPolygon(outerA, polygon: roomPoly, insetMargin: wallMargin) {
                 wallMarginal = true
@@ -292,6 +294,40 @@ public enum LayoutCollisionEngine {
         let dx = b.axisX * b.halfW
         let dz = b.axisZ * b.halfD
         return [b.center - dx - dz, b.center + dx - dz, b.center + dx + dz, b.center - dx + dz]
+    }
+
+    private static func obbExceedsPolygonOutset(_ b: OBB2D, polygon: [SIMD2<Double>], outsetMargin: Double) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        let corners = obbCorners(b)
+        if !pointInPolygon(b.center, polygon: polygon),
+            distanceToPolygonBoundary(b.center, polygon: polygon) > outsetMargin
+        {
+            return true
+        }
+        for pt in corners {
+            if !pointInPolygon(pt, polygon: polygon),
+                distanceToPolygonBoundary(pt, polygon: polygon) > outsetMargin
+            {
+                return true
+            }
+        }
+        // Sample along every OBB edge (handles inward concave notches poking through the middle of a wide cabinet!)
+        for i in 0..<4 {
+            let a = corners[i]
+            let c = corners[(i + 1) % 4]
+            let edgeLen = simd_distance(a, c)
+            let steps = max(8, min(64, Int(ceil(edgeLen / 0.015))))
+            for s in 1..<steps {
+                let t = Double(s) / Double(steps)
+                let p = a + (c - a) * t
+                if !pointInPolygon(p, polygon: polygon),
+                    distanceToPolygonBoundary(p, polygon: polygon) > outsetMargin
+                {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func obbViolatesPolygon(_ b: OBB2D, polygon: [SIMD2<Double>], insetMargin: Double) -> Bool {
