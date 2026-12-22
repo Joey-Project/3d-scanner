@@ -786,6 +786,17 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertEqual(afterTrimRefit.centerX, afterTrimRefit.boxState.centerX, accuracy: 1e-6)
         XCTAssertEqual(afterTrimRefit.centerX, -0.005, accuracy: 0.003)
 
+        // Orbiting behind the vertical plane must preserve plane normal & face identities (center stays -5mm, NOT +5mm!).
+        let afterOppositeCamRefit = trimPlaneEngine.fitMultiShape(
+            worldPoints: planePts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .planar,
+            cameraWorldPos: SIMD3(0, 0, -2.5)
+        )
+        XCTAssertEqual(afterOppositeCamRefit.planeWidthMeters, 0.590, accuracy: 0.003)
+        XCTAssertEqual(afterOppositeCamRefit.centerX, -0.005, accuracy: 0.003)
+
         // 8. Authoritative manual measurement (750 ± 1mm) must remain strictly untouched during repeated FP64 scale refinement!
         let manualScaleEngine = GeometryEngineBridge()
         manualScaleEngine.initializeActivePrimitive(

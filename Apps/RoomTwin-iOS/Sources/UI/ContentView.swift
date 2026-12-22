@@ -828,8 +828,7 @@ public struct ContentView: View {
                         }
                         Spacer()
                         Button("AR 试放") {
-                            capture.selectedAssetForFitId = item.id
-                            capture.showVirtualSlotOverlay = true
+                            capture.startVirtualSlotFit(forAssetId: item.id)
                             showToolsDrawer = false
                         }
                         .font(.caption2).buttonStyle(.borderedProminent)

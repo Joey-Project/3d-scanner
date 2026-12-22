@@ -1054,11 +1054,20 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     // --- 1. Robust Planar Fit (2-pass PCA so tilted reticle rays, door handles & frame steps never corrupt the plane)
     // ---
     Vec3d planeN = estimateRobustPlaneNormal(worldPoints, pointCount, centroid, seedNormalWorld);
-    // Orient plane normal toward the camera.
-    const Vec3d toCam =
-        normalizeVec({cameraWorldPos.x - centroid.x, cameraWorldPos.y - centroid.y, cameraWorldPos.z - centroid.z});
-    if (dotVec(planeN, toCam) < 0.0) {
-        planeN = {-planeN.x, -planeN.y, -planeN.z};
+    const bool hasPriorPlanar = impl_->activeShape.initialized && impl_->activeShape.detectedKind == ShapeKind::Planar;
+    if (hasPriorPlanar) {
+        // Stabilize the established physical plane normal across refits so orbiting behind a vertical plane
+        // NEVER flips +/-X / +/-Z face identities or moves retained trims to the opposite edge!
+        if (dotVec(planeN, impl_->activeShape.planeNormalWorld) < 0.0) {
+            planeN = {-planeN.x, -planeN.y, -planeN.z};
+        }
+    } else {
+        // Initial fit: orient plane normal toward the camera.
+        const Vec3d toCam =
+            normalizeVec({cameraWorldPos.x - centroid.x, cameraWorldPos.y - centroid.y, cameraWorldPos.z - centroid.z});
+        if (dotVec(planeN, toCam) < 0.0) {
+            planeN = {-planeN.x, -planeN.y, -planeN.z};
+        }
     }
 
     Vec3d planeU{}, planeV{};
@@ -1079,6 +1088,9 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
         }
         const double majorAng = 0.5 * std::atan2(2.0 * cxz, cxx - czz);
         planeU = normalizeVec({std::cos(majorAng), 0.0, std::sin(majorAng)});
+        if (hasPriorPlanar && dotVec(planeU, impl_->activeShape.planeAxisUWorld) < 0.0) {
+            planeU = {-planeU.x, -planeU.y, -planeU.z};
+        }
         planeV = normalizeVec(crossVec(planeN, planeU));
         planeU = normalizeVec(crossVec(planeV, planeN));
     }

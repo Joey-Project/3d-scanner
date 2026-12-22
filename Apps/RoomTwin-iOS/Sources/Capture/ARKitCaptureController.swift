@@ -599,7 +599,12 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     // MARK: - S1 Single-Object Closed-Loop Actions (Brush Paint, 2/3-Corner Mark, Refine & Complete)
 
+    private var selectionGeneration: Int = 0
+    private var libraryFitPlacementCenter: SIMD3<Double>?
+    private var libraryFitPlacementYaw: Double?
+
     public func clearCurrentSelection() {
+        selectionGeneration &+= 1
         meshManager.clearPaintSelection()
         markedCornersWorld.removeAll()
         clear2DCutLine()
@@ -632,6 +637,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
         completedSnapshot = nil
         selectedAssetForFitId = nil
+        libraryFitPlacementCenter = nil
+        libraryFitPlacementYaw = nil
         showVirtualSlotOverlay = false
         workflowStage = .scanAndSelect
         supportPlaneYWorld = nil
@@ -837,12 +844,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 requestedKind: requestedShapeKind
             )
         }
-        // Reapply any persisted 2D screen cut constraint so incoming ARMeshAnchor updates never reintroduce trimmed points!
+        // Reapply any persisted 2D screen cut constraint unconditionally so incoming ARMeshAnchor updates
+        // or brush edits never silently fall back to the unfiltered selection!
         if let cutPred = active2DCutPredicate {
-            let clipped = points.filter(cutPred)
-            if clipped.count >= 8 {
-                points = clipped
-            }
+            points = points.filter(cutPred)
         }
 
         guard points.count >= 8 else {
@@ -1177,6 +1182,14 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     /// 4-DoF Translucent Overlay Manual Relocalization (X/Z/Y/Yaw with gravity locked).
     public func shift4DoF(dxMM: Double = 0, dyMM: Double = 0, dzMM: Double = 0, dYawDeg: Double = 0) {
+        if showVirtualSlotOverlay, selectedAssetForFitId != nil {
+            let baseCenter = libraryFitPlacementCenter ?? defaultCurrentSessionPlacement(forHeightMeters: 0.6).center
+            let baseYaw = libraryFitPlacementYaw ?? defaultCurrentSessionPlacement(forHeightMeters: 0.6).yaw
+            libraryFitPlacementCenter = baseCenter + SIMD3<Double>(dxMM / 1000.0, dyMM / 1000.0, dzMM / 1000.0)
+            libraryFitPlacementYaw = baseYaw + dYawDeg * .pi / 180.0
+            lastStatusMessage = String(format: "AR 试放定位 (ΔX%+.0f ΔZ%+.0f ΔY%+.0fmm, ΔYaw%+.0f°)", dxMM, dzMM, dyMM, dYawDeg)
+            return
+        }
         let updated = geometryEngine.shiftPrimitive4DoF(
             deltaWorld: SIMD3<Double>(dxMM / 1000.0, dyMM / 1000.0, dzMM / 1000.0),
             deltaYawRadians: dYawDeg * .pi / 180.0
@@ -1380,6 +1393,7 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let fallbackROI = self.latestROIPointsDouble
         let capturedSessionId = self.sessionId
         let capturedEpochIndex = self.currentEpochIndex
+        let capturedSelectionGen = self.selectionGeneration
 
         Task { @MainActor [weak self] in
             let result = await ARSessionAsyncHelper.captureHighResolutionFrame(sessionBox: sessionBox)
@@ -1389,10 +1403,13 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                 Double(self.latestCameraTransform.columns.3.y),
                 Double(self.latestCameraTransform.columns.3.z)
             )
-            guard self.sessionId == capturedSessionId, self.currentEpochIndex == capturedEpochIndex else {
+            guard self.sessionId == capturedSessionId,
+                self.currentEpochIndex == capturedEpochIndex,
+                self.selectionGeneration == capturedSelectionGen
+            else {
                 self.autoCaptureSM.markCaptureFinished(
                     accepted: false, cameraPos: camPos, viewDir: SIMD3(0, 0, 1), timestamp: CACurrentMediaTime())
-                self.lastStatusMessage = "Discarded stale frame across epoch/session change"
+                self.lastStatusMessage = "Discarded stale frame across epoch/selection change"
                 return
             }
             let chosenFrame = result.frame.frame ?? self.session.currentFrame
@@ -1506,12 +1523,93 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
 
     // MARK: - Live Metal Render Snapshot
 
+    public func startVirtualSlotFit(forAssetId id: String) {
+        selectedAssetForFitId = id
+        showVirtualSlotOverlay = true
+        let assetHeight = libraryAssets.first(where: { $0.id == id })?.primitive.heightMeters ?? 0.6
+        let pose = defaultCurrentSessionPlacement(forHeightMeters: assetHeight)
+        libraryFitPlacementCenter = pose.center
+        libraryFitPlacementYaw = pose.yaw
+        lastStatusMessage = "已将库资产放置在当前镜头前方 — 可用 4-DoF 微调位置"
+    }
+
+    private func defaultCurrentSessionPlacement(forHeightMeters heightMeters: Double) -> (center: SIMD3<Double>, yaw: Double) {
+        if isSimulatorDemoMode {
+            return (SIMD3<Double>(0, 0, -1.2), 0.0)
+        }
+        let camPos = currentCameraWorldPosition()
+        let fwd = SIMD3<Double>(
+            Double(-latestCameraTransform.columns.2.x),
+            0.0,
+            Double(-latestCameraTransform.columns.2.z)
+        )
+        let horizLen = simd_length(fwd)
+        let fwdUnit = horizLen > 1e-4 ? (fwd / horizLen) : SIMD3<Double>(0, 0, -1)
+        let center: SIMD3<Double>
+        if let ret = surfaceReticle {
+            center = SIMD3<Double>(
+                Double(ret.worldPosition.x),
+                Double(ret.worldPosition.y) + 0.5 * max(0.02, heightMeters),
+                Double(ret.worldPosition.z)
+            )
+        } else {
+            center = SIMD3<Double>(camPos.x + fwdUnit.x * 1.25, camPos.y - 0.15, camPos.z + fwdUnit.z * 1.25)
+        }
+        let yawFacingCamera = atan2(camPos.x - center.x, camPos.z - center.z)
+        return (center, yawFacingCamera)
+    }
+
+    private func rebaseAssetForCurrentSession(
+        _ asset: PersonalObjectAsset
+    ) -> (primitive: PrimitiveBoxState, shape: FittedShapeState?) {
+        let fallback = defaultCurrentSessionPlacement(forHeightMeters: asset.primitive.heightMeters)
+        let targetCenter = libraryFitPlacementCenter ?? fallback.center
+        let targetYaw = libraryFitPlacementYaw ?? fallback.yaw
+        if libraryFitPlacementCenter == nil {
+            libraryFitPlacementCenter = targetCenter
+            libraryFitPlacementYaw = targetYaw
+        }
+
+        var prim = asset.primitive
+        let oldYaw = prim.yawRadians
+        prim.centerX = targetCenter.x
+        prim.centerY = targetCenter.y
+        prim.centerZ = targetCenter.z
+        prim.yawRadians = targetYaw
+
+        guard var shape = asset.fittedShape, shape.initialized else {
+            return (prim, nil)
+        }
+        shape.boxState = prim
+        shape.centerX = targetCenter.x
+        shape.centerY = targetCenter.y
+        shape.centerZ = targetCenter.z
+        shape.yawRadians = targetYaw
+        let dYaw = Float(targetYaw - oldYaw)
+        if abs(dYaw) > 1e-5 {
+            let qY = simd_quatf(angle: dYaw, axis: SIMD3<Float>(0, 1, 0))
+            let rotU = simd_normalize(qY.act(shape.planeAxisUWorld))
+            let rotV = simd_normalize(qY.act(shape.planeAxisVWorld))
+            let rotN = simd_normalize(qY.act(shape.planeNormalWorld))
+            shape.planeAxisUX = Double(rotU.x)
+            shape.planeAxisUY = Double(rotU.y)
+            shape.planeAxisUZ = Double(rotU.z)
+            shape.planeAxisVX = Double(rotV.x)
+            shape.planeAxisVY = Double(rotV.y)
+            shape.planeAxisVZ = Double(rotV.z)
+            shape.planeNormalX = Double(rotN.x)
+            shape.planeNormalY = Double(rotN.y)
+            shape.planeNormalZ = Double(rotN.z)
+        }
+        return (prim, shape)
+    }
+
     private func resolvedRenderTarget() -> (primitive: PrimitiveBoxState?, shape: FittedShapeState?) {
         if showVirtualSlotOverlay,
             let selId = selectedAssetForFitId,
             let asset = libraryAssets.first(where: { $0.id == selId })
         {
-            return (asset.primitive, asset.fittedShape)
+            return rebaseAssetForCurrentSession(asset)
         }
         return (hasValidSelection ? activePrimitive : nil, hasValidSelection ? activeShape : nil)
     }
