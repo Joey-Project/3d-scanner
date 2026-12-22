@@ -18,6 +18,8 @@ struct RoomLayoutWorkbenchView: View {
     @State private var corridor1MM: Double = 1100
     @State private var corridor2MM: Double = 1000
     @State private var changeNotice: String?
+    @State private var exportedRoomOBJURL: URL?
+    @State private var exportedRoomJSONURL: URL?
 
     private var activeRoom: RoomShellRecord {
         capture.roomDocument.rooms.first { $0.id == capture.roomDocument.activeRoomId } ?? RoomShellRecord()
@@ -207,9 +209,9 @@ struct RoomLayoutWorkbenchView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Export Full Room 3D (.obj) + Metrology JSON Report
+            // Export Full Room 3D (.obj) + Metrology JSON Report (cached off the 60Hz view body!)
             HStack(spacing: 8) {
-                if let objURL = capture.exportRoomOBJFile(useMeasured: mode == .measured) {
+                if let objURL = exportedRoomOBJURL {
                     ShareLink(item: objURL) {
                         Label("导出全屋 3D (.obj)", systemImage: "cube.transparent")
                             .frame(maxWidth: .infinity)
@@ -217,7 +219,7 @@ struct RoomLayoutWorkbenchView: View {
                     .buttonStyle(.bordered)
                     .font(.caption2.bold())
                 }
-                if let jsonURL = capture.exportRoomJSONReportFile(useMeasured: mode == .measured) {
+                if let jsonURL = exportedRoomJSONURL {
                     ShareLink(item: jsonURL) {
                         Label("导出尺寸报告 (.json)", systemImage: "doc.text")
                             .frame(maxWidth: .infinity)
@@ -242,6 +244,16 @@ struct RoomLayoutWorkbenchView: View {
             if selectedInstanceId == nil {
                 selectedInstanceId = activeInstances.first?.id
             }
+            refreshRoomExports()
+        }
+        .onChange(of: mode) { _, _ in
+            refreshRoomExports()
+        }
+        .onChange(of: activeRoom) { _, _ in
+            refreshRoomExports()
+        }
+        .onChange(of: activeInstances) { _, _ in
+            refreshRoomExports()
         }
     }
 
@@ -408,6 +420,11 @@ struct RoomLayoutWorkbenchView: View {
                 }
             }
         }
+    }
+
+    private func refreshRoomExports() {
+        exportedRoomOBJURL = capture.exportRoomOBJFile(useMeasured: mode == .measured)
+        exportedRoomJSONURL = capture.exportRoomJSONReportFile(useMeasured: mode == .measured)
     }
 
     private func selectedInstanceInspector(_ sel: RoomObjectInstance) -> some View {

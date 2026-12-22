@@ -90,9 +90,12 @@ public enum RoomFootprintExtractor {
 
         let rotFloor = footprintSamples.map(toGridFrame)
         let rotWalls = wallPointsWorld.map(toGridFrame)
+        // Always include architectural wall samples when sizing the grid bounds so a partially occluded
+        // central floor patch never clips away the surrounding perimeter walls!
+        let boundsPts = rotFloor + rotWalls
 
-        let xs = rotFloor.map(\.x).sorted()
-        let zs = rotFloor.map(\.y).sorted()
+        let xs = boundsPts.map(\.x).sorted()
+        let zs = boundsPts.map(\.y).sorted()
         let minX = pct(xs, 0.01)
         let maxX = pct(xs, 0.99)
         let minZ = pct(zs, 0.01)
@@ -126,10 +129,11 @@ public enum RoomFootprintExtractor {
             }
         }
 
-        // Step 2: 2-pass morphological closing (~28cm radius) fills small furniture/doorway gaps
-        // while strictly preserving concave U-shaped ("凹字形") and L-shaped corridor cutouts (> 60cm)!
+        // Step 2: 2-pass morphological closing (~28cm radius) + interior hole fill:
+        // Flood-filling exterior from the grid border fills any furniture-occluded floor interior enclosed
+        // by perimeter walls while keeping concave U-shaped ("凹字形") and L-shaped exterior cutouts 100% open!
         let d1 = morphOp(grid, cols: cols, rows: rows, dilate: true)
-        let d2 = morphOp(d1, cols: cols, rows: rows, dilate: true)
+        let d2 = fillInteriorHoles(morphOp(d1, cols: cols, rows: rows, dilate: true), cols: cols, rows: rows)
         let e1 = morphOp(d2, cols: cols, rows: rows, dilate: false)
         var closed = morphOp(e1, cols: cols, rows: rows, dilate: false)
 
@@ -200,6 +204,44 @@ public enum RoomFootprintExtractor {
             }
         }
         return dst
+    }
+
+    /// Fills any empty interior pockets enclosed by scanned walls while leaving all border-reachable exterior cutouts untouched.
+    private static func fillInteriorHoles(_ grid: [Bool], cols: Int, rows: Int) -> [Bool] {
+        var exterior = [Bool](repeating: false, count: cols * rows)
+        var queue: [Int] = []
+        queue.reserveCapacity(cols * rows / 2)
+        func enqueueIfEmpty(_ x: Int, _ z: Int) {
+            let idx = z * cols + x
+            if !grid[idx] && !exterior[idx] {
+                exterior[idx] = true
+                queue.append(idx)
+            }
+        }
+        for x in 0..<cols {
+            enqueueIfEmpty(x, 0)
+            enqueueIfEmpty(x, rows - 1)
+        }
+        for z in 0..<rows {
+            enqueueIfEmpty(0, z)
+            enqueueIfEmpty(cols - 1, z)
+        }
+        var head = 0
+        while head < queue.count {
+            let idx = queue[head]
+            head += 1
+            let x = idx % cols
+            let z = idx / cols
+            if x > 0 { enqueueIfEmpty(x - 1, z) }
+            if x + 1 < cols { enqueueIfEmpty(x + 1, z) }
+            if z > 0 { enqueueIfEmpty(x, z - 1) }
+            if z + 1 < rows { enqueueIfEmpty(x, z + 1) }
+        }
+        var out = grid
+        for i in 0..<out.count where !exterior[i] {
+            out[i] = true
+        }
+        return out
     }
 
     private static func keepLargestComponent(_ grid: [Bool], cols: Int, rows: Int) -> [Bool] {

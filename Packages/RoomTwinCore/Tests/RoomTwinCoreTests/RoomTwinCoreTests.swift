@@ -1499,6 +1499,31 @@ final class RoomTwinCoreTests: XCTestCase {
         XCTAssertNotNil(extractedFloor)
         XCTAssertEqual(extractedFloor?.floorYWorld ?? 99, 0.0, accuracy: 0.05)
 
+        // 4d. Partial 1m x 1m central floor patch inside 4m x 4m scanned perimeter walls must size grid to full 4m x 4m!
+        var centerFloor: [SIMD3<Double>] = []
+        for ix in 0..<6 {
+            for iz in 0..<6 {
+                centerFloor.append(SIMD3(-0.5 + Double(ix) * 0.2, 0.0, -0.5 + Double(iz) * 0.2))
+            }
+        }
+        var perimWalls: [SIMD3<Double>] = []
+        for s in 0..<20 {
+            let t = -2.0 + Double(s) * (4.0 / 19.0)
+            perimWalls.append(SIMD3(t, 1.0, -2.0))
+            perimWalls.append(SIMD3(t, 1.0, 2.0))
+            perimWalls.append(SIMD3(-2.0, 1.0, t))
+            perimWalls.append(SIMD3(2.0, 1.0, t))
+        }
+        let walledRoom = RoomFootprintExtractor.extract(
+            floorPointsWorld: centerFloor,
+            wallPointsWorld: perimWalls,
+            allYsWorld: [0.0, 2.6],
+            style: .orthogonalPolygon
+        )
+        XCTAssertNotNil(walledRoom)
+        XCTAssertGreaterThan(walledRoom?.widthMeters ?? 0, 3.6)
+        XCTAssertGreaterThan(walledRoom?.depthMeters ?? 0, 3.6)
+
         // 5. Tier 2 manual alignment rejects mismatched feature-pair distances (> 80mm RMSE)
         let rejectedTier2 = SubmapRegistrationEngine.applyTier2ManualPointAlignment(
             submapId: "sub-bad",

@@ -2137,6 +2137,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         if res.outcome == .tier1AutoStaticAligned {
             arFromRoomTransform = res.transformWorldFromSubmap.inverted()
             roomFloorYWorld = arFromRoomTransform.ty
+            hasEstablishedRoomFloorFrame = true
+            // Invalidate any stale change banner computed under the old unaligned room transform!
+            pendingChangeEvent = nil
+            pendingChangeObservation = nil
         } else if res.outcome == .tier3IndependentSubmap {
             isolateSessionIntoIndependentSubmap(submapId: res.submapId)
         }
@@ -2162,6 +2166,8 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         roomDocument.activeRoomId = submapId
         arFromRoomTransform = Transform4DoF()
         hasEstablishedRoomFloorFrame = false
+        pendingChangeEvent = nil
+        pendingChangeObservation = nil
         currentSessionRigidAnchors.removeAll()
         saveRoomDocument()
     }
@@ -2244,6 +2250,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
             if res.outcome == .tier2HumanAssistedAligned {
                 arFromRoomTransform = res.transformWorldFromSubmap.inverted()
                 roomFloorYWorld = arFromRoomTransform.ty
+                hasEstablishedRoomFloorFrame = true
+                // Invalidate any stale change banner computed under the old unaligned room transform!
+                pendingChangeEvent = nil
+                pendingChangeObservation = nil
             } else if res.outcome == .tier3IndependentSubmap {
                 isolateSessionIntoIndependentSubmap(submapId: res.submapId)
             }
@@ -2681,16 +2691,11 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
                         ceilingY: estCeilingY,
                         referencePointY: 0.5 * (p0.y + p1.y)
                     )
-                    let topRel = max(p0.y, p1.y) - liveFloor
-                    if roomOpeningKind == .doorway && topRel >= 1.75 {
-                        baseY = liveFloor
-                        h = min(2.70, topRel)
-                        isHeightObserved = true
-                    } else {
-                        baseY = det.baseY
-                        h = det.heightMeters
-                        isHeightObserved = det.heightObserved
-                    }
+                    // In 2-point mode the two taps identify left/right jambs (not the lintel), so only lock
+                    // doorway height from genuine LiDAR lintel evidence (never from a high jamb tap)!
+                    baseY = det.baseY
+                    h = det.heightMeters
+                    isHeightObserved = det.heightObserved
                 }
             }
             let startW = SIMD3<Float>(p0.x, baseY, p0.z)
@@ -2795,16 +2800,10 @@ public final class ARKitCaptureController: NSObject, ObservableObject, ARSession
         let finalH: Float
         let isHeightObserved: Bool
         if roomOpeningKind == .doorway {
-            let topRel = maxY - liveFloor
-            if topRel >= 1.75 {
-                baseY = liveFloor
-                finalH = min(2.70, topRel)
-                isHeightObserved = true
-            } else {
-                baseY = det.baseY
-                finalH = det.heightMeters
-                isHeightObserved = det.heightObserved
-            }
+            // Require real LiDAR lintel evidence before locking doorway height in brush mode too!
+            baseY = det.baseY
+            finalH = det.heightMeters
+            isHeightObserved = det.heightObserved
         } else if (maxY - minY) >= 0.45 {
             baseY = minY
             finalH = min(2.50, maxY - minY)
