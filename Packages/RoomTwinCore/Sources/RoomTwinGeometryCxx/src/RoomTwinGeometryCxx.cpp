@@ -1158,7 +1158,7 @@ FittedShapeSnapshot RoomTwinEngineFacade::fitMultiShape(const Vec3d* worldPoints
     }
     const double camDx = cameraWorldPos.x - centroid.x;
     const double camDz = cameraWorldPos.z - centroid.z;
-    double boxYaw = std::atan2(camDx, camDz);
+    double boxYaw = impl_->primitiveInitialized ? impl_->yawRadians : std::atan2(camDx, camDz);
     const double aniso = std::hypot(cxx - czz, 2.0 * cxz);
     if (aniso > 1e-4 * (cxx + czz + 1e-9)) {
         const double baseYaw = -0.5 * std::atan2(2.0 * cxz, cxx - czz);

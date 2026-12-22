@@ -838,6 +838,37 @@ final class RoomTwinCoreTests: XCTestCase {
         let intrinsicDims = [tiltFit.planeWidthMeters, tiltFit.planeHeightMeters].sorted()
         XCTAssertEqual(intrinsicDims[0], 0.60, accuracy: 0.015)
         XCTAssertEqual(intrinsicDims[1], 1.00, accuracy: 0.015)
+
+        // 11. Isotropic 600mm square-footprint box must preserve established yaw when camera moves 45°!
+        let sqEngine = GeometryEngineBridge()
+        var sqPts: [SIMD3<Double>] = []
+        for i in 0..<8 {
+            for j in 0..<8 {
+                let u = -0.30 + (Double(i) / 7.0) * 0.60
+                let y = -0.30 + (Double(j) / 7.0) * 0.60
+                sqPts.append(SIMD3(u, y, -0.90))
+                sqPts.append(SIMD3(u, y, -1.50))
+                sqPts.append(SIMD3(-0.30, y, -1.50 + (Double(i) / 7.0) * 0.60))
+                sqPts.append(SIMD3(0.30, y, -1.50 + (Double(i) / 7.0) * 0.60))
+            }
+        }
+        _ = sqEngine.fitMultiShape(
+            worldPoints: sqPts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(0, 0, 0.2)
+        )
+        _ = sqEngine.trimFace(.rightPosX, deltaMeters: -0.010)
+        let sqRefit45 = sqEngine.fitMultiShape(
+            worldPoints: sqPts,
+            seedWorldPos: SIMD3(0, 0, -1.20),
+            seedNormalWorld: SIMD3(0, 0, 1),
+            requestedKind: .box,
+            cameraWorldPos: SIMD3(1.2, 0, 0.0)
+        )
+        XCTAssertEqual(sqRefit45.widthMeters, 0.590, accuracy: 0.010)
+        XCTAssertEqual(sqRefit45.depthMeters, 0.600, accuracy: 0.010)
     }
 
     func testShadowInvariantMetalSharpnessKernel() throws {
